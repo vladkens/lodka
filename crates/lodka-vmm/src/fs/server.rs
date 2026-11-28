@@ -418,7 +418,11 @@ impl Server {
         let x: abi::GetattrIn = arg(r.args, 0)?;
         let st = match x.getattr_flags & abi::GETATTR_FH {
           0 => self.stat(id)?,
-          _ => mac::fstat(self.handle_fd(x.fh)?.fd.as_raw_fd()).map_err(err)?,
+          _ => {
+            let h = self.handle_fd(x.fh)?;
+            self.open_for_reading(h.node)?;
+            mac::fstat(h.fd.as_raw_fd()).map_err(err)?
+          }
         };
 
         self.attr_out(id, &st)
@@ -666,6 +670,7 @@ impl Server {
         };
 
         let h = self.handle_fd(x.fh)?;
+        self.open_for_reading(h.node)?;
         // SAFETY: lseek on an open file.
         let at = unsafe { libc::lseek(h.fd.as_raw_fd(), x.offset as i64, whence) };
         if at < 0 {
@@ -789,8 +794,14 @@ impl Server {
 
   /// A path to the node's file now; ESTALE once it is gone, from the share too.
   fn path(&self, id: u64) -> Result<CString, i32> {
+    Ok(self.located(id)?.0)
+  }
+
+  /// `path`, and `moves` from before it was found: what a class found by it is as new as.
+  fn located(&self, id: u64) -> Result<(CString, u64), i32> {
+    let moves = self.moves.load(Ordering::SeqCst);
     if id == abi::ROOT_ID {
-      return Ok(self.root.clone());
+      return Ok((self.root.clone(), moves));
     }
 
     let n = self.node(id)?;
@@ -808,18 +819,22 @@ impl Server {
     // A directory has one path, which gives its class: moved on the Mac to a hidden name, it is
     // gone too. A file's path is one of its names, maybe a hard link's the guest may not see.
     if n.kind == S_IFDIR {
-      self.place_at(id, rel)?;
+      self.place_at(id, rel, moves)?;
     }
 
-    Ok(path)
+    Ok((path, moves))
   }
 
-  /// The node takes the class of `rel`, its path under the share now; ESTALE where hidden, and
-  /// hidden for the files the guest has open too.
-  fn place_at(&self, id: u64, rel: &[u8]) -> Result<(), i32> {
+  /// The node takes the class of `rel`, its path under the share at `moves`; ESTALE where
+  /// hidden, and hidden for the files the guest has open too. A class found by a newer path
+  /// stays: a request may find a path, then a move be told, before it gets here.
+  fn place_at(&self, id: u64, rel: &[u8], moves: u64) -> Result<(), i32> {
     let place = self.rules.path(rel);
-    if let Some(x) = self.nodes.lock().unwrap().ids.get_mut(&id) {
+    if let Some(x) = self.nodes.lock().unwrap().ids.get_mut(&id)
+      && x.placed <= moves
+    {
       x.place = place;
+      x.placed = moves;
     }
 
     match place.class {
@@ -828,16 +843,16 @@ impl Server {
     }
   }
 
-  /// A file with one name, `st` at `path`, takes the class of where it is now, as a directory
-  /// does in `path`. A hard link keeps the strictest the guest found it by.
-  fn place_file(&self, id: u64, path: &CStr, st: &Stat) -> Result<(), i32> {
+  /// A file with one name, `st` at `path` (found at `moves`), takes the class of where it is
+  /// now, as a directory does in `path`. A hard link keeps the strictest the guest found it by.
+  fn place_file(&self, id: u64, path: &CStr, st: &Stat, moves: u64) -> Result<(), i32> {
     if st.is_dir() || st.nlink != 1 || id == abi::ROOT_ID {
       return Ok(());
     }
 
     let root = self.root.as_bytes();
     match path.to_bytes().strip_prefix(root) {
-      Some(rel) => self.place_at(id, rel),
+      Some(rel) => self.place_at(id, rel, moves),
       None => Err(ESTALE),
     }
   }
@@ -853,10 +868,10 @@ impl Server {
     // With O_NONBLOCK a FIFO opens at once, to be refused; with O_DIRECTORY none opens.
     let nonblock = if flags & libc::O_DIRECTORY == 0 { libc::O_NONBLOCK } else { 0 };
     // Truncated once known to be the node's file: a rename may have put another in its place.
-    let path = self.path(id)?;
+    let (path, moves) = self.located(id)?;
     let fd = open(&path, (flags & !libc::O_TRUNC) | nonblock)?;
     let st = self.check(id, fd.as_raw_fd())?;
-    self.place_file(id, &path, &st)?;
+    self.place_file(id, &path, &st, moves)?;
     let write = flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0;
     if write && self.node(id)?.place.class != Class::Rw {
       return Err(EROFS);
@@ -918,7 +933,7 @@ impl Server {
 
   /// The directory a node's file is in, and its name there: for what works on a symlink itself.
   fn parent_of(&self, id: u64) -> Result<(OwnedFd, CString), i32> {
-    let path = self.path(id)?;
+    let (path, moves) = self.located(id)?;
     let bytes = path.as_bytes();
     let (parent, name) = split(bytes).ok_or(EINVAL)?;
     let parent = CString::new(parent).map_err(|_| EINVAL)?;
@@ -928,7 +943,7 @@ impl Server {
     let (_, st) = mac::stat_at(dir.as_raw_fd(), &name).map_err(err)?;
     let st = self.same(id, st)?;
     // Moved on the Mac to a hidden name, a symlink is gone too.
-    self.place_file(id, &path, &st)?;
+    self.place_file(id, &path, &st, moves)?;
     Ok((dir, name))
   }
 
@@ -958,6 +973,7 @@ impl Server {
     name: impl FnOnce(&CStr) -> Result<T, i32>,
   ) -> Result<T, i32> {
     if let Some(h) = self.handle_of(id, false) {
+      self.open_for_reading(id)?;
       return fd(h.fd.as_raw_fd());
     }
 
@@ -976,14 +992,15 @@ impl Server {
     }
 
     // Moved on the Mac to a hidden name, it is gone too.
-    let st = self.path(id).and_then(|path| {
+    let st = self.located(id).and_then(|(path, moves)| {
       let st = self.same(id, mac::lstat(&path).map_err(err)?)?;
-      self.place_file(id, &path, &st)?;
+      self.place_file(id, &path, &st, moves)?;
       Ok(st)
     });
     match st {
       Err(ESTALE | ENOENT) => {
         let h = self.handle_of(id, false).ok_or(ESTALE)?;
+        self.open_for_reading(id)?;
         mac::fstat(h.fd.as_raw_fd()).map_err(err)
       }
       x => x,
@@ -1110,38 +1127,55 @@ impl Server {
     read_write(self.node(id)?)
   }
 
-  /// The node, if the guest may change it by a file it opened: by its class as last found, found
-  /// again only after a move on the Mac, or always with no FSEvents to tell of moves.
+  /// The node, if the guest may change it by a file it opened: EROFS where read-only.
   fn open_for_writing(&self, id: u64) -> Result<Node, i32> {
-    let moved = self.node(id)?.placed != self.moves.load(Ordering::SeqCst);
-    if moved || !self.watched.load(Ordering::Relaxed) {
-      self.place(id)?;
+    read_write(self.opened_node(id)?)
+  }
+
+  /// Whether the guest may still read the node by a file it opened: ESTALE once moved on the Mac
+  /// to a hidden name, where what is written since is no longer the guest's.
+  fn open_for_reading(&self, id: u64) -> Result<(), i32> {
+    match self.opened_node(id)?.place.class {
+      Class::Hidden => Err(ESTALE),
+      _ => Ok(()),
+    }
+  }
+
+  /// The node of a file the guest opened, by its class as last found: found again only after a
+  /// move on the Mac, or always with no FSEvents to tell of moves.
+  fn opened_node(&self, id: u64) -> Result<Node, i32> {
+    let n = self.node(id)?;
+    if n.placed == self.moves.load(Ordering::SeqCst) && self.watched.load(Ordering::Relaxed) {
+      return Ok(n);
     }
 
-    read_write(self.node(id)?)
+    self.place(id)?;
+    self.node(id)
   }
 
   /// The node takes the class of where it is now. With no path left, a file open still counts
   /// as it was, as for a descriptor; a directory has only the one, and is gone with it.
   fn place(&self, id: u64) -> Result<(), i32> {
-    // Before the path: a move after it is found again next time.
     let moves = self.moves.load(Ordering::SeqCst);
     let kind = self.node(id)?.kind;
-    // A directory takes its class in `path`.
-    match self.path(id) {
+    // A directory takes its class in `located`.
+    match self.located(id) {
       Err(ESTALE) if kind != S_IFDIR => {}
       Err(e) => return Err(e),
-      Ok(path) => {
+      Ok((path, moves)) => {
         if kind != S_IFDIR
           && let Ok(st) = mac::lstat(&path)
           && self.same(id, st).is_ok()
         {
-          self.place_file(id, &path, &st)?;
+          self.place_file(id, &path, &st, moves)?;
         }
       }
     }
 
-    if let Some(x) = self.nodes.lock().unwrap().ids.get_mut(&id) {
+    // As it was where no path gives it a class: removed, or a hard link's.
+    if let Some(x) = self.nodes.lock().unwrap().ids.get_mut(&id)
+      && x.placed < moves
+    {
       x.placed = moves;
     }
 
@@ -1294,6 +1328,7 @@ impl Server {
   fn read(&self, r: &Req) -> Res {
     let x: abi::ReadIn = arg(r.args, 0)?;
     let h = self.handle_fd(x.fh)?;
+    self.open_for_reading(h.node)?;
     let at = size_of::<abi::OutHeader>();
     let len = (x.size.min(MAX_IO) as usize).min(r.chain.write_len().saturating_sub(at));
     let mut done = 0;
@@ -1357,6 +1392,7 @@ impl Server {
   /// macOS clones only whole files into new ones, so this copies.
   fn copy(&self, x: &abi::CopyFileRangeIn) -> Result<u64, i32> {
     let (from, to) = (self.handle_fd(x.fh_in)?, self.handle_fd(x.fh_out)?);
+    self.open_for_reading(from.node)?;
     self.open_for_writing(to.node)?;
 
     // To the source's end as it is now, which a copy into the same file would chase.
@@ -3389,6 +3425,68 @@ mod tests {
 
     assert_eq!(std::fs::read(t.dir.join("ro/f")).unwrap(), b"secret");
     assert_eq!(std::fs::read(t.dir.join("ro/d/g")).unwrap(), b"secret");
+  }
+
+  /// A class found by a path from before a move stays old once the move is told: the request
+  /// that found the old path may end after it.
+  #[test]
+  fn classes_found_before_a_move_stay_old() {
+    let mut rules = Rules::new(false);
+    rules.add(Path::new("ro"), true);
+    let mut t = T::with("ro-move-race", &["ro/", "rw/f"], rules);
+    t.s.watched();
+    let rw = t.lookup(abi::ROOT_ID, "rw").unwrap().nodeid;
+    let f = t.lookup(rw, "f").unwrap().nodeid;
+    let fh = t.open(f, 2).unwrap();
+    let before = t.s.moves.load(Ordering::SeqCst);
+
+    std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
+    t.s.changed(&t.mac_path("rw/f"), 0x800);
+    t.s.changed(&t.mac_path("ro/f"), 0x800);
+
+    // Before the class is found again, and after.
+    let w = abi::WriteIn { fh, size: 1, ..Default::default() };
+    let args = cat(&[abi::bytes(&w), b"x"]);
+    for _ in 0..2 {
+      assert!(t.s.place_at(f, b"/rw/f", before).is_ok());
+      assert_eq!(t.call(abi::WRITE, f, &args, 16).0, -EROFS);
+    }
+
+    assert_eq!(std::fs::read(t.dir.join("ro/f")).unwrap(), b"secret");
+  }
+
+  /// A file the guest has open, moved on the Mac to a hidden name: what is written there since
+  /// is not the guest's to read.
+  #[test]
+  fn open_files_moved_to_hidden_names_are_not_read() {
+    let mut rules = Rules::new(false);
+    rules.home(Path::new(""));
+    let mut t = T::with("hidden-move-read", &["visible/f", "visible/g"], rules);
+    t.s.watched();
+    let d = t.lookup(abi::ROOT_ID, "visible").unwrap().nodeid;
+    let f = t.lookup(d, "f").unwrap().nodeid;
+    let g = t.lookup(d, "g").unwrap().nodeid;
+    let (fh, to) = (t.open(f, 0).unwrap(), t.open(g, 2).unwrap());
+    let rd = abi::ReadIn { fh, size: 64, ..Default::default() };
+    assert_eq!(t.call(abi::READ, f, abi::bytes(&rd), 64), (0, b"secret".to_vec()));
+
+    std::fs::rename(t.dir.join("visible/f"), t.dir.join(".f")).unwrap();
+    t.s.changed(&t.mac_path("visible/f"), 0x800);
+    t.s.changed(&t.mac_path(".f"), 0x800);
+    std::fs::write(t.dir.join(".f"), b"new secret").unwrap();
+
+    assert_eq!(t.call(abi::READ, f, abi::bytes(&rd), 64).0, -ESTALE);
+    let cp = abi::CopyFileRangeIn { fh_in: fh, fh_out: to, len: 64, ..Default::default() };
+    assert_eq!(t.call(abi::COPY_FILE_RANGE, g, abi::bytes(&cp), 16).0, -ESTALE);
+    assert_eq!(std::fs::read(t.dir.join("visible/g")).unwrap(), b"secret");
+
+    let ga = abi::GetattrIn { getattr_flags: abi::GETATTR_FH, fh, ..Default::default() };
+    assert_eq!(t.call(abi::GETATTR, f, abi::bytes(&ga), 256).0, -ESTALE);
+    let ga = abi::GetattrIn::default();
+    assert_eq!(t.call(abi::GETATTR, f, abi::bytes(&ga), 256).0, -ESTALE);
+    let gx = abi::GetxattrIn { size: 64, padding: 0 };
+    let args = cat(&[abi::bytes(&gx), &z("user.k")]);
+    assert_eq!(t.call(abi::GETXATTR, f, &args, 64).0, -ESTALE);
   }
 
   /// A folder the guest has open, moved on the Mac to a hidden name: nothing changes it.
