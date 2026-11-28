@@ -130,12 +130,11 @@ struct Listing {
 }
 
 impl Listing {
-  /// The next entries, those `keep` keeps, listed after `changes` changes.
-  fn more(&mut self, fd: RawFd, changes: u64, keep: impl Fn(&[u8]) -> bool) -> Result<(), i32> {
+  /// The next entries, listed after `changes` changes.
+  fn more(&mut self, fd: RawFd, changes: u64) -> Result<(), i32> {
     let mut new = Vec::new();
     let r = mac::list(fd, &mut new);
-    let new = new.into_iter().filter(|(name, _)| keep(name));
-    self.entries.extend(new.map(|x| (x, changes)));
+    self.entries.extend(new.into_iter().map(|x| (x, changes)));
     self.done = !matches!(r, Ok(true));
     self.lost = r.is_err();
     r.map(|_| ()).map_err(err)
@@ -796,17 +795,38 @@ impl Server {
     // A directory has one path, which gives its class: moved on the Mac to a hidden name, it is
     // gone too. A file's path is one of its names, maybe a hard link's the guest may not see.
     if n.kind == S_IFDIR {
-      let place = self.rules.path(rel);
-      if place.class == Class::Hidden {
-        return Err(ESTALE);
-      }
-
-      if let Some(x) = self.nodes.lock().unwrap().ids.get_mut(&id) {
-        x.place = place;
-      }
+      self.place_at(id, rel)?;
     }
 
     Ok(path)
+  }
+
+  /// The node takes the class of `rel`, its path under the share now; ESTALE where hidden.
+  fn place_at(&self, id: u64, rel: &[u8]) -> Result<(), i32> {
+    let place = self.rules.path(rel);
+    if place.class == Class::Hidden {
+      return Err(ESTALE);
+    }
+
+    if let Some(x) = self.nodes.lock().unwrap().ids.get_mut(&id) {
+      x.place = place;
+    }
+
+    Ok(())
+  }
+
+  /// A file with one name, `st` at `path`, takes the class of where it is now, as a directory
+  /// does in `path`. A hard link keeps the strictest the guest found it by.
+  fn place_file(&self, id: u64, path: &CStr, st: &Stat) -> Result<(), i32> {
+    if st.is_dir() || st.nlink != 1 || id == abi::ROOT_ID {
+      return Ok(());
+    }
+
+    let root = self.root.as_bytes();
+    match path.to_bytes().strip_prefix(root) {
+      Some(rel) => self.place_at(id, rel),
+      None => Err(ESTALE),
+    }
   }
 
   /// Whether `fd` is the node's file.
@@ -820,8 +840,15 @@ impl Server {
     // With O_NONBLOCK a FIFO opens at once, to be refused; with O_DIRECTORY none opens.
     let nonblock = if flags & libc::O_DIRECTORY == 0 { libc::O_NONBLOCK } else { 0 };
     // Truncated once known to be the node's file: a rename may have put another in its place.
-    let fd = open(&self.path(id)?, (flags & !libc::O_TRUNC) | nonblock)?;
+    let path = self.path(id)?;
+    let fd = open(&path, (flags & !libc::O_TRUNC) | nonblock)?;
     let st = self.check(id, fd.as_raw_fd())?;
+    self.place_file(id, &path, &st)?;
+    let write = flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0;
+    if write && self.node(id)?.place.class != Class::Rw {
+      return Err(EROFS);
+    }
+
     let fd = plain(fd, &st, flags)?;
     // SAFETY: ftruncate on an open file.
     if flags & libc::O_TRUNC != 0 && unsafe { libc::ftruncate(fd.as_raw_fd(), 0) } != 0 {
@@ -1057,8 +1084,27 @@ impl Server {
     node.is_some_and(|x| x.place.class != Class::Rw)
   }
 
-  /// The node, if the guest may change it: EROFS where it is read-only.
+  /// The node, if the guest may change it where it is now: EROFS where it is read-only.
   fn writable(&self, id: u64) -> Result<Node, i32> {
+    // With no path left, a file open still counts as it was, as for a descriptor.
+    let path = match self.path(id) {
+      Err(ESTALE) => return self.open_for_writing(id),
+      x => x?,
+    };
+
+    if self.node(id)?.kind != S_IFDIR
+      && let Ok(st) = mac::lstat(&path)
+      && self.same(id, st).is_ok()
+    {
+      self.place_file(id, &path, &st)?;
+    }
+
+    self.open_for_writing(id)
+  }
+
+  /// The node, if the guest may change it by a file it opened: its class now, which a file
+  /// opened before a move keeps, as a descriptor does.
+  fn open_for_writing(&self, id: u64) -> Result<Node, i32> {
     let n = self.node(id)?;
     match n.place.class {
       Class::Rw => Ok(n),
@@ -1070,9 +1116,6 @@ impl Server {
   /// place (`replace`): EROFS in or for what is read-only, EACCES for a hidden name, EBUSY for
   /// a name a rule holds.
   fn may_make(&self, parent: u64, name: &CStr, replace: bool) -> Result<Place, i32> {
-    // Opened by its path unless kept, the directory takes the class of where it is now: the Mac
-    // may have moved it, which drops what is kept.
-    self.dir(parent)?;
     let p = self.writable(parent)?.place;
     let place = self.rules.child(p, name.to_bytes());
     match place.class {
@@ -1154,7 +1197,8 @@ impl Server {
 
     // Only CREATE makes a file: here one would be made where the node's file was, if gone.
     let fd = self.open_node(id, mac::open_flags(flags) & !(libc::O_CREAT | libc::O_EXCL))?;
-    // A read-only file keeps its set-id bits, whatever the guest asks.
+    // A read-only file keeps its set-id bits, whatever the guest asks: as it is now, moved.
+    let rw = self.node(id)?.place.class == Class::Rw;
     if open_flags & abi::OPEN_KILL_SUIDGID != 0 && rw {
       kill_suidgid(fd.as_raw_fd());
     }
@@ -1247,7 +1291,7 @@ impl Server {
   fn write(&self, r: &Req) -> Res {
     let x: abi::WriteIn = arg(r.args, 0)?;
     let h = self.handle_fd(x.fh)?;
-    self.writable(h.node)?;
+    self.open_for_writing(h.node)?;
 
     if x.write_flags & abi::WRITE_KILL_SUIDGID != 0 {
       kill_suidgid(h.fd.as_raw_fd());
@@ -1282,7 +1326,7 @@ impl Server {
   /// macOS clones only whole files into new ones, so this copies.
   fn copy(&self, x: &abi::CopyFileRangeIn) -> Result<u64, i32> {
     let (from, to) = (self.handle_fd(x.fh_in)?, self.handle_fd(x.fh_out)?);
-    self.writable(to.node)?;
+    self.open_for_writing(to.node)?;
 
     // To the source's end as it is now, which a copy into the same file would chase.
     let size = mac::fstat(from.fd.as_raw_fd()).map_err(err)?.size;
@@ -1335,7 +1379,7 @@ impl Server {
     let fd = if v & abi::FATTR_FH != 0 {
       handle = self.handle_fd(x.fh)?;
       // Its own node's class, not the one the request names.
-      self.writable(handle.node)?;
+      self.open_for_writing(handle.node)?;
 
       handle.fd.as_raw_fd()
     } else if v & abi::FATTR_SIZE != 0 && node.kind == S_IFREG {
@@ -1399,7 +1443,7 @@ impl Server {
 
     for &flags in tries {
       match self.open_node(id, flags) {
-        Err(EACCES) => {}
+        Err(EACCES | EROFS) => {}
         x => return x.map(Some),
       }
     }
@@ -1488,7 +1532,6 @@ impl Server {
     let place = self.node(h.node)?.place;
     let fd = h.fd.as_raw_fd();
     let changes = self.changes.load(Ordering::SeqCst);
-    let keep = |name: &[u8]| self.rules.child(place, name).class != Class::Hidden;
     let mut list = h.list.lock().unwrap();
     // An offset is the index of the next entry, `.` and `..` first. The handle keeps only what
     // the guest is about to read: from the start or from before that, it is listed again.
@@ -1508,7 +1551,7 @@ impl Server {
         break;
       }
 
-      l.more(fd, changes, keep)?;
+      l.more(fd, changes)?;
     }
 
     let me = mac::fstat(fd).map_err(err)?;
@@ -1522,7 +1565,7 @@ impl Server {
           break;
         }
 
-        l.more(fd, changes, keep)?;
+        l.more(fd, changes)?;
         continue;
       }
 
@@ -1534,6 +1577,12 @@ impl Server {
           (name, st, *seen == changes)
         }
       };
+
+      // Hidden by where the directory is now, not where it was listed: the Mac may move it.
+      if i >= 2 && self.rules.child(place, name).class == Class::Hidden {
+        i += 1;
+        continue;
+      }
 
       let need = if plus { abi::direntplus_size(name.len()) } else { abi::dirent_size(name.len()) };
       if out.len() + need > size {
@@ -2656,7 +2705,7 @@ mod tests {
 
   #[test]
   fn handles_and_listings_are_bounded() {
-    // A home, whose dot names are dropped from each piece listed.
+    // A home, whose dot names no reply gives.
     let mut rules = Rules::new(false);
     rules.home(Path::new(""));
     let mut t = T::with("bounds", &[], rules);
@@ -2707,7 +2756,7 @@ mod tests {
     assert_eq!((all.len(), names.len()), (1002, 1002));
     assert!(!names.iter().any(|x| x.starts_with(".h")));
     // Back to an earlier offset: listed again, the same entries.
-    assert_eq!(read(&mut t, 700)[0], all[700]);
+    assert_eq!(read(&mut t, all[699].0)[0], all[700]);
     assert_eq!(open_fh(&mut t, abi::OPENDIR, abi::ROOT_ID, 0).map(|_| ()), Ok(()));
   }
 
@@ -3192,6 +3241,43 @@ mod tests {
     // Back under a name the guest sees, it is the guest's again.
     std::fs::rename(t.dir.join(".hidden"), t.dir.join("visible")).unwrap();
     assert!(t.lookup(d, "new").is_ok());
+
+    // A file too, with one name.
+    let f = t.lookup(d, "new").unwrap().nodeid;
+    std::fs::rename(t.dir.join("visible/new"), t.dir.join(".new")).unwrap();
+    assert_eq!(t.open(f, 0).unwrap_err(), ESTALE);
+  }
+
+  /// What a directory lists is hidden as where it is now: the Mac may move it after a listing
+  /// began, into a folder on the way to a rule, which shows only the rule's name.
+  #[test]
+  fn listings_hide_as_where_they_are_now() {
+    let mut rules = Rules::new(false);
+    rules.home(Path::new(""));
+    rules.add(Path::new("Library/allowed"), false);
+    let mut t = T::with("listed-moved", &["d/allowed", "d/secret"], rules);
+    let d = t.lookup(abi::ROOT_ID, "d").unwrap().nodeid;
+    let fh = open_fh(&mut t, abi::OPENDIR, d, 0).unwrap();
+
+    let read = |t: &mut T, offset, size| {
+      let rd = abi::ReadIn { fh, offset, size, ..Default::default() };
+      let (e, b) = t.call(abi::READDIR, d, abi::bytes(&rd), size as usize);
+      assert_eq!(e, 0);
+      let (mut at, mut names) = (0, Vec::new());
+      while at < b.len() {
+        let x: abi::Dirent = abi::read(&b[at..]).unwrap();
+        let from = at + size_of::<abi::Dirent>();
+        names.push(String::from_utf8(b[from..from + x.namelen as usize].to_vec()).unwrap());
+        at += abi::dirent_size(x.namelen as usize);
+      }
+
+      names
+    };
+
+    // `.` and `..` read, the rest listed and kept.
+    assert_eq!(read(&mut t, 0, 64), [".", ".."]);
+    std::fs::rename(t.dir.join("d"), t.dir.join("Library")).unwrap();
+    assert_eq!(read(&mut t, 2, 4096), ["allowed"]);
   }
 
   #[test]
@@ -3204,11 +3290,22 @@ mod tests {
     let d = t.lookup(rw, "d").unwrap().nodeid;
     t.lookup(d, "f").unwrap();
 
-    // Moved there on the Mac: nothing is made in it, by any request.
+    // Moved there on the Mac: nothing is made in it or changed, by any request.
     std::fs::rename(t.dir.join("rw/d"), t.dir.join("ro/d")).unwrap();
     t.s.changed(&t.mac_path("rw/d"), 0x800 | 0x20000);
     assert_eq!(t.make(d, "new"), [-EROFS; 4]);
     assert!(!t.dir.join("ro/d/new").exists());
+    let sa = abi::SetattrIn { valid: abi::FATTR_MODE, mode: 0o700, ..Default::default() };
+    assert_eq!(t.call(abi::SETATTR, d, abi::bytes(&sa), 256).0, -EROFS);
+
+    // A file too, with one name.
+    std::fs::write(t.dir.join("rw/g"), b"keep").unwrap();
+    let g = t.lookup(rw, "g").unwrap().nodeid;
+    std::fs::rename(t.dir.join("rw/g"), t.dir.join("ro/g")).unwrap();
+    assert_eq!(t.open(g, 0o1002).unwrap_err(), EROFS); // O_TRUNC|O_RDWR
+    assert_eq!(t.call(abi::SETATTR, g, abi::bytes(&sa), 256).0, -EROFS);
+    assert_eq!(std::fs::read(t.dir.join("ro/g")).unwrap(), b"keep");
+    assert!(t.open(g, 0).is_ok());
   }
 
   #[test]
