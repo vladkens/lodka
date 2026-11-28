@@ -1070,6 +1070,9 @@ impl Server {
   /// place (`replace`): EROFS in or for what is read-only, EACCES for a hidden name, EBUSY for
   /// a name a rule holds.
   fn may_make(&self, parent: u64, name: &CStr, replace: bool) -> Result<Place, i32> {
+    // Opened by its path unless kept, the directory takes the class of where it is now: the Mac
+    // may have moved it, which drops what is kept.
+    self.dir(parent)?;
     let p = self.writable(parent)?.place;
     let place = self.rules.child(p, name.to_bytes());
     match place.class {
@@ -3189,6 +3192,23 @@ mod tests {
     // Back under a name the guest sees, it is the guest's again.
     std::fs::rename(t.dir.join(".hidden"), t.dir.join("visible")).unwrap();
     assert!(t.lookup(d, "new").is_ok());
+  }
+
+  #[test]
+  fn folders_moved_under_read_only_rules_are_read_only() {
+    let mut rules = Rules::new(false);
+    rules.add(Path::new("ro"), true);
+    let mut t = T::with("ro-move", &["ro/", "rw/d/f"], rules);
+    t.s.watched();
+    let rw = t.lookup(abi::ROOT_ID, "rw").unwrap().nodeid;
+    let d = t.lookup(rw, "d").unwrap().nodeid;
+    t.lookup(d, "f").unwrap();
+
+    // Moved there on the Mac: nothing is made in it, by any request.
+    std::fs::rename(t.dir.join("rw/d"), t.dir.join("ro/d")).unwrap();
+    t.s.changed(&t.mac_path("rw/d"), 0x800 | 0x20000);
+    assert_eq!(t.make(d, "new"), [-EROFS; 4]);
+    assert!(!t.dir.join("ro/d/new").exists());
   }
 
   #[test]
