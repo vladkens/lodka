@@ -1191,13 +1191,8 @@ impl Server {
   }
 
   fn open(&self, id: u64, flags: u32, open_flags: u32) -> Res {
-    // Linux's O_WRONLY, O_RDWR and O_TRUNC.
-    let rw = self.node(id)?.place.class == Class::Rw;
-    if flags & (3 | 0o1000) != 0 && !rw {
-      return Err(EROFS);
-    }
-
     // Only CREATE makes a file: here one would be made where the node's file was, if gone.
+    // EROFS for writing where it is read-only, as `open_node` finds it now.
     let fd = self.open_node(id, mac::open_flags(flags) & !(libc::O_CREAT | libc::O_EXCL))?;
     // A read-only file keeps its set-id bits, whatever the guest asks: as it is now, moved.
     let rw = self.node(id)?.place.class == Class::Rw;
@@ -3309,6 +3304,10 @@ mod tests {
     assert_eq!(t.call(abi::SETATTR, g, abi::bytes(&sa), 256).0, -EROFS);
     assert_eq!(std::fs::read(t.dir.join("ro/g")).unwrap(), b"keep");
     assert!(t.open(g, 0).is_ok());
+
+    // And back: read-write again.
+    std::fs::rename(t.dir.join("ro/g"), t.dir.join("rw/g")).unwrap();
+    assert!(t.open(g, 2).is_ok());
   }
 
   #[test]
