@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::dirs::{self, GIB, Settings, mkdir, running};
-use crate::{bad, context};
+use crate::{bad, context, share};
 
 const START_WAIT: Duration = Duration::from_secs(120);
 const STOP_WAIT: Duration = Duration::from_secs(30);
@@ -37,6 +37,7 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
   }
 
   dirs::guest_dir()?;
+  share::devices(&s.shares, &share::home()?)?;
   mkdir(&dirs::state_dir())?;
   let exe = signed()?;
   let log = File::create(dirs::log_file())?;
@@ -112,20 +113,28 @@ pub fn stop(force: bool) -> io::Result<()> {
   Ok(())
 }
 
+/// The VM's state and settings; the shares as the running VM has them, saved when it started.
 pub fn status() -> io::Result<()> {
   let s = Settings::load()?;
   let disk = fs::metadata(dirs::disk_file()).map(|x| x.blocks() * 512).unwrap_or(0);
-  let Some(pid) = running() else {
-    println!("stopped");
+  let settings = || {
     println!("sizes: {} cpus, {} GiB memory, {} GiB disk", s.cpus, s.memory, s.disk);
     println!("disk: {:.1} GiB used", disk as f64 / GIB as f64);
+    let home = share::home().unwrap_or_default();
+    for x in share::describe(&s.shares, &home) {
+      println!("{x}");
+    }
+  };
+
+  let Some(pid) = running() else {
+    println!("stopped");
+    settings();
     return Ok(());
   };
 
   let ip = fs::read_to_string(dirs::ip_file()).unwrap_or_else(|_| "unknown yet".into());
   println!("running, pid {pid}, docker {}", if docker_ping() { "up" } else { "not up yet" });
-  println!("sizes: {} cpus, {} GiB memory, {} GiB disk", s.cpus, s.memory, s.disk);
-  println!("disk: {:.1} GiB used", disk as f64 / GIB as f64);
+  settings();
   println!("address: {ip}");
   println!("docker: unix://{}", dirs::docker_sock().display());
   Ok(())

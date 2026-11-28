@@ -1,5 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
-//! The wire between lodka on the Mac and lodka-guest in its VM: vsock ports and control lines.
+//! The wire between lodka on the Mac and lodka-guest in its VM: vsock ports, control lines and
+//! the shared folders on the kernel command line.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -80,9 +81,59 @@ impl std::fmt::Display for Ctl {
   }
 }
 
+// MARK: Shared folders
+
+/// The kernel command line's word with the Mac folders' mount paths, in hex (a path may have
+/// spaces and commas), in the order of the virtio-fs devices: the one tagged `share_tag(i)` is
+/// mounted at the i-th. Empty when nothing is shared.
+pub fn shares_arg(paths: &[&str]) -> String {
+  if paths.is_empty() {
+    return String::new();
+  }
+
+  let hex: Vec<String> =
+    paths.iter().map(|x| x.bytes().map(|b| format!("{b:02x}")).collect()).collect();
+  format!("lodka.share={}", hex.join(","))
+}
+
+/// The mount paths `shares_arg` put on the command line; one that doesn't decode is left out.
+pub fn shares(cmdline: &str) -> Vec<String> {
+  let Some(arg) = cmdline.split_whitespace().find_map(|x| x.strip_prefix("lodka.share=")) else {
+    return Vec::new();
+  };
+
+  arg.split(',').filter_map(unhex).collect()
+}
+
+fn unhex(s: &str) -> Option<String> {
+  if s.is_empty() || !s.len().is_multiple_of(2) {
+    return None;
+  }
+
+  let bytes = (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok());
+  String::from_utf8(bytes.collect::<Option<Vec<u8>>>()?).ok()
+}
+
+/// The tag of the virtio-fs device for the i-th shared folder.
+pub fn share_tag(i: usize) -> String {
+  format!("lodka-share{i}")
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn shares_on_the_command_line() {
+    let paths = ["/Users/me", "/Volumes/My Disk, 2", "/Users/me/Проекты"];
+    let arg = shares_arg(&paths);
+    assert!(!arg.contains(' ') && arg.starts_with("lodka.share=2f55736572732f6d65,"));
+    assert_eq!(shares(&format!("console=hvc0 {arg} quiet")), paths);
+    assert_eq!(shares_arg(&[]), "");
+    assert!(shares("console=hvc0 quiet").is_empty());
+    assert_eq!(shares("lodka.share=2f78,zz,2f7,,2f79"), ["/x", "/y"]);
+    assert!(share_tag(15).len() <= 36);
+  }
 
   #[test]
   fn ctl_lines_round_trip() {

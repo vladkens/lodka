@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::{env, fmt, fs, io};
 
 use crate::bad;
+use crate::share::{self, Share};
 
 pub const GIB: u64 = 1 << 30;
 
@@ -167,14 +168,16 @@ pub struct Settings {
   pub memory: u32,
   /// GiB, the most the data disk grows to; it takes only what the guest writes.
   pub disk: u32,
+  /// The Mac folders in the VM, exactly these; none for `share = none`.
+  pub shares: Vec<Share>,
 }
 
 impl Default for Settings {
-  /// All the Mac's CPUs (an idle vCPU costs nothing), half its memory up to 8 GiB.
+  /// All the Mac's CPUs (an idle vCPU costs nothing), half its memory up to 8 GiB, the home.
   fn default() -> Settings {
     let cpus = sysctl_u64(c"hw.ncpu").unwrap_or(4) as u32;
     let memory = (sysctl_u64(c"hw.memsize").unwrap_or(8 * GIB) / GIB / 2).clamp(2, 8) as u32;
-    Settings { cpus, memory, disk: 64 }
+    Settings { cpus, memory, disk: 64, shares: vec![Share::home()] }
   }
 }
 
@@ -194,19 +197,27 @@ impl Settings {
 
   pub fn parse(text: &str) -> io::Result<Settings> {
     let mut s = Settings::default();
+    let mut shares = Vec::new();
     for line in text.lines().map(str::trim).filter(|x| !x.is_empty() && !x.starts_with('#')) {
       let (key, value) = line.split_once('=').ok_or_else(|| bad(format!("lodka.conf: {line}")))?;
-      let value: u32 = match value.trim().parse() {
-        Ok(0) | Err(_) => return Err(bad(format!("lodka.conf: not a positive number: {line}"))),
-        Ok(x) => x,
+      let value = value.trim();
+      let number = || match value.parse() {
+        Ok(0) | Err(_) => Err(bad(format!("lodka.conf: not a positive number: {line}"))),
+        Ok(x) => Ok(x),
       };
 
       match key.trim() {
-        "cpus" => s.cpus = value,
-        "memory" => s.memory = value,
-        "disk" => s.disk = value,
+        "cpus" => s.cpus = number()?,
+        "memory" => s.memory = number()?,
+        "disk" => s.disk = number()?,
+        "share" => shares.push(value),
         x => return Err(bad(format!("lodka.conf: unknown setting {x}"))),
       }
+    }
+
+    // No share line: the home.
+    if !shares.is_empty() {
+      s.shares = share::parse(&shares)?;
     }
 
     Ok(s)
@@ -224,7 +235,17 @@ impl Settings {
 impl fmt::Display for Settings {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     writeln!(f, "# lodka's VM; memory and disk in GiB")?;
-    writeln!(f, "cpus = {}\nmemory = {}\ndisk = {}", self.cpus, self.memory, self.disk)
+    writeln!(f, "cpus = {}\nmemory = {}\ndisk = {}", self.cpus, self.memory, self.disk)?;
+    writeln!(f, "# Mac folders in the VM: share = PATH or PATH:ro, a line each, or share = none")?;
+    if self.shares.is_empty() {
+      writeln!(f, "share = none")?;
+    }
+
+    for x in &self.shares {
+      writeln!(f, "share = {x}")?;
+    }
+
+    Ok(())
   }
 }
 
@@ -259,12 +280,20 @@ mod tests {
   fn settings() {
     let s = Settings::parse("# c\ncpus = 3\n\nmemory=6\n").unwrap();
     assert_eq!((s.cpus, s.memory, s.disk), (3, 6, 64));
-    for x in ["cpus", "cpus = 0", "cpus = x", "swap = 1"] {
+    assert_eq!(s.shares, [Share::home()]);
+    for x in ["cpus", "cpus = 0", "cpus = x", "swap = 1", "share =", "share = none\nshare = ~"] {
       assert!(Settings::parse(x).is_err(), "{x}");
     }
 
-    let s = Settings { cpus: 2, memory: 6, disk: 20 };
-    assert_eq!(Settings::parse(&s.to_string()).unwrap(), s);
+    let s = Settings::parse("share = ~/Code\nshare = /Volumes/a b:ro\n").unwrap();
+    let ro = |path: &str| Share { path: path.into(), ro: true };
+    assert_eq!(s.shares, [Share { path: "~/Code".into(), ro: false }, ro("/Volumes/a b")]);
+    assert!(Settings::parse("share = none").unwrap().shares.is_empty());
+
+    for shares in [vec![], vec![Share::home(), ro("~/.config")]] {
+      let s = Settings { cpus: 2, memory: 6, disk: 20, shares };
+      assert_eq!(Settings::parse(&s.to_string()).unwrap(), s);
+    }
   }
 
   #[test]

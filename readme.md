@@ -9,7 +9,8 @@ fast as OrbStack: its own VMM on Hypervisor.framework, no QEMU, no Virtualizatio
 - A small guest: a kernel with only what Docker needs, a read-only erofs root, Docker's data on a
   sparse disk that gives freed space back to the Mac.
 - Containers' ports on `localhost`; the VM's own address (new each start) reachable too.
-- The Mac's `/Users` in the VM at the same path: `docker run -v "$PWD:/app"` just works.
+- Your home in the VM at the same path: `docker run -v "$PWD:/app"` just works.
+- No `~/Library` or `~/.*` in the VM; read-only folders even its root can't change.
 - Memory the VM no longer uses goes back to the Mac, its idle file cache too.
 - `lodka ssh` into the VM as root, with a key lodka makes.
 
@@ -45,6 +46,24 @@ lodka status
 lodka stop
 lodka delete                       # the disk, with all images, containers and volumes
 ```
+
+## Folders
+
+The VM has your home at the same path, read-write, but not `~/Library` (keychains, browsers'
+cookies, mail) or the dot names in `~` (`~/.ssh`, `~/.aws`, `~/.zshrc`). `share` lines in
+`~/.config/lodka/lodka.conf` share exactly what they list instead, from the next `lodka start`:
+
+```conf
+share = ~                  # the default
+share = ~/.config/gh:ro    # read-only, though under a hidden name
+share = /Volumes/Data      # only folders under /Users and /Volumes
+# share = none             # nothing
+```
+
+A folder inside another one shared is a rule of it: seen even where it would be hidden, with its
+own mode, and the folders on the way to it list only it and are read-only. lodka's file server
+holds to this, not the guest: root in the VM sees nothing hidden and changes nothing read-only.
+`lodka status` lists what is shared.
 
 ## How it works
 
