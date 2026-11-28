@@ -13,7 +13,7 @@ usage:
                     start the VM; the sizes are kept for later starts
   lodka stop [--force]
                     power the VM off (--force: kill it)
-  lodka status      show whether the VM runs, its address and the Docker socket
+  lodka status      show whether the VM runs, what it shares, its address and the Docker socket
   lodka ssh [-- <command>...]
                     a root shell in the VM, or run a command there
   lodka delete [--force]
@@ -21,7 +21,14 @@ usage:
   lodka version
 
 Docker: `docker context use lodka`, a context `lodka start` adds, or DOCKER_HOST at the socket
-`lodka status` shows. Files, by the XDG Base Directory spec: settings in
+`lodka status` shows.
+
+Folders: the VM has your home at the same path, read-write, but not ~/Library or the dot names
+in ~ (~/.ssh, ~/.zshrc). `share` lines in lodka.conf share exactly what they list instead, from
+the next start: `share = ~/Code`, `share = ~/.config/gh:ro` (read-only), `share = none`; only
+folders under /Users and /Volumes.
+
+Files, by the XDG Base Directory spec: settings in
 ~/.config/lodka/lodka.conf (XDG_CONFIG_HOME), the disk and SSH key in ~/.local/share/lodka
 (XDG_DATA_HOME), logs and sockets in ~/.local/state/lodka (XDG_STATE_HOME).";
 

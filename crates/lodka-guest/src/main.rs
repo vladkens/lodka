@@ -154,26 +154,31 @@ fn var() -> io::Result<()> {
   mount("/var/lib/lodka/root", "/root", "", libc::MS_BIND, "")
 }
 
-/// The Mac's folders lodka shares, each at the path its tag names (`/Users`): virtio-fs devices
-/// list their tags in sysfs. Each file shows whoever asks as its owner, and macOS checks access
-/// as the Mac user (`caller_owns`, guest/patches); no setuid file there runs as root.
-/// Readahead goes past the kernel's 128 KiB, which halves a sequential read's speed: up to
-/// four requests of the largest size, 1 MiB, in flight.
+/// The Mac's folders lodka shares, each at its Mac path from the kernel command line, over a
+/// small tmpfs on /Users and /Volumes. The Mac's side refuses what is hidden or read-only, even
+/// to root here. Each file shows whoever asks as its owner, and macOS checks access as the Mac
+/// user (`caller_owns`, guest/patches); no setuid file there runs as root. Readahead past the
+/// kernel's 128 KiB, which halves a sequential read's speed: four 1 MiB requests in flight.
 fn shares() {
-  let Ok(dirs) = fs::read_dir("/sys/fs/virtiofs") else { return };
-  for x in dirs.flatten() {
-    let Ok(tag) = fs::read_to_string(x.path().join("tag")) else { continue };
-    let tag = tag.trim();
-    if !tag.starts_with('/') {
+  let paths = lodka_proto::shares(&fs::read_to_string("/proc/cmdline").unwrap_or_default());
+  for top in ["/Users", "/Volumes"] {
+    if !paths.iter().any(|x| x.starts_with(&format!("{top}/"))) {
       continue;
     }
 
-    if let Err(e) = mount(tag, tag, "virtiofs", NOSUID | NODEV, "caller_owns") {
-      log!("{tag}: {e}");
+    if let Err(e) = mount("tmpfs", top, "tmpfs", NOSUID | NODEV, "mode=0755,size=1m") {
+      log!("{top}: {e}");
+    }
+  }
+
+  for (i, path) in paths.iter().enumerate() {
+    let tag = lodka_proto::share_tag(i);
+    if let Err(e) = mount(&tag, path, "virtiofs", NOSUID | NODEV, "caller_owns") {
+      log!("{path}: {e}");
       continue;
     }
 
-    let Ok(dev) = fs::metadata(tag).map(|x| x.dev()) else { continue };
+    let Ok(dev) = fs::metadata(path).map(|x| x.dev()) else { continue };
     let bdi = format!("/sys/class/bdi/{}:{}/read_ahead_kb", libc::major(dev), libc::minor(dev));
     if let Err(e) = fs::write(&bdi, "4096") {
       log!("{bdi}: {e}");

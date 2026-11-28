@@ -8,6 +8,7 @@
 
 mod abi;
 mod mac;
+mod rules;
 mod server;
 mod watch;
 
@@ -16,6 +17,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub use rules::{Class, Place, Rules};
 use server::Server;
 
 use crate::mem::Mem;
@@ -125,16 +127,16 @@ impl Notes {
 }
 
 impl Fs {
-  /// Shares `root` under `tag` (at most 36 bytes), with `queues` request queues and as many
-  /// sync queues: one each per vCPU.
-  pub fn new(tag: &str, root: &Path, queues: usize) -> io::Result<Fs> {
+  /// Shares `root` under `tag` (at most 36 bytes), as `rules` let the guest see and change it,
+  /// with `queues` request queues and as many sync queues: one each per vCPU.
+  pub fn new(tag: &str, root: &Path, rules: Rules, queues: usize) -> io::Result<Fs> {
     if tag.is_empty() || tag.len() > 36 {
       return Err(io::Error::other(format!("virtio-fs: bad tag {tag:?}")));
     }
 
     raise_nofile();
     let queues = queues.max(1);
-    let server = Arc::new(Server::new(root)?);
+    let server = Arc::new(Server::new(root, rules)?);
     let wakes = (0..=queues).map(|_| Wake::new().map(Arc::new)).collect::<io::Result<_>>()?;
     let notes = Arc::new(Notes { pending: Mutex::default(), wake: Arc::new(Wake::new()?) });
     let (s, n) = (server.clone(), notes.clone());

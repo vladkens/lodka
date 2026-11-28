@@ -8,6 +8,7 @@ mod cli;
 mod context;
 mod dirs;
 mod ports;
+mod share;
 mod vm;
 
 use std::io;

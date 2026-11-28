@@ -12,7 +12,6 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,9 +27,9 @@ use lodka_vmm::machine::{Config, Machine, Stop, Stopper};
 use lodka_vmm::net::Net;
 use lodka_vmm::vsock::{self, Connector, Listener, Vsock};
 
-use crate::bad;
 use crate::dirs::{self, GIB, Settings, mkdir};
 use crate::ports::{Dial, Ports};
+use crate::{bad, share};
 
 /// How long the guest gets to power off after SIGTERM before the VM is stopped.
 const POWEROFF_WAIT: Duration = Duration::from_secs(15);
@@ -78,6 +77,13 @@ pub fn serve() -> io::Result<()> {
     cmdline += " lodka.blank";
   }
 
+  let home = share::home()?;
+  let shares = share::devices(&s.shares, &home)?;
+  fs::write(dirs::shares_file(), share::describe(&s.shares, &home).join("\n") + "\n")?;
+  if !shares.is_empty() {
+    cmdline += &format!(" {}", share::cmdline(&shares));
+  }
+
   let memory = s.memory as u64 * GIB;
   let cfg = Config {
     cpus: s.cpus as usize,
@@ -119,8 +125,12 @@ pub fn serve() -> io::Result<()> {
   m.add(Box::new(Blk::new(disk, false, "lodka-data", queues)?));
   m.add(Box::new(net));
   m.add(Box::new(vsock));
-  // The Mac user's folders at the same path, so `docker run -v "$PWD:/app"` works from them.
-  m.add(Box::new(Fs::new("/Users", Path::new("/Users"), queues)?));
+  // The Mac folders shared, each at its own path, so `docker run -v "$PWD:/app"` works from them.
+  for (i, x) in shares.iter().enumerate() {
+    let tag = lodka_proto::share_tag(i);
+    m.add(Box::new(Fs::new(&tag, &x.root.path, x.rules(&home), queues)?));
+  }
+
   // What the guest frees goes back to the Mac.
   m.add(Box::new(Balloon::new()?));
 
