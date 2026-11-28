@@ -79,6 +79,7 @@ pub fn serve() -> io::Result<()> {
 
   let home = share::home()?;
   let shares = share::devices(&s.shares, &home)?;
+  fs::write(dirs::shares_file(), share::describe(&s.shares, &home).join("\n") + "\n")?;
   if !shares.is_empty() {
     cmdline += &format!(" {}", share::cmdline(&shares));
   }

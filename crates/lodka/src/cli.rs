@@ -117,9 +117,14 @@ pub fn stop(force: bool) -> io::Result<()> {
 pub fn status() -> io::Result<()> {
   let s = Settings::load()?;
   let disk = fs::metadata(dirs::disk_file()).map(|x| x.blocks() * 512).unwrap_or(0);
-  let settings = || {
+  let settings = |running: bool| {
     println!("sizes: {} cpus, {} GiB memory, {} GiB disk", s.cpus, s.memory, s.disk);
     println!("disk: {:.1} GiB used", disk as f64 / GIB as f64);
+    if let Some(x) = running.then(|| fs::read_to_string(dirs::shares_file()).ok()).flatten() {
+      print!("{x}");
+      return;
+    }
+
     let home = share::home().unwrap_or_default();
     for x in share::describe(&s.shares, &home) {
       println!("{x}");
@@ -128,13 +133,13 @@ pub fn status() -> io::Result<()> {
 
   let Some(pid) = running() else {
     println!("stopped");
-    settings();
+    settings(false);
     return Ok(());
   };
 
   let ip = fs::read_to_string(dirs::ip_file()).unwrap_or_else(|_| "unknown yet".into());
   println!("running, pid {pid}, docker {}", if docker_ping() { "up" } else { "not up yet" });
-  settings();
+  settings(true);
   println!("address: {ip}");
   println!("docker: unix://{}", dirs::docker_sock().display());
   Ok(())

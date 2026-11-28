@@ -54,10 +54,13 @@ cookies, mail) or the dot names in `~` (`~/.ssh`, `~/.aws`, `~/.zshrc`). `share`
 `~/.config/lodka/lodka.conf` share exactly what they list instead, from the next `lodka start`:
 
 ```conf
-share = ~                  # the default
-share = ~/.config/gh:ro    # read-only, though under a hidden name
-share = /Volumes/Data      # only folders under /Users and /Volumes
-# share = none             # nothing
+# the default
+share = ~
+# read-only, though under a hidden name
+share = ~/.config/gh:ro
+# only folders under /Users and /Volumes
+share = /Volumes/Data
+# or nothing: share = none
 ```
 
 A folder inside another one shared is a rule of it: seen even where it would be hidden, with its
