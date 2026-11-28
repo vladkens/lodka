@@ -130,11 +130,12 @@ struct Listing {
 }
 
 impl Listing {
-  /// The next entries, listed after `changes` changes.
-  fn more(&mut self, fd: RawFd, changes: u64) -> Result<(), i32> {
+  /// The next entries, those `keep` keeps, listed after `changes` changes.
+  fn more(&mut self, fd: RawFd, changes: u64, keep: impl Fn(&[u8]) -> bool) -> Result<(), i32> {
     let mut new = Vec::new();
     let r = mac::list(fd, &mut new);
-    self.entries.extend(new.into_iter().map(|x| (x, changes)));
+    let new = new.into_iter().filter(|(name, _)| keep(name));
+    self.entries.extend(new.map(|x| (x, changes)));
     self.done = !matches!(r, Ok(true));
     self.lost = r.is_err();
     r.map(|_| ()).map_err(err)
@@ -1102,8 +1103,9 @@ impl Server {
     self.open_for_writing(id)
   }
 
-  /// The node, if the guest may change it by a file it opened: its class now, which a file
-  /// opened before a move keeps, as a descriptor does.
+  /// The node, if the guest may change it by a file it opened: by its class as last found, with
+  /// no new look at its path. Found read-only since, by another name or moved, it is read-only
+  /// for the files open before too.
   fn open_for_writing(&self, id: u64) -> Result<Node, i32> {
     let n = self.node(id)?;
     match n.place.class {
@@ -1532,6 +1534,7 @@ impl Server {
     let place = self.node(h.node)?.place;
     let fd = h.fd.as_raw_fd();
     let changes = self.changes.load(Ordering::SeqCst);
+    let keep = |name: &[u8]| self.rules.child(place, name).class != Class::Hidden;
     let mut list = h.list.lock().unwrap();
     // An offset is the index of the next entry, `.` and `..` first. The handle keeps only what
     // the guest is about to read: from the start or from before that, it is listed again.
@@ -1551,7 +1554,7 @@ impl Server {
         break;
       }
 
-      l.more(fd, changes)?;
+      l.more(fd, changes, keep)?;
     }
 
     let me = mac::fstat(fd).map_err(err)?;
@@ -1565,7 +1568,7 @@ impl Server {
           break;
         }
 
-        l.more(fd, changes)?;
+        l.more(fd, changes, keep)?;
         continue;
       }
 
@@ -1578,8 +1581,8 @@ impl Server {
         }
       };
 
-      // Hidden by where the directory is now, not where it was listed: the Mac may move it.
-      if i >= 2 && self.rules.child(place, name).class == Class::Hidden {
+      // What was listed before the Mac moved the directory is hidden as where it is now.
+      if i >= 2 && !keep(name) {
         i += 1;
         continue;
       }
@@ -2705,7 +2708,7 @@ mod tests {
 
   #[test]
   fn handles_and_listings_are_bounded() {
-    // A home, whose dot names no reply gives.
+    // A home, whose dot names are dropped from each piece listed.
     let mut rules = Rules::new(false);
     rules.home(Path::new(""));
     let mut t = T::with("bounds", &[], rules);
@@ -2756,7 +2759,7 @@ mod tests {
     assert_eq!((all.len(), names.len()), (1002, 1002));
     assert!(!names.iter().any(|x| x.starts_with(".h")));
     // Back to an earlier offset: listed again, the same entries.
-    assert_eq!(read(&mut t, all[699].0)[0], all[700]);
+    assert_eq!(read(&mut t, 700)[0], all[700]);
     assert_eq!(open_fh(&mut t, abi::OPENDIR, abi::ROOT_ID, 0).map(|_| ()), Ok(()));
   }
 
