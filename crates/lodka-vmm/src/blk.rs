@@ -2,11 +2,13 @@
 //! The virtio block device over a raw image file: the read-only root and the data disk. Reads
 //! and writes go straight between the file and guest memory (`preadv`/`pwritev`), a queue per
 //! vCPU, each served on a thread of its own; a discard punches a hole, so space Docker frees in
-//! the guest goes back to the Mac.
+//! the guest goes back to the Mac, and so does a write of zeroes: ext4's inode tables, which the
+//! guest zeroes after making or growing the file system, are 1 GiB of zeroes on a 64 GiB disk.
 
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use crate::mem::Mem;
@@ -18,12 +20,17 @@ const F_BLK_SIZE: u64 = 1 << 6;
 const F_FLUSH: u64 = 1 << 9;
 const F_MQ: u64 = 1 << 12;
 const F_DISCARD: u64 = 1 << 13;
+const F_WRITE_ZEROES: u64 = 1 << 14;
 
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
 const T_FLUSH: u32 = 4;
 const T_GET_ID: u32 = 8;
 const T_DISCARD: u32 = 11;
+const T_WRITE_ZEROES: u32 = 13;
+
+/// virtio_blk_discard_write_zeroes.flags, in its low byte: the zeroes may be a hole.
+const UNMAP: u8 = 1 << 0;
 
 const S_OK: u8 = 0;
 const S_IOERR: u8 = 1;
@@ -64,7 +71,7 @@ impl Device for Blk {
   }
 
   fn features(&self) -> u64 {
-    let rw = if self.disk.ro { F_RO } else { F_DISCARD };
+    let rw = if self.disk.ro { F_RO } else { F_DISCARD | F_WRITE_ZEROES };
     F_SEG_MAX | F_BLK_SIZE | F_FLUSH | F_MQ | rw
   }
 
@@ -72,9 +79,9 @@ impl Device for Blk {
     vec![256; self.wakes.len()]
   }
 
-  /// struct virtio_blk_config, up to the discard fields.
+  /// struct virtio_blk_config, up to the write zeroes fields.
   fn config(&self) -> Vec<u8> {
-    let mut c = vec![0u8; 48];
+    let mut c = vec![0u8; 60];
     c[0..8].copy_from_slice(&(self.disk.size / SECTOR).to_le_bytes());
     c[12..16].copy_from_slice(&SEG_MAX.to_le_bytes());
     c[20..24].copy_from_slice(&(SECTOR as u32).to_le_bytes());
@@ -82,6 +89,9 @@ impl Device for Blk {
     c[36..40].copy_from_slice(&(1u32 << 22).to_le_bytes()); // max_discard_sectors: 2 GiB
     c[40..44].copy_from_slice(&1u32.to_le_bytes()); // max_discard_seg
     c[44..48].copy_from_slice(&((HOLE / SECTOR) as u32).to_le_bytes());
+    c[48..52].copy_from_slice(&(1u32 << 22).to_le_bytes()); // max_write_zeroes_sectors: 2 GiB
+    c[52..56].copy_from_slice(&1u32.to_le_bytes()); // max_write_zeroes_seg
+    c[56] = 1; // write_zeroes_may_unmap
     c
   }
 
@@ -205,17 +215,22 @@ fn request(mem: &Mem, chain: &Chain, disk: &Disk, kind: u32, off: u64) -> io::Re
       buf[..n].copy_from_slice(&disk.id.as_bytes()[..n]);
       (S_OK, chain.write_at(mem, 0, &buf)?)
     }
-    T_DISCARD if !disk.ro => {
+    T_DISCARD | T_WRITE_ZEROES if !disk.ro => {
       // struct virtio_blk_discard_write_zeroes: sector, num_sectors, flags
       let mut seg = [0u8; 16];
       chain.read_at(mem, 16, &mut seg)?;
       let start = u64::from_le_bytes(seg[..8].try_into().unwrap()).saturating_mul(SECTOR);
       let len = u32::from_le_bytes(seg[8..12].try_into().unwrap()) as u64 * SECTOR;
+      let unmap = seg[12] & UNMAP != 0;
       if start.checked_add(len).is_none_or(|x| x > disk.size) {
         return Ok((S_IOERR, 0));
       }
 
-      punch(&disk.file, start, len)?;
+      match kind {
+        T_DISCARD => punch(&disk.file, start, len)?,
+        _ => zero(&disk.file, start, len, unmap)?,
+      }
+
       (S_OK, 0)
     }
     _ => (S_UNSUPP, 0),
@@ -244,5 +259,94 @@ fn punch(file: &File, start: u64, len: u64) -> io::Result<()> {
   match unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &arg) } {
     0 => Ok(()),
     _ => Err(io::Error::last_os_error()),
+  }
+}
+
+/// Zeroes `start..start + len`: the whole host blocks inside become a hole when the guest lets
+/// them go (`unmap`), the rest is written with zeroes.
+fn zero(file: &File, start: u64, len: u64, unmap: bool) -> io::Result<()> {
+  let end = start + len;
+  let (from, to) = (start.next_multiple_of(HOLE), end / HOLE * HOLE);
+  if !unmap || to <= from {
+    return write_zeroes(file, start, end);
+  }
+
+  write_zeroes(file, start, from)?;
+  // A file system without holes (APFS has them) gets the zeroes written instead.
+  if punch(file, from, to - from).is_err() {
+    write_zeroes(file, from, to)?;
+  }
+
+  write_zeroes(file, to, end)
+}
+
+/// Writes zeroes over `start..end`, at most 1 MiB at a time.
+fn write_zeroes(file: &File, start: u64, end: u64) -> io::Result<()> {
+  let buf = vec![0u8; end.saturating_sub(start).min(1 << 20) as usize];
+  let mut at = start;
+  while at < end {
+    let n = (end - at).min(buf.len() as u64) as usize;
+    file.write_all_at(&buf[..n], at)?;
+    at += n as u64;
+  }
+
+  Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use std::os::unix::fs::MetadataExt;
+
+  use super::*;
+
+  /// A file of `blocks` host blocks of 0xff.
+  fn full(name: &str, blocks: u64) -> File {
+    let path = std::env::temp_dir().join(format!("lodka-blk-{name}-{}", std::process::id()));
+    let file = File::options().read(true).write(true).create(true).truncate(true).open(&path);
+    let file = file.unwrap();
+    std::fs::remove_file(&path).unwrap();
+    file.write_all_at(&vec![0xff; (blocks * HOLE) as usize], 0).unwrap();
+    file.sync_all().unwrap();
+    file
+  }
+
+  fn bytes(file: &File) -> Vec<u8> {
+    let mut buf = vec![0u8; file.metadata().unwrap().len() as usize];
+    file.read_exact_at(&mut buf, 0).unwrap();
+    buf
+  }
+
+  fn zeroed(buf: &[u8], start: usize, end: usize) -> bool {
+    buf.iter().enumerate().all(|(i, x)| *x == if (start..end).contains(&i) { 0 } else { 0xff })
+  }
+
+  #[test]
+  fn write_zeroes_punch_the_whole_blocks_and_write_the_edges() {
+    let file = full("unmap", 4);
+    let before = file.metadata().unwrap().blocks();
+    let (start, len) = (HOLE - 512, 2 * HOLE + 1024);
+    zero(&file, start, len, true).unwrap();
+
+    assert!(zeroed(&bytes(&file), start as usize, (start + len) as usize));
+    // Two whole blocks are a hole now: st_blocks counts 512 bytes.
+    assert_eq!(file.metadata().unwrap().blocks(), before - 2 * HOLE / 512);
+  }
+
+  #[test]
+  fn write_zeroes_without_unmap_keep_the_blocks() {
+    let file = full("keep", 4);
+    let before = file.metadata().unwrap().blocks();
+    zero(&file, 512, 3 * HOLE, false).unwrap();
+
+    assert!(zeroed(&bytes(&file), 512, 512 + 3 * HOLE as usize));
+    assert_eq!(file.metadata().unwrap().blocks(), before);
+  }
+
+  #[test]
+  fn write_zeroes_inside_one_block_are_written() {
+    let file = full("small", 2);
+    zero(&file, 1024, 1024, true).unwrap();
+
+    assert!(zeroed(&bytes(&file), 1024, 2048));
   }
 }
