@@ -56,6 +56,8 @@ const MAX_COPY: u64 = 64 << 20;
 const MAX_XATTR: usize = 64 * 1024;
 /// Directories whose descriptors are kept for lookups in them.
 const DIRS: usize = 256;
+/// Listings the guest is reading at once, each with a descriptor: past this, the oldest goes.
+const LISTS: usize = 64;
 /// Nodes the guest may hold at once, some 150 bytes each: a guest kernel keeps far fewer inodes,
 /// one that never forgets gets ENOMEM.
 const NODES: usize = 4 << 20;
@@ -77,6 +79,10 @@ pub struct Server {
   dirs: Mutex<HashMap<u64, Arc<OwnedFd>>>,
   /// How many times they were dropped, counted with `dirs` held.
   dropped: AtomicU64,
+  /// The listings the guest is reading, oldest first.
+  lists: Mutex<Vec<Arc<Dirlist>>>,
+  /// The guest's kernel opens directories with no OPENDIR, told ENOSYS once.
+  no_opendir: AtomicBool,
   /// FSEvents tells the guest what changes on the Mac.
   watched: AtomicBool,
   /// The changes FSEvents saw so far: what was found before the last may be old.
@@ -118,6 +124,13 @@ struct Handle {
   /// The node it is open for, whose class counts as it is now: stricter as the guest finds the
   /// file by a read-only name too.
   node: u64,
+}
+
+/// A directory node's listing the guest reads, by a descriptor opened for it at offset 0: the
+/// guest's opens of a directory reach the server as no request.
+struct Dirlist {
+  node: u64,
+  fd: OwnedFd,
   list: Mutex<Listing>,
 }
 
@@ -131,6 +144,8 @@ struct Listing {
   done: bool,
   /// Where the descriptor is is unknown after an error: listed again from the start.
   lost: bool,
+  /// The offset after the last entry replied.
+  next: u64,
 }
 
 impl Listing {
@@ -212,6 +227,8 @@ impl Server {
       next_fh: AtomicU64::new(1),
       dirs: Mutex::new(HashMap::from([(abi::ROOT_ID, Arc::new(fd))])),
       dropped: AtomicU64::new(0),
+      lists: Mutex::default(),
+      no_opendir: AtomicBool::new(false),
       watched: AtomicBool::new(false),
       mac_changes: AtomicU64::new(0),
       changes: AtomicU64::new(0),
@@ -273,9 +290,15 @@ impl Server {
       return Vec::new();
     }
 
-    // Nothing of what the guest can't see, not even that it changed.
+    // Nothing of what the guest can't see, not even that it changed. But a folder it knows that
+    // moved to a hidden name drops its listing, which the guest would list again from its cache:
+    // listed by the server, it is ESTALE.
     match path.strip_prefix(self.root.as_bytes()) {
       Some(rel) if rel.starts_with(b"/") && self.rules.path(rel).class != Class::Hidden => {}
+      Some(rel) if rel.starts_with(b"/") && flags & MOVED != 0 => {
+        let st = lstat(path).filter(|x| x.is_dir());
+        return st.and_then(|x| self.known(&x)).map(|x| inval_inode(x, 0)).into_iter().collect();
+      }
       _ => return Vec::new(),
     }
 
@@ -292,10 +315,16 @@ impl Server {
     let mut out = Vec::new();
     let known = self.known(&st);
     if let Some(ino) = known {
-      // Contents dropped too, or only the attributes.
-      let off = if flags & (DATA | NAME) != 0 && !st.is_dir() { 0 } else { -1 };
-      let x = abi::NotifyInvalInodeOut { ino, off, len: 0 };
-      out.push(note(abi::NOTIFY_INVAL_INODE, &[abi::bytes(&x)]));
+      // Contents dropped too, or only the attributes. A folder's contents are its listing, which
+      // the guest keeps across opens: dropped when it moved or its mode changed, as each may
+      // take it away from the guest.
+      let off = match st.is_dir() {
+        false if flags & (DATA | NAME) != 0 => 0,
+        true if flags & (MOVED | META) != 0 => 0,
+        _ => -1,
+      };
+
+      out.push(inval_inode(ino, off));
     }
 
     let Some(parent) = parent else { return out };
@@ -578,13 +607,22 @@ impl Server {
       }
       abi::FSYNC | abi::FSYNCDIR => {
         let x: abi::FsyncIn = arg(r.args, 0)?;
-        let h = self.handle_fd(x.fh)?;
+        // A directory's by its node: the guest opens none here.
+        let (h, dir);
+        let fd = match r.h.opcode {
+          abi::FSYNCDIR => {
+            dir = self.dir(id)?;
+            dir.as_raw_fd()
+          }
+          _ => {
+            h = self.handle_fd(x.fh)?;
+            h.fd.as_raw_fd()
+          }
+        };
+
         // A barrier, as the data disk's flush: earlier writes reach the disk first.
         // SAFETY: fcntl and fsync on an open file.
-        let ok = unsafe {
-          libc::fcntl(h.fd.as_raw_fd(), libc::F_BARRIERFSYNC) == 0
-            || libc::fsync(h.fd.as_raw_fd()) == 0
-        };
+        let ok = unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) == 0 || libc::fsync(fd) == 0 };
         if !ok {
           return Err(os());
         }
@@ -592,12 +630,19 @@ impl Server {
         Ok(Out::Bytes(Vec::new()))
       }
       abi::OPENDIR => {
-        let fd = self.open_node(id, libc::O_RDONLY | libc::O_DIRECTORY)?;
-        let fh = self.add_handle(id, fd)?;
-        // Kept across opens while FSEvents tells the guest of changes, which bump its version.
-        let keep = if self.watched.load(Ordering::Relaxed) { abi::FOPEN_KEEP_CACHE } else { 0 };
+        // While FSEvents tells the guest of changes, which drop its listings, it keeps each across
+        // opens: told ENOSYS once, it sends no OPENDIR or RELEASEDIR, two round trips a directory
+        // (12 µs on an M2), keeps them (its default) and asks READDIR by the node.
+        let watched = self.watched.load(Ordering::Relaxed);
+        if watched && self.no_opendir.load(Ordering::Relaxed) {
+          return Err(ENOSYS);
+        }
+
+        // Else opened as a check, and listed by its node all the same.
+        self.open_node(id, libc::O_RDONLY | libc::O_DIRECTORY)?;
+        let keep = if watched { abi::FOPEN_KEEP_CACHE } else { 0 };
         let open_flags = abi::FOPEN_CACHE_DIR | keep;
-        reply(&abi::OpenOut { fh, open_flags, ..Default::default() })
+        reply(&abi::OpenOut { fh: 0, open_flags, ..Default::default() })
       }
       abi::READDIR => self.readdir(r, false),
       abi::READDIRPLUS => self.readdir(r, true),
@@ -711,6 +756,8 @@ impl Server {
       | abi::BIG_WRITES
       | abi::INIT_EXT;
     let flags = offered & want;
+    // The kernel's to offer, not ours to agree to.
+    self.no_opendir.store(offered & abi::NO_OPENDIR_SUPPORT != 0, Ordering::Relaxed);
     out.max_readahead = x.max_readahead;
     out.flags = flags as u32;
     out.flags2 = (flags >> 32) as u32;
@@ -790,6 +837,7 @@ impl Server {
 
     drop(n);
     self.dirs.lock().unwrap().remove(&id);
+    self.lists.lock().unwrap().retain(|x| x.node != id);
   }
 
   /// A path to the node's file now; ESTALE once it is gone, from the share too.
@@ -1227,7 +1275,7 @@ impl Server {
     }
 
     let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-    handles.insert(fh, Arc::new(Handle { fd, node, list: Mutex::default() }));
+    handles.insert(fh, Arc::new(Handle { fd, node }));
     Ok(fh)
   }
 
@@ -1591,20 +1639,55 @@ impl Server {
     Ok(Out::Bytes(Vec::new()))
   }
 
+  /// The directory node's listing to read on at `offset`, the index of the next entry with `.`
+  /// and `..` first: the one whose last reply it is in, else one opened now, at the start.
+  fn listing(&self, id: u64, offset: u64) -> Result<Arc<Dirlist>, i32> {
+    let from = (offset as usize).saturating_sub(2);
+    let lists = self.lists.lock().unwrap();
+    // The guest reads on from the last entry its reader took, at most a reply before where the
+    // reply ended: the listing that ended nearest after. One locked is another reader's, as the
+    // kernel sends a reader's READDIRs in turn.
+    let ahead = |x: &Dirlist| {
+      let l = x.list.try_lock().ok()?;
+      let ok = x.node == id && !l.lost && l.base <= from && offset <= l.next;
+      ok.then(|| l.next - offset)
+    };
+    let found = lists.iter().filter_map(|x| Some((ahead(x)?, x))).min_by_key(|x| x.0);
+    if offset != 0
+      && let Some((_, x)) = found
+    {
+      let x = x.clone();
+      drop(lists);
+      // Moved out of the share on the Mac while listed, it is no longer the guest's to list.
+      self.path(id)?;
+      return Ok(x);
+    }
+
+    drop(lists);
+    let fd = self.open_node(id, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    let x = Arc::new(Dirlist { node: id, fd, list: Mutex::default() });
+    let mut lists = self.lists.lock().unwrap();
+    if lists.len() >= LISTS {
+      lists.remove(0);
+    }
+
+    lists.push(x.clone());
+    Ok(x)
+  }
+
   fn readdir(&self, r: &Req, plus: bool) -> Res {
     let x: abi::ReadIn = arg(r.args, 0)?;
-    let h = self.handle_fd(x.fh)?;
-    // Moved out of the share on the Mac while open, it is no longer the guest's to list.
-    self.path(h.node)?;
-    let place = self.node(h.node)?.place;
-    let fd = h.fd.as_raw_fd();
+    let id = r.h.nodeid;
+    let listed = self.listing(id, x.offset)?;
+    let place = self.node(id)?.place;
+    let fd = listed.fd.as_raw_fd();
     let changes = self.changes.load(Ordering::SeqCst);
     let keep = |name: &[u8]| self.rules.child(place, name).class != Class::Hidden;
-    let mut list = h.list.lock().unwrap();
-    // An offset is the index of the next entry, `.` and `..` first. The handle keeps only what
-    // the guest is about to read: from the start or from before that, it is listed again.
+    let mut list = listed.list.lock().unwrap();
+    // A listing keeps only what the guest is about to read: from before that, as when another
+    // reader took it meanwhile, it is listed again.
     let from = (x.offset as usize).saturating_sub(2);
-    if x.offset == 0 || from < list.base || list.lost {
+    if from < list.base || list.lost {
       mac::rewind(fd).map_err(err)?;
       *list = Listing::default();
     }
@@ -1683,6 +1766,13 @@ impl Server {
       out.extend_from_slice(name);
       out.resize(out.len().next_multiple_of(8), 0);
       i += 1;
+    }
+
+    l.next = i as u64;
+    // Read to its end: the guest asks no more of it.
+    if out.is_empty() {
+      drop(list);
+      self.lists.lock().unwrap().retain(|x| !Arc::ptr_eq(x, &listed));
     }
 
     Ok(Out::Bytes(out))
@@ -1782,6 +1872,12 @@ fn note(code: i32, parts: &[&[u8]]) -> Vec<u8> {
 /// Every name the guest cached is looked up again: for when changes went unseen.
 pub fn inc_epoch() -> Vec<u8> {
   note(abi::NOTIFY_INC_EPOCH, &[])
+}
+
+/// The guest drops a node's attributes, and its pages or listing from `off` on: none with -1.
+fn inval_inode(ino: u64, off: i64) -> Vec<u8> {
+  let x = abi::NotifyInvalInodeOut { ino, off, len: 0 };
+  note(abi::NOTIFY_INVAL_INODE, &[abi::bytes(&x)])
 }
 
 /// The file `name` finds in `dir` when it is stored under another spelling: a case- or
@@ -2300,6 +2396,136 @@ mod tests {
     assert_eq!((e, b.len()), (0, 0));
   }
 
+  /// The INIT a kernel that offers `flags` sends.
+  fn init(t: &mut T, flags: u64) -> i32 {
+    let x = abi::InitIn {
+      major: abi::KERNEL_VERSION,
+      minor: abi::KERNEL_MINOR_VERSION,
+      flags: flags as u32,
+      flags2: (flags >> 32) as u32,
+      ..Default::default()
+    };
+    t.call(abi::INIT, 0, abi::bytes(&x), 256).0
+  }
+
+  /// The names a READDIR at `offset` gives, each with its offset.
+  fn read_dir(t: &mut T, node: u64, offset: u64, size: u32) -> Vec<(u64, String)> {
+    let rd = abi::ReadIn { offset, size, ..Default::default() };
+    let (e, b) = t.call(abi::READDIR, node, abi::bytes(&rd), size as usize);
+    assert_eq!(e, 0);
+    let (mut at, mut names) = (0, Vec::new());
+    while at < b.len() {
+      let d: abi::Dirent = abi::read(&b[at..]).unwrap();
+      let from = at + size_of::<abi::Dirent>();
+      names.push((d.off, String::from_utf8(b[from..from + d.namelen as usize].to_vec()).unwrap()));
+      at += abi::dirent_size(d.namelen as usize);
+    }
+
+    names
+  }
+
+  /// While FSEvents is watched, a kernel that can open directories with no request is told so:
+  /// it lists by the node alone, and syncs a directory by it.
+  #[test]
+  fn folders_open_with_no_opendir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut t = T::with("no-opendir", &["d/f", "u/"], Rules::new(false));
+    let d = t.lookup(abi::ROOT_ID, "d").unwrap().nodeid;
+    let u = t.lookup(abi::ROOT_ID, "u").unwrap().nodeid;
+    let mode = |m| std::fs::Permissions::from_mode(m);
+    std::fs::set_permissions(t.dir.join("u"), mode(0o300)).unwrap();
+    assert_eq!(init(&mut t, abi::NO_OPENDIR_SUPPORT), 0);
+
+    // Not watched: opened as a check, as by a kernel that can't.
+    assert_eq!(open_fh(&mut t, abi::OPENDIR, d, 0), Ok(0));
+    assert_eq!(open_fh(&mut t, abi::OPENDIR, u, 0), Err(EACCES));
+    t.s.watched();
+    assert_eq!(open_fh(&mut t, abi::OPENDIR, d, 0), Err(ENOSYS));
+    assert_eq!(open_fh(&mut t, abi::OPENDIR, u, 0), Err(ENOSYS));
+
+    let names: Vec<_> = read_dir(&mut t, d, 0, 4096).into_iter().map(|x| x.1).collect();
+    assert_eq!(names, [".", "..", "f"]);
+    assert_eq!(read_dir(&mut t, d, 3, 4096), []);
+    // One the user may not read is refused at its listing.
+    let rd = abi::ReadIn { size: 4096, ..Default::default() };
+    assert_eq!(t.call(abi::READDIR, u, abi::bytes(&rd), 4096).0, -EACCES);
+    std::fs::set_permissions(t.dir.join("u"), mode(0o755)).unwrap();
+    let fs = abi::FsyncIn::default();
+    assert_eq!(t.call(abi::FSYNCDIR, d, abi::bytes(&fs), 0).0, 0);
+
+    // A kernel that can't is never told ENOSYS.
+    assert_eq!(init(&mut t, 0), 0);
+    assert_eq!(open_fh(&mut t, abi::OPENDIR, d, 0), Ok(0));
+  }
+
+  /// Two readers of one folder in turn, each in small pieces and on from an entry before its
+  /// last reply's end, as when the reader's buffer filled: each lists every name once, from a
+  /// listing of its own.
+  #[test]
+  fn readers_of_one_folder_list_in_turn() {
+    let mut t = T::new("two-readers");
+    for i in 0..300 {
+      std::fs::write(t.dir.join(format!("f{i:03}")), b"").unwrap();
+    }
+
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    let (mut at_a, mut at_b) = (0, 0);
+    loop {
+      let x = read_dir(&mut t, abi::ROOT_ID, at_a, 512);
+      // The reader took all but the last two.
+      let took = x.len().saturating_sub(2).max(x.len().min(1));
+      a.extend(x[..took].iter().cloned());
+      at_a = a.last().map_or(at_a, |x| x.0);
+      let y = read_dir(&mut t, abi::ROOT_ID, at_b, 1024);
+      b.extend(y.iter().cloned());
+      at_b = b.last().map_or(at_b, |x| x.0);
+      if x.is_empty() && y.is_empty() {
+        break;
+      }
+
+      assert!(t.s.lists.lock().unwrap().len() <= 2, "a listing opened again");
+    }
+
+    for x in [a, b] {
+      let mut names: Vec<_> = x.into_iter().map(|x| x.1).collect();
+      assert_eq!(names.len(), 302);
+      names.sort();
+      names.dedup();
+      assert_eq!(names.len(), 302);
+    }
+
+    assert!(t.s.lists.lock().unwrap().is_empty());
+  }
+
+  /// A folder the guest knows drops its listing, which the guest keeps across opens, when it
+  /// moves or its mode changes on the Mac, also to a hidden name; not for other changes.
+  #[test]
+  fn moved_folders_drop_their_listing() {
+    let mut rules = Rules::new(false);
+    rules.home(Path::new(""));
+    let mut t = T::with("relist", &["d/", "e/", "u/"], rules);
+    let d = t.lookup(abi::ROOT_ID, "d").unwrap().nodeid;
+    let e = t.lookup(abi::ROOT_ID, "e").unwrap().nodeid;
+    let inodes = |n: &[Vec<u8>]| {
+      let x = n
+        .iter()
+        .filter(|x| abi::read::<abi::OutHeader>(x).unwrap().error == abi::NOTIFY_INVAL_INODE);
+      let x = x.map(|x| abi::read::<abi::NotifyInvalInodeOut>(&x[16..]).unwrap());
+      x.map(|x| (x.ino, x.off)).collect::<Vec<_>>()
+    };
+
+    assert_eq!(inodes(&t.s.changed(&t.mac_path("d"), 0x400 | 0x20000)), [(d, 0)]);
+    assert_eq!(inodes(&t.s.changed(&t.mac_path("d"), 0x8000 | 0x20000)), [(d, -1)]);
+    std::fs::rename(t.dir.join("d"), t.dir.join("d2")).unwrap();
+    assert_eq!(inodes(&t.s.changed(&t.mac_path("d2"), 0x800 | 0x20000)), [(d, 0)]);
+    std::fs::rename(t.dir.join("e"), t.dir.join(".e")).unwrap();
+    assert_eq!(inodes(&t.s.changed(&t.mac_path(".e"), 0x800 | 0x20000)), [(e, 0)]);
+    // Nothing of one it doesn't know.
+    std::fs::rename(t.dir.join("u"), t.dir.join(".u")).unwrap();
+    assert!(t.s.changed(&t.mac_path(".u"), 0x800 | 0x20000).is_empty());
+  }
+
   #[test]
   fn mkdir_symlink_unlink_setattr() {
     let mut t = T::new("ops");
@@ -2792,15 +3018,18 @@ mod tests {
       std::fs::write(t.dir.join(format!(".h{i:04}")), b"").unwrap();
     }
 
-    let a = open_fh(&mut t, abi::OPENDIR, abi::ROOT_ID, 0).unwrap();
-    let b = open_fh(&mut t, abi::OPENDIR, abi::ROOT_ID, 0).unwrap();
-    assert_eq!(open_fh(&mut t, abi::OPENDIR, abi::ROOT_ID, 0), Err(ENFILE));
-    let rl = abi::ReleaseIn { fh: b, ..Default::default() };
-    t.call(abi::RELEASEDIR, abi::ROOT_ID, abi::bytes(&rl), 0);
+    let f = t.lookup(abi::ROOT_ID, "f0000").unwrap().nodeid;
+    let a = open_fh(&mut t, abi::OPEN, f, 0).unwrap();
+    open_fh(&mut t, abi::OPEN, f, 0).unwrap();
+    assert_eq!(open_fh(&mut t, abi::OPEN, f, 0), Err(ENFILE));
+    t.call(abi::RELEASE, f, abi::bytes(&abi::ReleaseIn { fh: a, ..Default::default() }), 0);
+    assert!(open_fh(&mut t, abi::OPEN, f, 0).is_ok());
+    // A directory is opened as a check, and holds no handle.
+    assert_eq!(open_fh(&mut t, abi::OPENDIR, abi::ROOT_ID, 0), Ok(0));
 
     // Read in small pieces, as the guest does, from where the last one ended.
     let read = |t: &mut T, offset| {
-      let rd = abi::ReadIn { fh: a, offset, size: 512, ..Default::default() };
+      let rd = abi::ReadIn { offset, size: 512, ..Default::default() };
       let (e, b) = t.call(abi::READDIR, abi::ROOT_ID, abi::bytes(&rd), 512);
       assert_eq!(e, 0);
       let (mut at, mut names) = (0, Vec::new());
@@ -2812,8 +3041,9 @@ mod tests {
         at += abi::dirent_size(d.namelen as usize);
       }
 
-      let kept = t.s.handles.lock().unwrap()[&a].list.lock().unwrap().entries.len();
-      assert!(kept < 500, "a handle keeps {kept} entries");
+      let lists = t.s.lists.lock().unwrap();
+      let kept = lists.iter().map(|x| x.list.lock().unwrap().entries.len()).max();
+      assert!(kept.unwrap_or(0) < 500, "a listing keeps {kept:?} entries");
       names
     };
 
@@ -2832,9 +3062,15 @@ mod tests {
     names.dedup();
     assert_eq!((all.len(), names.len()), (1002, 1002));
     assert!(!names.iter().any(|x| x.starts_with(".h")));
-    // Back to an earlier offset: listed again, the same entries.
+    // Read to its end, a listing goes. Back to an earlier offset: listed again, the same entries.
+    assert!(t.s.lists.lock().unwrap().is_empty());
     assert_eq!(read(&mut t, 700)[0], all[700]);
-    assert_eq!(open_fh(&mut t, abi::OPENDIR, abi::ROOT_ID, 0).map(|_| ()), Ok(()));
+    // Listings the guest leaves unread go past LISTS, the oldest first.
+    for _ in 0..LISTS + 4 {
+      read(&mut t, 0);
+    }
+
+    assert_eq!(t.s.lists.lock().unwrap().len(), LISTS);
   }
 
   #[test]
