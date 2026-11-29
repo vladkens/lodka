@@ -85,6 +85,8 @@ pub const ASYNC_DIO: u64 = 1 << 15;
 pub const PARALLEL_DIROPS: u64 = 1 << 18;
 /// `InitOut.max_pages` is valid.
 pub const MAX_PAGES: u64 = 1 << 22;
+/// The kernel's: an OPENDIR answered ENOSYS opens every directory with no request.
+pub const NO_OPENDIR_SUPPORT: u64 = 1 << 24;
 /// Cache READLINK replies.
 pub const CACHE_SYMLINKS: u64 = 1 << 23;
 /// The kernel mounts directories that have `ATTR_SUBMOUNT`.
