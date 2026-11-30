@@ -4,7 +4,7 @@
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
@@ -213,7 +213,9 @@ pub fn ipv4(name: &str) -> Option<Ipv4Addr> {
   }
 }
 
-/// The TCP ports listened on for any address, from /proc/net/tcp and tcp6.
+/// The TCP ports listened on for every address or the loopback, from /proc/net/tcp and tcp6:
+/// those `agent::forward` reaches. A port Docker publishes on 127.0.0.1 only
+/// (`-p 127.0.0.1:5432:5432`) is one, as Docker Desktop has it on the Mac's localhost.
 pub fn listening_ports() -> Vec<u16> {
   let mut ports: Vec<u16> = ["/proc/net/tcp", "/proc/net/tcp6"]
     .into_iter()
@@ -234,8 +236,8 @@ fn parse_listening(text: &str) -> Vec<u16> {
     };
 
     let Some((addr, port)) = local.split_once(':') else { continue };
-    if state != "0A" || addr.bytes().any(|x| x != b'0') {
-      continue; // not LISTEN, or not on every address
+    if state != "0A" || !reachable(addr) {
+      continue; // not LISTEN, or on an address `forward` doesn't dial
     }
 
     if let Ok(port) = u16::from_str_radix(port, 16) {
@@ -246,6 +248,31 @@ fn parse_listening(text: &str) -> Vec<u16> {
   ports
 }
 
+/// Whether a local address of /proc/net/tcp or tcp6 is every address or the loopback. The kernel
+/// prints each 32-bit word of the address as hex in the CPU's order, little-endian here.
+fn reachable(addr: &str) -> bool {
+  if !addr.len().is_multiple_of(8) {
+    return false;
+  }
+
+  let mut bytes = Vec::new();
+  for i in (0..addr.len()).step_by(8) {
+    let Some(word) = addr.get(i..i + 8).and_then(|x| u32::from_str_radix(x, 16).ok()) else {
+      return false;
+    };
+
+    bytes.extend(word.to_le_bytes());
+  }
+
+  if let Ok(x) = <[u8; 4]>::try_from(bytes.as_slice()) {
+    let ip = Ipv4Addr::from(x);
+    return ip.is_unspecified() || ip == Ipv4Addr::LOCALHOST;
+  }
+
+  let ip = <[u8; 16]>::try_from(bytes.as_slice()).map(Ipv6Addr::from);
+  ip.is_ok_and(|x| x.is_unspecified() || x == Ipv6Addr::LOCALHOST)
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -254,12 +281,34 @@ mod tests {
   fn listening() {
     let tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1
-   1: 0100007F:0CEA 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 2 1
-   2: 0F02000A:0016 0202000A:C350 01 00000000:00000000 00:00000000 00000000     0        0 3 1";
-    assert_eq!(parse_listening(tcp), [8080]);
+   1: 0100007F:1538 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 2 1
+   2: 0F02000A:0016 0202000A:C350 01 00000000:00000000 00:00000000 00000000     0        0 3 1
+   3: 0200007F:0CEA 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 4 1
+   4: 0F02000A:1F91 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 5 1";
+    assert_eq!(parse_listening(tcp), [8080, 5432]);
 
     let tcp6 = "  sl  local_address remote_address st
-   0: 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 0A 0";
-    assert_eq!(parse_listening(tcp6), [443]);
+   0: 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 0A 0
+   1: 00000000000000000000000001000000:1F92 00000000000000000000000000000000:0000 0A 0
+   2: 000080FE00000000FF0F0002FE0A0F00:1F93 00000000000000000000000000000000:0000 0A 0";
+    assert_eq!(parse_listening(tcp6), [443, 8082]);
+  }
+
+  #[test]
+  fn reachable_addresses() {
+    for (addr, want) in [
+      ("00000000", true),
+      ("0100007F", true),  // 127.0.0.1
+      ("0200007F", false), // 127.0.0.2
+      ("0F02000A", false), // 10.0.2.15
+      ("00000000000000000000000000000000", true),
+      ("00000000000000000000000001000000", true),  // ::1
+      ("0000000000000000FFFF00000100007F", false), // ::ffff:127.0.0.1
+      ("0100007", false),
+      ("zz00007F", false),
+      ("", false),
+    ] {
+      assert_eq!(reachable(addr), want, "{addr}");
+    }
   }
 }
