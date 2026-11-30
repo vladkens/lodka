@@ -95,7 +95,7 @@ pub fn serve() -> io::Result<()> {
   let mut m = Machine::new(cfg)?;
   let net = Net::start()?;
   let mac = net.mac.map(|x| format!("{x:02x}")).join(":");
-  eprintln!("lodka: {} cpus, {} GiB memory, mac {mac}", s.cpus, s.memory);
+  eprintln!("lodka: {} cpus, {} GiB memory, mac {mac}, mtu {}", s.cpus, s.memory, net.mtu);
 
   let ctl = Arc::new(Control {
     cur: Mutex::default(),
