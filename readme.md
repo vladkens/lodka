@@ -23,6 +23,7 @@ fast as OrbStack: its own VMM on Hypervisor.framework, no QEMU, no Virtualizatio
 - 🔒 No `~/Library` or `~/.*` in the VM; read-only folders even its root can't change
 - 🧠 Memory the VM no longer uses goes back to the Mac, its idle file cache too
 - 🔑 `lodka ssh` into the VM as root, with a key lodka makes
+- ⚡ The Mac's folders in containers 5× faster than in OrbStack: see [Speed](#-speed)
 
 Requires a Mac with Apple silicon on macOS 26 or later.
 
@@ -77,6 +78,30 @@ A folder inside another one shared is a rule of it: seen even where it would be 
 own mode, and the folders on the way to it list only it and are read-only. lodka's file server
 holds to this, not the guest: root in the VM sees nothing hidden and changes nothing read-only.
 `lodka status` lists what is shared.
+
+## ⚡ Speed
+
+How fast each VM does a developer's daily work, and what it costs idle. Every VM gets 4 CPUs
+and 8 GiB and runs alone on the Mac, with the same image.
+
+| VM | `git status` | `npm ci` | `docker build` | `docker run` | Start | Idle memory |
+|---|---:|---:|---:|---:|---:|---:|
+| **lodka** | **47ms** | 1.44s | **7.4s** | 213ms | 1.4s | **536MB** |
+| [OrbStack](https://orbstack.dev) | 241ms | **1.23s** | 7.8s | 227ms | **1.1s** | 542MB |
+| [Colima](https://github.com/abiosoft/colima) | 1098ms | 2.49s | 8.0s | 155ms | 13.0s | 1763MB |
+| [Docker Desktop](https://www.docker.com/products/docker-desktop/) | 882ms | 2.92s | 9.1s | **150ms** | 3.1s | 1391MB |
+| lodka against the best other | 5.2× faster | 17% slower | 6% faster | 41% slower | 33% slower | the same |
+
+*`git status`* runs in kubernetes (32 thousand files) in a folder of the Mac that a container
+mounts; *`npm ci`* installs 489 packages from a local cache into such a folder. *`docker build`*
+builds a small TypeScript app with no cache, offline. *`docker run`* is a warm `docker run --rm`.
+*Start* is the time until Docker answers. *Idle memory* is what the VM's processes take on the Mac
+after 5 min with no containers. The numbers are medians of 3 rounds, on a MacBook Pro with an
+Apple M2 and 24 GB, macOS 27.
+
+The first `git status` after a start, `find`, Mac edits seen through inotify, `npm ci` and 1 GiB
+written inside a container, the stop, idle CPU, the versions and the method are in
+[docs/benchmarks.md](docs/benchmarks.md).
 
 ## ⚙️ How it works
 
