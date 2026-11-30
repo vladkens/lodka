@@ -18,20 +18,19 @@ pub fn help() -> String {
     ("", format!("{} asks nothing", c("--force"))),
     ("version", "Show lodka's version".into()),
   ];
-  let cmds: Vec<String> = (cmds.iter())
-    .map(|(name, what)| format!("  {}{} {what}", c(name), " ".repeat(8 - name.len())))
-    .collect();
+  let cmds: Vec<String> =
+    cmds.iter().map(|(name, what)| format!("  {} {what}", c(&format!("{name:<8}")))).collect();
   let shares =
     [("share = ~/Code", ""), ("share = ~/.config/gh:ro", "  read-only"), ("share = none", "")];
   let shares: Vec<String> =
     shares.iter().map(|(x, what)| format!("    {}{}", c(x), ui::dim(what))).collect();
   let files = [
     ("~/.config/lodka/lodka.conf", "settings ($XDG_CONFIG_HOME)"),
-    ("~/.local/share/lodka      ", "the disk and SSH key ($XDG_DATA_HOME)"),
-    ("~/.local/state/lodka      ", "logs and the Docker socket ($XDG_STATE_HOME)"),
+    ("~/.local/share/lodka", "the disk and SSH key ($XDG_DATA_HOME)"),
+    ("~/.local/state/lodka", "logs and the Docker socket ($XDG_STATE_HOME)"),
   ];
   let files: Vec<String> =
-    files.iter().map(|(path, what)| format!("  {}  {what}", c(path))).collect();
+    files.iter().map(|(path, what)| format!("  {} {what}", c(&format!("{path:<27}")))).collect();
 
   format!(
     "{} {}: a small, fast Docker VM for Apple silicon Macs\n\n\
@@ -62,32 +61,8 @@ pub fn help() -> String {
 
 /// Docker's commands, which a person may try as lodka's: `lodka ps`. Not those lodka could mean
 /// too (`restart`, `rm`, `kill`).
-const DOCKER: [&str; 24] = [
-  "attach",
-  "build",
-  "buildx",
-  "compose",
-  "container",
-  "cp",
-  "create",
-  "exec",
-  "image",
-  "images",
-  "info",
-  "inspect",
-  "login",
-  "logs",
-  "network",
-  "ps",
-  "pull",
-  "push",
-  "run",
-  "stats",
-  "system",
-  "tag",
-  "top",
-  "volume",
-];
+const DOCKER: &str = "attach build buildx compose container cp create exec image images info inspect \
+                      login logs network ps pull push run stats system tag top volume";
 
 #[derive(Debug, PartialEq)]
 pub enum Cmd {
@@ -118,8 +93,9 @@ impl Cmd {
     let Some(cmd) = args.next() else { return Ok(Cmd::Help) };
     let mut rest: Vec<String> = args.collect();
 
-    if DOCKER.contains(&cmd.as_str()) {
-      let line = [&[cmd.clone()][..], &rest].concat().join(" ");
+    if DOCKER.split_whitespace().any(|x| x == cmd) {
+      let line = format!("{cmd} {}", rest.join(" "));
+      let line = line.trim_end();
       return Err(bad(format!("unknown command {cmd}: lodka runs Docker, so run docker {line}")));
     }
 
