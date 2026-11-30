@@ -3,34 +3,66 @@
 
 use std::io;
 
-use crate::bad;
+use crate::{bad, ui};
 
-pub const HELP: &str = "\
-lodka: a small, fast Docker VM for Apple silicon Macs
+/// `lodka help`: the commands, how Docker reaches the VM, the folders and lodka's files.
+pub fn help() -> String {
+  let (b, c) = (|x: &str| ui::bold(x), |x: &str| ui::cmd(x));
+  let cmds = [
+    ("start", "Start the VM and point Docker at it".to_string()),
+    ("", format!("{}: sizes, kept for later starts", c("--cpus <n> --memory <GiB> --disk <GiB>"))),
+    ("stop", format!("Power the VM off; {} kills it", c("--force"))),
+    ("status", "Show whether the VM runs, its sizes, folders, address and Docker socket".into()),
+    ("ssh", format!("Open a root shell in the VM; {} runs one there", c("lodka ssh -- <command>"))),
+    ("delete", "Delete the VM's disk with all images, containers and volumes".into()),
+    ("", format!("{} asks nothing", c("--force"))),
+    ("version", "Show lodka's version".into()),
+  ];
+  let cmds: Vec<String> =
+    cmds.iter().map(|(name, what)| format!("  {} {what}", c(&format!("{name:<8}")))).collect();
+  let shares =
+    [("share = ~/Code", ""), ("share = ~/.config/gh:ro", "  read-only"), ("share = none", "")];
+  let shares: Vec<String> =
+    shares.iter().map(|(x, what)| format!("    {}{}", c(x), ui::dim(what))).collect();
+  let files = [
+    ("~/.config/lodka/lodka.conf", "settings ($XDG_CONFIG_HOME)"),
+    ("~/.local/share/lodka", "the disk and SSH key ($XDG_DATA_HOME)"),
+    ("~/.local/state/lodka", "logs and the Docker socket ($XDG_STATE_HOME)"),
+  ];
+  let files: Vec<String> =
+    files.iter().map(|(path, what)| format!("  {} {what}", c(&format!("{path:<27}")))).collect();
 
-usage:
-  lodka start [--cpus <n>] [--memory <GiB>] [--disk <GiB>]
-                    start the VM; the sizes are kept for later starts
-  lodka stop [--force]
-                    power the VM off (--force: kill it)
-  lodka status      show whether the VM runs, what it shares, its address and the Docker socket
-  lodka ssh [-- <command>...]
-                    a root shell in the VM, or run a command there
-  lodka delete [--force]
-                    stop the VM and delete its disk, with all images and volumes
-  lodka version
+  format!(
+    "{} {}: a small, fast Docker VM for Apple silicon Macs\n\n\
+     {} lodka <command>\n\n\
+     {}\n{}\n\n\
+     {}\n  {} makes {} Docker's current context, for {} in every shell;\n  \
+     DOCKER_HOST set in a shell wins over it.\n\n\
+     {}\n  Your home is in the VM at the same path, without ~/Library and the dot names in ~\n  \
+     (~/.ssh, ~/.zshrc). {} lines in lodka.conf share exactly what they list instead, from\n  \
+     the next start; only folders under /Users and /Volumes:\n{}\n\n\
+     {}\n{}",
+    b("lodka"),
+    env!("CARGO_PKG_VERSION"),
+    b("Usage:"),
+    b("Commands:"),
+    cmds.join("\n"),
+    b("Docker:"),
+    c("lodka start"),
+    b("lodka"),
+    c("docker"),
+    b("Folders:"),
+    c("share"),
+    shares.join("\n"),
+    b("Files:"),
+    files.join("\n"),
+  )
+}
 
-Docker: `docker context use lodka`, a context `lodka start` adds, or DOCKER_HOST at the socket
-`lodka status` shows.
-
-Folders: the VM has your home at the same path, read-write, but not ~/Library or the dot names
-in ~ (~/.ssh, ~/.zshrc). `share` lines in lodka.conf share exactly what they list instead, from
-the next start: `share = ~/Code`, `share = ~/.config/gh:ro` (read-only), `share = none`; only
-folders under /Users and /Volumes.
-
-Files, by the XDG Base Directory spec: settings in
-~/.config/lodka/lodka.conf (XDG_CONFIG_HOME), the disk and SSH key in ~/.local/share/lodka
-(XDG_DATA_HOME), logs and sockets in ~/.local/state/lodka (XDG_STATE_HOME).";
+/// Docker's commands, which a person may try as lodka's: `lodka ps`. Not those lodka could mean
+/// too (`restart`, `rm`, `kill`).
+const DOCKER: &str = "attach build buildx compose container cp create exec image images info inspect \
+                      login logs network ps pull push run stats system tag top volume";
 
 #[derive(Debug, PartialEq)]
 pub enum Cmd {
@@ -60,6 +92,12 @@ impl Cmd {
     let mut args = args.into_iter();
     let Some(cmd) = args.next() else { return Ok(Cmd::Help) };
     let mut rest: Vec<String> = args.collect();
+
+    if DOCKER.split_whitespace().any(|x| x == cmd) {
+      let line = format!("{cmd} {}", rest.join(" "));
+      let line = line.trim_end();
+      return Err(bad(format!("unknown command {cmd}: lodka runs Docker, so run docker {line}")));
+    }
 
     if cmd == "ssh" {
       if rest.first().is_some_and(|x| x == "--") {
@@ -106,7 +144,7 @@ impl Cmd {
       "status" => Cmd::Status,
       "delete" => Cmd::Delete { force },
       "_vm" => Cmd::Vm,
-      _ => return Err(bad(format!("unknown command {cmd}; see lodka help"))),
+      _ => return Err(bad(format!("unknown command {cmd}: see lodka help"))),
     };
 
     Ok(cmd)
@@ -136,6 +174,13 @@ mod tests {
     assert_eq!(args("ssh").unwrap(), Cmd::Ssh { cmd: vec![] });
     assert_eq!(args("ssh -- ls -la").unwrap(), Cmd::Ssh { cmd: vec!["ls".into(), "-la".into()] });
     assert_eq!(args("ssh uname -a").unwrap(), Cmd::Ssh { cmd: vec!["uname".into(), "-a".into()] });
+  }
+
+  #[test]
+  fn a_docker_command_says_to_run_it_with_docker() {
+    let err = args("ps -a").unwrap_err().to_string();
+    assert_eq!(err, "unknown command ps: lodka runs Docker, so run docker ps -a");
+    assert_eq!(args("nope").unwrap_err().to_string(), "unknown command nope: see lodka help");
   }
 
   #[test]
