@@ -2,7 +2,7 @@
 
 <div align="center">
 
-**A small, fast Docker VM for Apple silicon Macs**
+**A fast, open Docker Desktop alternative for Apple silicon Macs**
 
 [<img src="https://badges.ws/github/release/vladkens/lodka" alt="version" />](https://github.com/vladkens/lodka/releases)
 [<img src="https://badges.ws/github/license/vladkens/lodka" alt="license" />](https://github.com/vladkens/lodka/blob/main/LICENSE)
@@ -10,8 +10,16 @@
 
 </div>
 
-lodka runs Docker in a small Linux VM, started from the terminal as Colima is, and aims to be as
-fast as OrbStack: its own VMM on Hypervisor.framework, no QEMU, no Virtualization.framework.
+lodka runs Docker on your Mac. macOS has no Docker of its own: containers need a Linux kernel, so
+Docker Desktop, OrbStack and Colima each run a small Linux VM and point the `docker` command at
+it. lodka is such a VM, free and open, run from the terminal as Colima is and as fast as OrbStack:
+its own VMM on Hypervisor.framework, no QEMU, no Virtualization.framework.
+
+```sh
+brew install vladkens/tap/lodka docker
+lodka start                   # Docker is up in about a second
+docker run --rm hello-world   # then the docker commands you know
+```
 
 ## 🌟 Features
 
@@ -30,7 +38,7 @@ Requires a Mac with Apple silicon on macOS 26 or later.
 ## 📥 Installation
 
 ```sh
-brew install vladkens/tap/lodka
+brew install vladkens/tap/lodka docker   # docker: the Docker CLI, if you have none yet
 ```
 
 Or from the sources:
@@ -58,7 +66,12 @@ lodka delete                       # the disk, with all images, containers and v
 ```
 
 `lodka start` makes `lodka` Docker's current context, as `colima start` does, so `docker` talks to
-the VM in every shell; `DOCKER_HOST` set in a shell wins over it.
+the VM in every shell; `DOCKER_HOST` set in a shell wins over it. lodka only runs the VM: images,
+containers and volumes are Docker's, with its own commands.
+
+The CPUs and memory are a ceiling, not a reservation: a vCPU is a thread that sleeps while the
+containers do nothing, and the Mac gives the VM memory only as it uses it, taking it back once it
+is freed. Idle, the VM takes about 1% of one core and 0.5 GB.
 
 ## 📂 Folders
 
