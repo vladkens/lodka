@@ -2,7 +2,8 @@
 
 How fast each Docker VM does a developer's everyday work on a Mac: commands in the Mac's folders
 from a container, containers and builds, the start and the stop, and what it costs idle. Every VM
-gets the same CPUs and memory and runs alone on one Mac, with the same image.
+gets the same CPUs and memory, no containers of its own, and runs alone on one Mac, with the
+same image.
 
 ## The Mac's folders in a container
 
@@ -10,7 +11,7 @@ gets the same CPUs and memory and runs alone on one Mac, with the same image.
 |---|---:|---:|---:|---:|---:|---:|
 | lodka | **47ms** | **0.4s** | **58ms** | 1.44s | **13ms** | 13ms |
 | OrbStack | 241ms | 3.2s | 248ms | **1.23s** | 14ms | **11ms** |
-| Colima | 1098ms | 8.9s | 1025ms | 2.49s | none | 996ms |
+| Colima | 1076ms | 9.2s | 1005ms | 2.46s | none | 992ms |
 | Docker Desktop | 882ms | 7.3s | 1134ms | 2.92s | 15ms | 12ms |
 | The Mac itself | 143ms |  | 221ms | 1.00s |  |  |
 | lodka against the best other | 5.2× faster | 8.1× faster | 4.3× faster | 17% slower | 7% faster | 18% slower |
@@ -21,35 +22,41 @@ gets the same CPUs and memory and runs alone on one Mac, with the same image.
 |---|---:|---:|---:|---:|
 | lodka | 213ms | 1.17s | 1.2s | **7.4s** |
 | OrbStack | 227ms | **0.98s** | 1.6s | 7.8s |
-| Colima | 155ms | 1.18s | **0.9s** | 8.0s |
-| Docker Desktop | **150ms** | 1.32s | 1.5s | 9.1s |
-| lodka against the best other | 41% slower | 19% slower | 32% slower | 6% faster |
+| Colima | **134ms** | 1.16s | **1.1s** | 7.4s |
+| Docker Desktop | 150ms | 1.32s | 1.5s | 9.1s |
+| lodka against the best other | 1.6× slower | 19% slower | 3% slower | the same |
 
 ## The VM
 
 | | Start | Stop |
 |---|---:|---:|
-| lodka | 1.4s | **1.3s** |
+| lodka | 1.4s | 1.3s¹ |
 | OrbStack | **1.1s** | 1.9s |
-| Colima | 13.0s | 12.6s |
+| Colima | 10.0s | 2.2s |
 | Docker Desktop | 3.1s | 11.3s |
-| lodka against the best other | 33% slower | 29% faster |
+| lodka against the best other | 33% slower | 29% faster¹ |
+
+¹ Not a fair win yet: lodka's stop doesn't unmount Docker's data disk cleanly, so its next start
+replays the disk's journal, and part of the stop's work moves into the start.
 
 ## Idle
 
 | | Memory at 10 s | Memory at 5 min | CPU | Disk writes |
 |---|---:|---:|---:|---:|
-| lodka | **534MB** | **536MB** | 1.0% | **0.0MB** |
-| OrbStack | 940MB | 542MB | **0.3%** | 0.7MB |
-| Colima | 1759MB | 1763MB | 1.4% | 7.1MB |
-| Docker Desktop | 1395MB | 1391MB | 1.2% | **0.0MB** |
-| lodka against the best other | 1.8× less | the same | 3.1× more | the same |
+| lodka | **530MB** | **526MB** | 1.0% | **0.0MB** |
+| OrbStack | 938MB | 544MB | **0.3%** | 0.7MB |
+| Colima | 1179MB | 1187MB | 1.2% | 5.3MB |
+| Docker Desktop | 1391MB | 1386MB | 1.2% | **0.0MB** |
+| lodka against the best other | 1.8× less | 3% less | 3.3× more | the same |
 
 ## How it's measured
 
 - Every VM gets 4 CPUs and 8 GiB in its own settings. The script starts each VM, measures it and
   stops it, so one runs at a time; the rounds take the VMs in turn, each round starting with the
   next one. A number is the median of 3 rounds, each the median of its own runs.
+- Colima ran in a profile of its own, made for the bench with the default profile's settings
+  (`vz`, virtiofs, Rosetta, 4 CPUs, 8 GiB) and no containers: the default one held six, which
+  took memory even paused. Its rounds were taken after the others', on their own.
 - The folders: kubernetes at a fixed commit (32 thousand files) and an npm project of 489
   packages, in a folder of the Mac that the container mounts at the same path. Each VM keeps its
   own git index of kubernetes, so that none rewrites another's.
@@ -60,19 +67,21 @@ gets the same CPUs and memory and runs alone on one Mac, with the same image.
   before each; in the Mac's folder, then on the container's own disk.
 - Mac edit: a file in the folder changed on the Mac 5 times, and how soon a loop in the container
   sees its new size: by inotify (`fs.watch`), and by `stat` in a busy loop. Colima delivers no
-  inotify events for changes made on the Mac; its `stat` sees them after about 1 s.
+  inotify events for changes made on the Mac (its `--mount-inotify` is off by default); its `stat`
+  sees them after about 1 s.
 - `docker run`: `docker run --rm` of the bench image running `true`, 10 runs, timed on the Mac.
 - 1 GiB written: `dd if=/dev/zero bs=1M count=1024 conv=fsync` on the container's disk, 3 runs.
 - `docker build`: `--no-cache` of a small TypeScript app, `npm ci` with the npm cache from the
   build context, then webpack, offline; 3 runs, timed on the Mac. The image and the build cache
   are removed after.
 - Start: from the VM's start command until `docker info` answers. Stop: the VM's stop command.
-- Idle: the VM started with no containers (Colima's own six paused), and its processes on the Mac
-  read 10 s after Docker answers and 5 min later. Memory is their `phys_footprint`, what Activity
-  Monitor shows; CPU is their CPU time over the 5 min, as a share of one core; disk writes are
-  theirs over the 5 min. The median of 3 runs. lodka's first run, its first start after the
-  rounds, took 715MB: the start replays the data disk's journal, and the 170MB it reads stay
-  cached.
+- Idle: the VM started with no containers, and its processes on the Mac (the app's and the
+  Virtualization.framework ones) read every 5 s from 10 s after Docker answers to 5 min later.
+  Memory is their `phys_footprint` at 10 s and at 5 min, what Activity Monitor shows; CPU is the
+  CPU time of every process seen over the 5 min, as a share of one core; disk writes are theirs
+  over the 5 min. No VM's processes came or went in that time. The median of 3 runs. Right after
+  a round's heavy writes, lodka's start takes about 170MB more for the guest's buffer cache: the
+  start replays the data disk's journal, and what it reads stays cached.
 - Times in a container come from a small node timer (`process.hrtime` around `spawnSync`); what
   goes through Docker's socket is timed on the Mac.
 - No pull or network speed: they depend on the internet more than on the VM.
@@ -89,6 +98,7 @@ gets the same CPUs and memory and runs alone on one Mac, with the same image.
 Measured on a MacBook Pro 13" with an Apple M2 (4 performance and 4 efficiency cores) and 24 GB,
 macOS 27.0.1, on 2026-11-30, with the docker 29.8.0 client. The Mac itself ran node 26 and npm 11.
 
-Rerun it with `scripts/bench.py setup` once, then `scripts/bench.py run` and
-`scripts/bench.py idle`; `scripts/bench.py table` prints these tables. The raw numbers are in
-[results/](../results).
+Rerun it with `scripts/bench.py setup` once, in lodka or, with `--vm`, in another VM that reaches
+the internet (here OrbStack: TLS from lodka's VM failed on this Mac). Then stop every VM and run
+`scripts/bench.py run` and `scripts/bench.py idle`; `scripts/bench.py table` prints these tables.
+The raw numbers are in [results/](../results).

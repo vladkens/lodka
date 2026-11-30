@@ -23,7 +23,7 @@ fast as OrbStack: its own VMM on Hypervisor.framework, no QEMU, no Virtualizatio
 - 🔒 No `~/Library` or `~/.*` in the VM; read-only folders even its root can't change
 - 🧠 Memory the VM no longer uses goes back to the Mac, its idle file cache too
 - 🔑 `lodka ssh` into the VM as root, with a key lodka makes
-- ⚡ The Mac's folders in containers 5× faster than in OrbStack: see [Speed](#-speed)
+- ⚡ `git status` in the Mac's folders 5× faster than in OrbStack, `find` 4×: see [Speed](#-speed)
 
 Requires a Mac with Apple silicon on macOS 26 or later.
 
@@ -82,15 +82,15 @@ holds to this, not the guest: root in the VM sees nothing hidden and changes not
 ## ⚡ Speed
 
 How fast each VM does a developer's daily work, and what it costs idle. Every VM gets 4 CPUs
-and 8 GiB and runs alone on the Mac, with the same image.
+and 8 GiB, no containers of its own, and runs alone on the Mac, with the same image.
 
 | VM | `git status` | `npm ci` | `docker build` | `docker run` | Start | Idle memory |
 |---|---:|---:|---:|---:|---:|---:|
-| **lodka** | **47ms** | 1.44s | **7.4s** | 213ms | 1.4s | **536MB** |
-| [OrbStack](https://orbstack.dev) | 241ms | **1.23s** | 7.8s | 227ms | **1.1s** | 542MB |
-| [Colima](https://github.com/abiosoft/colima) | 1098ms | 2.49s | 8.0s | 155ms | 13.0s | 1763MB |
-| [Docker Desktop](https://www.docker.com/products/docker-desktop/) | 882ms | 2.92s | 9.1s | **150ms** | 3.1s | 1391MB |
-| lodka against the best other | 5.2× faster | 17% slower | 6% faster | 41% slower | 33% slower | the same |
+| **lodka** | **47ms** | 1.44s | **7.4s** | 213ms | 1.4s | **526MB** |
+| [OrbStack](https://orbstack.dev) | 241ms | **1.23s** | 7.8s | 227ms | **1.1s** | 544MB |
+| [Colima](https://github.com/abiosoft/colima) | 1076ms | 2.46s | 7.4s | **134ms** | 10.0s | 1187MB |
+| [Docker Desktop](https://www.docker.com/products/docker-desktop/) | 882ms | 2.92s | 9.1s | 150ms | 3.1s | 1386MB |
+| lodka against the best other | 5.2× faster | 17% slower | the same | 1.6× slower | 33% slower | 3% less |
 
 *`git status`* runs in kubernetes (32 thousand files) in a folder of the Mac that a container
 mounts; *`npm ci`* installs 489 packages from a local cache into such a folder. *`docker build`*
