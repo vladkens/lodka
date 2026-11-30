@@ -7,13 +7,13 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::dirs::{self, GIB, Settings, mkdir, running};
-use crate::{bad, context, share};
+use crate::{bad, context, share, ui};
 
 const START_WAIT: Duration = Duration::from_secs(120);
 const STOP_WAIT: Duration = Duration::from_secs(30);
@@ -29,16 +29,20 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
 
   if running().is_some() {
     if s != old {
-      return Err(bad("the VM runs: stop it to change its sizes"));
+      return Err(bad("lodka is running: lodka stop first to change its sizes"));
     }
 
-    println!("lodka: running already");
+    ui::ok("lodka is running already");
+    point_docker(&dirs::docker_sock());
     return Ok(());
   }
 
   dirs::guest_dir()?;
   share::devices(&s.shares, &share::home()?)?;
   mkdir(&dirs::state_dir())?;
+  let sizes = format!("{} CPUs, {} GiB memory, {} GiB disk", s.cpus, s.memory, s.disk);
+  println!("⛵ Starting {}: {sizes}", ui::bold("lodka"));
+
   let exe = signed()?;
   let log = File::create(dirs::log_file())?;
   let mut child = Command::new(exe);
@@ -54,7 +58,6 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
   };
 
   let mut child = child.spawn()?;
-  println!("lodka: starting, {} cpus, {} GiB memory, {} GiB disk", s.cpus, s.memory, s.disk);
 
   let t0 = Instant::now();
   while t0.elapsed() < START_WAIT {
@@ -66,16 +69,8 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
     }
 
     if docker_ping() {
-      println!("lodka: running in {:.1}s", t0.elapsed().as_secs_f32());
-      let sock = dirs::docker_sock();
-      match context::add(&sock) {
-        Ok(()) => println!("docker context use {}", context::NAME),
-        Err(e) => {
-          eprintln!("lodka: docker context: {e}");
-          println!("export DOCKER_HOST=unix://{}", sock.display());
-        }
-      }
-
+      ui::ok(format!("Running in {:.1}s", t0.elapsed().as_secs_f32()));
+      point_docker(&dirs::docker_sock());
       return Ok(());
     }
 
@@ -86,11 +81,32 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
   Err(bad(format!("Docker did not answer in {}s; see {}", START_WAIT.as_secs(), log.display())))
 }
 
+/// Makes lodka Docker's current context and says what in this shell still sends Docker elsewhere.
+fn point_docker(sock: &Path) {
+  if let Err(e) = context::add(sock) {
+    ui::warn(format!("the Docker context: {e}; use the socket instead:"));
+    println!("  {}", ui::cmd(format!("export DOCKER_HOST=unix://{}", sock.display())));
+    return;
+  }
+
+  match context::make_current() {
+    Ok(()) => ui::ok(format!("Docker context set to {}", ui::bold(context::NAME))),
+    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+      ui::warn("no Docker CLI to talk to the VM: brew install docker");
+    }
+    Err(e) => ui::warn(e),
+  }
+
+  if let Some(x) = context::overridden(sock) {
+    ui::warn(format!("{x} in this shell sends Docker elsewhere: unset {x}"));
+  }
+}
+
 /// Asks the guest to power off; `force` kills the VM, which leaves its address and Docker socket
 /// for the next start to remove.
 pub fn stop(force: bool) -> io::Result<()> {
   let Some(pid) = running() else {
-    println!("lodka: not running");
+    ui::note("lodka is not running");
     return Ok(());
   };
 
@@ -103,51 +119,86 @@ pub fn stop(force: bool) -> io::Result<()> {
   let t0 = Instant::now();
   while running().is_some() {
     if t0.elapsed() > STOP_WAIT {
-      return Err(bad(format!("the VM did not stop in {}s; try --force", STOP_WAIT.as_secs())));
+      let wait = STOP_WAIT.as_secs();
+      return Err(bad(format!("the VM did not stop in {wait}s: lodka stop --force kills it")));
     }
 
     thread::sleep(Duration::from_millis(50));
   }
 
-  println!("lodka: stopped");
+  ui::ok(format!("Stopped in {:.1}s", t0.elapsed().as_secs_f32()));
   Ok(())
 }
 
-/// The VM's state and settings; the shares as the running VM has them, saved when it started.
+/// The VM's state and settings, a field a line; the shares as the running VM has them, saved
+/// when it started.
 pub fn status() -> io::Result<()> {
   let s = Settings::load()?;
-  let disk = fs::metadata(dirs::disk_file()).map(|x| x.blocks() * 512).unwrap_or(0);
-  let settings = |running: bool| {
-    println!("sizes: {} cpus, {} GiB memory, {} GiB disk", s.cpus, s.memory, s.disk);
-    println!("disk: {:.1} GiB used", disk as f64 / GIB as f64);
-    if let Some(x) = running.then(|| fs::read_to_string(dirs::shares_file()).ok()).flatten() {
-      print!("{x}");
-      return;
+  let field = |name: &str, value: &str| println!("  {} {value}", ui::dim(format!("{name:<8}")));
+  let pid = running();
+  match pid {
+    Some(pid) => {
+      let up = fs::metadata(dirs::pid_file()).and_then(|x| x.modified()).ok();
+      let up = up.and_then(|x| x.elapsed().ok()).map(|x| format!(", up {}", ui::span(x)));
+      let pid = ui::dim(format!("pid {pid}{}", up.unwrap_or_default()));
+      println!("{} {} {pid}", ui::green("●"), ui::bold("running"));
     }
+    None => println!("{} {}", ui::dim("○"), ui::bold("stopped")),
+  }
 
-    let home = share::home().unwrap_or_default();
-    for x in share::describe(&s.shares, &home) {
-      println!("{x}");
-    }
+  let used = fs::metadata(dirs::disk_file()).map(|x| x.blocks() * 512).unwrap_or(0) as f64;
+  field("cpus", &s.cpus.to_string());
+  field("memory", &format!("{} GiB", s.memory));
+  field("disk", &format!("{} GiB, {:.1} GiB used", s.disk, used / GIB as f64));
+
+  let home = share::home().unwrap_or_default();
+  let shares = pid.and_then(|_| fs::read_to_string(dirs::shares_file()).ok());
+  let shares = match shares {
+    Some(x) => x.lines().map(String::from).collect(),
+    None => share::describe(&s.shares, &home),
   };
 
-  let Some(pid) = running() else {
-    println!("stopped");
-    settings(false);
+  let home = home.to_string_lossy().into_owned();
+  for line in shares {
+    let x = line.strip_prefix("share: ").unwrap_or(&line);
+    let x = match x.strip_prefix(home.as_str()) {
+      Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with([',', '/'])) => {
+        format!("~{rest}")
+      }
+      _ => x.to_string(),
+    };
+
+    field("share", &x);
+  }
+
+  if pid.is_none() {
     return Ok(());
-  };
+  }
 
-  let ip = fs::read_to_string(dirs::ip_file()).unwrap_or_else(|_| "unknown yet".into());
-  println!("running, pid {pid}, docker {}", if docker_ping() { "up" } else { "not up yet" });
-  settings(true);
-  println!("address: {ip}");
-  println!("docker: unix://{}", dirs::docker_sock().display());
+  let sock = dirs::docker_sock();
+  let ip = fs::read_to_string(dirs::ip_file()).unwrap_or_else(|_| "not known yet".into());
+  field("docker", &if docker_ping() { ui::green("up") } else { ui::yellow("not up yet") });
+  field("socket", &format!("unix://{}", sock.display()));
+  field("address", ip.trim());
+  match context::current() {
+    Some(x) if x == context::NAME => field("context", &format!("{x}, current")),
+    Some(x) => {
+      let fix = format!("{x}, not {}: docker context use {}", context::NAME, context::NAME);
+      field("context", &ui::yellow(fix));
+    }
+    None => field("context", &ui::yellow("no Docker CLI: brew install docker")),
+  }
+
+  if let Some(x) = context::overridden(&sock) {
+    ui::warn(format!("{x} in this shell sends Docker elsewhere: unset {x}"));
+  }
+
   Ok(())
 }
 
 pub fn ssh(cmd: &[String]) -> io::Result<()> {
   if running().is_none() {
-    return Err(bad("not running: lodka start"));
+    return Err(bad("lodka is not running: lodka start"));
   }
 
   let t0 = Instant::now();
@@ -188,11 +239,13 @@ pub fn delete(force: bool) -> io::Result<()> {
       return Err(bad("delete: this deletes all images, containers and volumes; add --force"));
     }
 
-    print!("Delete the VM's disk with all images, containers and volumes? [y/N] ");
+    let ask = "Delete the VM's disk with all images, containers and volumes?";
+    print!("{} {} [y/N] ", ui::yellow("?"), ui::bold(ask));
     io::stdout().flush()?;
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;
     if !matches!(line.trim(), "y" | "Y" | "yes") {
+      ui::note("Nothing deleted");
       return Ok(());
     }
   }
@@ -205,11 +258,12 @@ pub fn delete(force: bool) -> io::Result<()> {
   // it, so one that makes the disk now waits too; removed last, after the key the VM makes once
   // it has the disk. Only lodka's files: the folder may be the state's too.
   let path = dirs::disk_file();
+  let had = path.exists();
   let disk = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path);
   let disk = match disk {
     Ok(x) => x,
     Err(e) if e.kind() == io::ErrorKind::NotFound => {
-      println!("lodka: no VM to delete"); // no folder: no VM made one
+      ui::note("No VM to delete"); // no folder: no VM made one
       return Ok(());
     }
     Err(e) => return Err(e),
@@ -227,7 +281,12 @@ pub fn delete(force: bool) -> io::Result<()> {
     }
   }
 
-  println!("lodka: deleted");
+  if had {
+    ui::ok("Deleted the VM's disk");
+  } else {
+    ui::note("No VM to delete");
+  }
+
   Ok(())
 }
 
@@ -259,20 +318,21 @@ fn signed() -> io::Result<PathBuf> {
   fs::write(&plist, ENTITLEMENTS)?;
   let copy = exe.with_extension(format!("signing{}", std::process::id()));
   fs::copy(&exe, &copy)?;
-  let st = Command::new("codesign")
+  // Its "replacing existing signature" line only when it fails.
+  let out = Command::new("codesign")
     .args(["--force", "--sign", "-", "--entitlements"])
     .arg(&plist)
     .arg(&copy)
-    .stdout(Stdio::null())
-    .status()?;
+    .output()?;
   let _ = fs::remove_file(&plist);
-  if !st.success() {
+  if !out.status.success() {
     let _ = fs::remove_file(&copy);
-    return Err(bad(format!("codesign: {st}")));
+    let err = String::from_utf8_lossy(&out.stderr);
+    return Err(bad(format!("codesign {}: {}", exe.display(), err.trim())));
   }
 
   fs::rename(&copy, &exe)?;
-  eprintln!("lodka: signed {} with the hypervisor and virtualization entitlements", exe.display());
+  ui::ok("Signed lodka for Hypervisor.framework and vmnet, once per install");
   Ok(exe)
 }
 

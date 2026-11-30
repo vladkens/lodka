@@ -9,6 +9,7 @@ mod context;
 mod dirs;
 mod ports;
 mod share;
+mod ui;
 mod vm;
 
 use std::io;
@@ -21,7 +22,7 @@ fn main() -> ExitCode {
   match res {
     Ok(()) => ExitCode::SUCCESS,
     Err(e) => {
-      eprintln!("lodka: {e}");
+      ui::error(e);
       ExitCode::FAILURE
     }
   }
@@ -29,7 +30,7 @@ fn main() -> ExitCode {
 
 fn run(cmd: Cmd) -> io::Result<()> {
   match cmd {
-    Cmd::Help => println!("{}", args::HELP),
+    Cmd::Help => println!("{}", args::help()),
     Cmd::Version => println!("lodka {}", env!("CARGO_PKG_VERSION")),
     Cmd::Start { cpus, memory, disk } => cli::start(cpus, memory, disk)?,
     Cmd::Stop { force } => cli::stop(force)?,

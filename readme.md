@@ -50,13 +50,15 @@ starts the VM.
 ```sh
 lodka start                        # all the Mac's CPUs, half its memory up to 8 GiB, 64 GiB disk
 lodka start --cpus 4 --memory 6    # sizes are kept for the next start
-docker context use lodka           # the context lodka start adds
 docker run --rm -p 8080:80 nginx   # http://localhost:8080
 lodka ssh                          # a root shell in the VM; lodka ssh -- uname -a
 lodka status
 lodka stop
 lodka delete                       # the disk, with all images, containers and volumes
 ```
+
+`lodka start` makes `lodka` Docker's current context, as `colima start` does, so `docker` talks to
+the VM in every shell; `DOCKER_HOST` set in a shell wins over it.
 
 ## 📂 Folders
 
