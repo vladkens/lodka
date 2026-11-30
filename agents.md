@@ -7,8 +7,9 @@ end by following this file.
 
 Each fact has one source, which this file points to: what lodka does is `readme.md` and
 `lodka help`, dependencies `Cargo.toml`, checks the `Makefile`, the guest's kernel
-`guest/kernel.config`, its packages `scripts/build-guest.sh`, what comes next `docs/roadmap.md`,
-the work under way `docs/plans/`.
+`guest/kernel.config`, its packages `scripts/build-guest.sh`, its speed against the other VMs
+`docs/benchmarks.md` (made by `scripts/bench.py`, raw in `results/`), what comes next
+`docs/roadmap.md`, the work under way `docs/plans/`.
 
 ## Scope
 
@@ -63,5 +64,5 @@ the work under way `docs/plans/`.
   docs updated in the same commit. Push only when asked.
 - Ask the person only when what lodka does must change, a heavy dependency is needed, or the
   request is ambiguous. Otherwise decide and say so in your report.
-- Keep docs to `readme.md` (users), the rustdoc, `agents.md`, the roadmap and the plans. No
-  progress journals, run logs or disclaimer paragraphs.
+- Keep docs to `readme.md` (users), the rustdoc, `agents.md`, `docs/benchmarks.md`, the roadmap
+  and the plans. No progress journals, run logs or disclaimer paragraphs.
