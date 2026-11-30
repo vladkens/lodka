@@ -1,6 +1,6 @@
-# lodka
-
 <div align="center">
+
+<img src="docs/brand/header.png" alt="lodka" width="600" />
 
 **A fast, open Docker Desktop alternative for Apple silicon Macs**
 

@@ -1,3 +1,20 @@
+## v0.1.1 – 2026-11-30
+
+### Improvements
+
+- `lodka start` makes `lodka` Docker's current context, so `docker` talks to the VM right after the start in every shell, and warns when `DOCKER_HOST` or `DOCKER_CONTEXT` in the shell points elsewhere (#17)
+- Colored output in a terminal (plain in a pipe or with `NO_COLOR`), `lodka status` as aligned fields with the uptime and the Docker context, and the help grouped by topic (#17)
+- Docker's commands tried as lodka's, such as `lodka ps`, say to run them with `docker` (#17)
+
+### Fixes
+
+- Fixed ports published on 127.0.0.1 or ::1, such as `-p 127.0.0.1:5432:5432`, not reaching the Mac's localhost (#18)
+- Fixed `lodka delete` saying the VM was deleted when there was none (#17)
+
+**Full Changelog**: https://github.com/vladkens/lodka/compare/v0.1.0...v0.1.1
+
+---
+
 ## v0.1.0 – 2026-11-30
 
 ### Features
