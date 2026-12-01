@@ -199,7 +199,8 @@ impl Machine {
     self.virtio.push((base, intid));
   }
 
-  /// Loads the kernel and runs the VM until it powers off, reboots or fails.
+  /// Loads the kernel and runs the VM until it powers off, reboots or fails. Returns once the
+  /// devices are dropped too: the disks' threads ended and their files closed.
   pub fn run(self) -> io::Result<Stop> {
     let entry = self.load_kernel()?;
     let fdt = self.fdt();

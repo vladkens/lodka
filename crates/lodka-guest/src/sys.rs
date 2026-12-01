@@ -37,6 +37,59 @@ pub fn umount(dst: &str) -> io::Result<()> {
   check(unsafe { libc::umount2(dst_c.as_ptr(), 0) }, &format!("umount {dst}"))
 }
 
+/// Makes a mounted file system read-only, all its mounts at once: ext4 then writes out its
+/// journal and marks itself clean, as an unmount does.
+pub fn remount_ro(dst: &str) -> io::Result<()> {
+  let dst_c = cstr(dst);
+  let flags = libc::MS_REMOUNT | libc::MS_RDONLY;
+  // SAFETY: a NUL-terminated path; a remount takes no source, type or data.
+  let rc = unsafe {
+    libc::mount(std::ptr::null(), dst_c.as_ptr(), std::ptr::null(), flags, std::ptr::null())
+  };
+  check(rc, &format!("remount {dst} read-only"))
+}
+
+/// What is mounted from the device `dev` (`major:minor`) or below `dir`, other than `dir`
+/// itself, in the order of `/proc/self/mountinfo`: the order they were mounted in.
+pub fn mounts_of(mountinfo: &str, dev: &str, dir: &str) -> Vec<String> {
+  let below = format!("{}/", dir.trim_end_matches('/'));
+  let mut out = Vec::new();
+  for line in mountinfo.lines() {
+    // id, parent's id, major:minor, root in the file system, mount point, ...
+    let mut f = line.split(' ').skip(2);
+    let (Some(maj_min), Some(_), Some(path)) = (f.next(), f.next(), f.next()) else { continue };
+    let path = unescape(path);
+    if path != dir && (maj_min == dev || path.starts_with(&below)) {
+      out.push(path);
+    }
+  }
+
+  out
+}
+
+/// A path as mountinfo writes it: space, tab, newline and backslash as octal escapes.
+fn unescape(s: &str) -> String {
+  let mut out = Vec::with_capacity(s.len());
+  let b = s.as_bytes();
+  let mut i = 0;
+  while i < b.len() {
+    let oct =
+      b.get(i + 1..i + 4).and_then(|x| u8::from_str_radix(std::str::from_utf8(x).ok()?, 8).ok());
+    match (b[i], oct) {
+      (b'\\', Some(x)) => {
+        out.push(x);
+        i += 4;
+      }
+      (x, _) => {
+        out.push(x);
+        i += 1;
+      }
+    }
+  }
+
+  String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn sethostname(name: &str) -> io::Result<()> {
   // SAFETY: the name's bytes and length.
   check(unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) }, "sethostname")
@@ -70,17 +123,39 @@ pub fn poweroff(restart: bool) -> ! {
   std::process::exit(1)
 }
 
-/// The names of the processes other than PID 1. Kernel threads, which kill(-1, 0) counts, have
-/// no command line and aren't among them.
+/// The names of the processes other than PID 1 that haven't ended: not yet zombies, so they may
+/// still hold files open. Kernel threads aren't among them.
 pub fn others() -> Vec<String> {
   let Ok(dir) = fs::read_dir("/proc") else { return Vec::new() };
-  let user = |x: &fs::DirEntry| {
+  let mut out = Vec::new();
+  for x in dir.flatten() {
     let pid = x.file_name().to_str().and_then(|x| x.parse::<u32>().ok());
-    pid.is_some_and(|x| x != 1) && fs::read(x.path().join("cmdline")).is_ok_and(|x| !x.is_empty())
-  };
+    if pid.is_none_or(|x| x == 1) {
+      continue;
+    }
 
-  let name = |x: fs::DirEntry| fs::read_to_string(x.path().join("comm")).unwrap_or_default();
-  dir.flatten().filter(user).map(|x| name(x).trim().to_string()).collect()
+    if fs::read_to_string(x.path().join("stat")).is_ok_and(|x| alive(&x)) {
+      let name = fs::read_to_string(x.path().join("comm")).unwrap_or_default();
+      out.push(name.trim().to_string());
+    }
+  }
+
+  out
+}
+
+/// Whether a process, by its `/proc/<pid>/stat`, runs or is still ending: not a zombie or dead,
+/// and not a kernel thread (PF_KTHREAD in its flags).
+fn alive(stat: &str) -> bool {
+  const PF_KTHREAD: u64 = 0x0020_0000;
+  // After the name in parentheses, which may hold spaces: state, ppid, pgrp, session, tty,
+  // tpgid, flags.
+  let Some((_, rest)) = stat.rsplit_once(')') else { return false };
+  let f: Vec<&str> = rest.split_whitespace().collect();
+  let flags = f.get(6).and_then(|x| x.parse::<u64>().ok());
+  match (f.first(), flags) {
+    (Some(&("Z" | "X" | "x")), _) | (_, None) => false,
+    (_, Some(x)) => x & PF_KTHREAD == 0,
+  }
 }
 
 /// Whether a block device holds an ext2/3/4 file system: its superblock's magic at 1080.
@@ -310,5 +385,42 @@ mod tests {
     ] {
       assert_eq!(reachable(addr), want, "{addr}");
     }
+  }
+
+  #[test]
+  fn alive_processes() {
+    for (stat, want) in [
+      ("812 (dockerd) S 1 812 812 0 -1 4194560 7516 0 0 0", true),
+      ("90 (my (odd) name) R 1 90 90 0 -1 4194304 0 0 0 0", true),
+      ("812 (dockerd) D 1 812 812 0 -1 4194564 7516 0 0 0", true), // ending, files still open
+      ("813 (sh) Z 1 813 813 0 -1 4227084 0 0 0 0", false),
+      ("2 (kthreadd) S 0 0 0 0 -1 2129984 0 0 0 0", false),
+      ("71 (jbd2/vdb-8) S 2 0 0 0 -1 2129984 0 0 0 0", false),
+      ("", false),
+    ] {
+      assert_eq!(alive(stat), want, "{stat}");
+    }
+  }
+
+  #[test]
+  fn data_disk_mounts() {
+    let info = "\
+22 1 254:0 / / ro,relatime - erofs /dev/vda ro
+30 22 0:24 / /var rw,nosuid,nodev - tmpfs tmpfs rw,mode=755
+31 30 254:16 / /var/lib rw,noatime - ext4 /dev/vdb rw,discard
+32 22 254:16 /lodka/root /root rw,noatime - ext4 /dev/vdb rw,discard
+33 22 0:30 / /Users/me/My\\040Code rw - virtiofs share0 rw
+40 31 254:16 /docker /var/lib/docker rw,noatime shared:1 - ext4 /dev/vdb rw,discard
+41 40 0:45 / /var/lib/docker/overlay2/ab/merged rw shared:2 - overlay overlay rw
+42 40 0:46 / /var/lib/docker/containers/ab/mounts/shm rw - tmpfs shm rw
+43 22 0:47 / /var/lib-other rw - tmpfs tmpfs rw";
+    let want = [
+      "/root",
+      "/var/lib/docker",
+      "/var/lib/docker/overlay2/ab/merged",
+      "/var/lib/docker/containers/ab/mounts/shm",
+    ];
+    assert_eq!(mounts_of(info, "254:16", "/var/lib"), want);
+    assert_eq!(unescape("/a\\040b\\134c\\0"), "/a b\\c\\0");
   }
 }

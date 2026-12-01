@@ -71,7 +71,8 @@ impl Device for Balloon {
       }
 
       Ok(())
-    })
+    })?;
+    Ok(())
   }
 
   fn notify(&mut self, _queue: u16) {

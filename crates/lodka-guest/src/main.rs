@@ -26,6 +26,8 @@ const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 pub static STOPPING: AtomicBool = AtomicBool::new(false);
 /// How long containers get to stop when the VM powers off; lodka waits a bit longer.
 const STOP_WAIT: Duration = Duration::from_secs(12);
+/// How long the processes killed then get to end and close their files.
+const KILL_WAIT: Duration = Duration::from_secs(2);
 
 macro_rules! log {
   ($($arg:tt)*) => { eprintln!("lodka-guest: {}", format!($($arg)*)) };
@@ -376,10 +378,38 @@ pub fn shutdown(restart: bool) -> ! {
 
   // SAFETY: as above.
   unsafe { libc::kill(-1, libc::SIGKILL) };
-  thread::sleep(Duration::from_millis(50));
-  if let Err(e) = sys::umount("/var/lib") {
-    log!("{e}");
+  let t1 = Instant::now();
+  while t1.elapsed() < KILL_WAIT && !sys::others().is_empty() {
+    thread::sleep(Duration::from_millis(10));
   }
 
+  unmount_data();
   sys::poweroff(restart)
+}
+
+/// Unmounts the data disk everywhere, so the next boot finds its journal closed: what is below
+/// /var/lib (Docker's root, bound onto itself) and the disk's other mounts (/root) first. When
+/// one stays, the disk turns read-only instead, which closes the journal too.
+fn unmount_data() {
+  let dev = match fs::metadata("/var/lib") {
+    Ok(x) => format!("{}:{}", libc::major(x.dev()), libc::minor(x.dev())),
+    Err(e) => {
+      log!("/var/lib: {e}");
+      return;
+    }
+  };
+
+  let info = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+  for path in sys::mounts_of(&info, &dev, "/var/lib").iter().rev() {
+    if let Err(e) = sys::umount(path) {
+      log!("{e}");
+    }
+  }
+
+  if let Err(e) = sys::umount("/var/lib") {
+    log!("{e}, making it read-only");
+    if let Err(e) = sys::remount_ro("/var/lib") {
+      log!("{e}");
+    }
+  }
 }
