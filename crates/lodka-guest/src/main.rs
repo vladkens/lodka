@@ -399,10 +399,16 @@ fn unmount_data() {
     }
   };
 
+  // Rounds until one unmounts nothing: a mount on top of another hides the ones below it.
   let info = fs::read("/proc/self/mountinfo").unwrap_or_default();
-  for path in sys::mounts_of(&String::from_utf8_lossy(&info), &dev, "/var/lib") {
-    if let Err(e) = sys::umount(&path) {
-      log!("{e}");
+  let mut left = sys::mounts_of(&String::from_utf8_lossy(&info), &dev, "/var/lib");
+  while !left.is_empty() {
+    let mut errors = Vec::new();
+    let before = left.len();
+    left.retain(|x| sys::umount(x).map_err(|e| errors.push(e)).is_err());
+    if left.len() == before {
+      errors.iter().for_each(|e| log!("{e}"));
+      break;
     }
   }
 
