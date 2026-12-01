@@ -49,28 +49,27 @@ pub fn remount_ro(dst: &str) -> io::Result<()> {
   check(rc, &format!("remount {dst} read-only"))
 }
 
-/// What is mounted from the device `dev` (`major:minor`) or below one of its mounts, other than
-/// `dir`, one of them, in the order of `/proc/self/mountinfo`: a mount comes after its parent.
+/// What to unmount before `dir`, a mount of the device `dev` (`major:minor`), children first:
+/// the device's other mounts and whatever is mounted below one of them or below `dir`. Taken
+/// from `/proc/self/mountinfo`, whose order is the mounts' ids, not their tree.
 pub fn mounts_of(mountinfo: &str, dev: &str, dir: &str) -> Vec<String> {
-  let mut tops = vec![dir.trim_end_matches('/').to_string()];
-  let mut out = Vec::new();
+  let mut all = Vec::new();
   for line in mountinfo.lines() {
     // id, parent's id, major:minor, root in the file system, mount point, ...
     let mut f = line.split(' ').skip(2);
-    let (Some(maj_min), Some(_), Some(path)) = (f.next(), f.next(), f.next()) else { continue };
-    let path = unescape(path);
-    let below = tops.iter().any(|x| path.starts_with(&format!("{x}/")));
-    if path == dir || maj_min != dev && !below {
-      continue;
+    if let (Some(maj_min), Some(_), Some(path)) = (f.next(), f.next(), f.next()) {
+      all.push((maj_min == dev, unescape(path)));
     }
-
-    if maj_min == dev {
-      tops.push(path.clone());
-    }
-
-    out.push(path);
   }
 
+  let dir = dir.trim_end_matches('/');
+  let tops: Vec<String> = all.iter().filter(|x| x.0).map(|x| format!("{}/", x.1)).collect();
+  let below =
+    |path: &str| path.starts_with(&format!("{dir}/")) || tops.iter().any(|x| path.starts_with(x));
+  let mut out: Vec<String> =
+    all.into_iter().filter(|x| x.1 != dir && (x.0 || below(&x.1))).map(|x| x.1).collect();
+  // Deepest first; a path mounted twice is unmounted twice, the top one first.
+  out.sort_by_key(|x| std::cmp::Reverse(x.matches('/').count()));
   out
 }
 
@@ -141,9 +140,10 @@ pub fn others() -> Vec<String> {
       continue;
     }
 
-    if fs::read_to_string(x.path().join("stat")).is_ok_and(|x| alive(&x)) {
-      let name = fs::read_to_string(x.path().join("comm")).unwrap_or_default();
-      out.push(name.trim().to_string());
+    // A process names itself: its name may be any bytes.
+    if fs::read(x.path().join("stat")).is_ok_and(|x| alive(&String::from_utf8_lossy(&x))) {
+      let name = fs::read(x.path().join("comm")).unwrap_or_default();
+      out.push(String::from_utf8_lossy(&name).trim().to_string());
     }
   }
 
@@ -411,23 +411,26 @@ mod tests {
 
   #[test]
   fn data_disk_mounts() {
+    // 45, made before the bind at /root it was moved below, comes first.
     let info = "\
 22 1 254:0 / / ro,relatime - erofs /dev/vda ro
 30 22 0:24 / /var rw,nosuid,nodev - tmpfs tmpfs rw,mode=755
 31 30 254:16 / /var/lib rw,noatime - ext4 /dev/vdb rw,discard
-32 22 254:16 /lodka/root /root rw,noatime - ext4 /dev/vdb rw,discard
 33 22 0:30 / /Users/me/My\\040Code rw - virtiofs share0 rw
+34 46 0:44 / /root/cache/tmp rw - tmpfs tmpfs rw
 40 31 254:16 /docker /var/lib/docker rw,noatime shared:1 - ext4 /dev/vdb rw,discard
 41 40 0:45 / /var/lib/docker/overlay2/ab/merged rw shared:2 - overlay overlay rw
 42 40 0:46 / /var/lib/docker/containers/ab/mounts/shm rw - tmpfs shm rw
 43 22 0:47 / /var/lib-other rw - tmpfs tmpfs rw
-44 32 0:48 / /root/cache rw - tmpfs tmpfs rw";
+46 32 0:48 / /root/cache rw - tmpfs tmpfs rw
+47 22 254:16 /lodka/root /root rw,noatime - ext4 /dev/vdb rw,discard";
     let want = [
-      "/root",
-      "/var/lib/docker",
-      "/var/lib/docker/overlay2/ab/merged",
       "/var/lib/docker/containers/ab/mounts/shm",
+      "/var/lib/docker/overlay2/ab/merged",
+      "/root/cache/tmp",
+      "/var/lib/docker",
       "/root/cache",
+      "/root",
     ];
     assert_eq!(mounts_of(info, "254:16", "/var/lib"), want);
     assert_eq!(unescape("/a\\040b\\134c\\0"), "/a b\\c\\0");

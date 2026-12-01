@@ -399,9 +399,9 @@ fn unmount_data() {
     }
   };
 
-  let info = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-  for path in sys::mounts_of(&info, &dev, "/var/lib").iter().rev() {
-    if let Err(e) = sys::umount(path) {
+  let info = fs::read("/proc/self/mountinfo").unwrap_or_default();
+  for path in sys::mounts_of(&String::from_utf8_lossy(&info), &dev, "/var/lib") {
+    if let Err(e) = sys::umount(&path) {
       log!("{e}");
     }
   }
