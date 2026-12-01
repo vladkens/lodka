@@ -178,11 +178,10 @@ pub struct Settings {
 }
 
 impl Default for Settings {
-  /// All the Mac's CPUs (an idle vCPU costs nothing), half its memory up to 8 GiB, the home.
+  /// 2 CPUs and 4 GiB: enough for a developer's containers, and all a runaway one takes from the
+  /// Mac; a big build gets more with `--cpus` and `--memory`. The home.
   fn default() -> Settings {
-    let cpus = sysctl_u64(c"hw.ncpu").unwrap_or(4) as u32;
-    let memory = (sysctl_u64(c"hw.memsize").unwrap_or(8 * GIB) / GIB / 2).clamp(2, 8) as u32;
-    Settings { cpus, memory, disk: 64, shares: vec![Share::home()] }
+    Settings { cpus: 2, memory: 4, disk: 64, shares: vec![Share::home()] }
   }
 }
 
@@ -254,20 +253,6 @@ impl fmt::Display for Settings {
   }
 }
 
-fn sysctl_u64(name: &std::ffi::CStr) -> Option<u64> {
-  let mut buf = [0u8; 8];
-  let mut len = buf.len();
-  // SAFETY: the buffer holds `len` bytes; sysctl writes at most that.
-  let rc = unsafe {
-    libc::sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
-  };
-  match (rc, len) {
-    (0, 4) => Some(u32::from_ne_bytes(buf[..4].try_into().unwrap()) as u64),
-    (0, 8) => Some(u64::from_ne_bytes(buf)),
-    _ => None,
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -283,6 +268,9 @@ mod tests {
 
   #[test]
   fn settings() {
+    let s = Settings::parse("").unwrap();
+    assert_eq!((s.cpus, s.memory, s.disk), (2, 4, 64));
+
     let s = Settings::parse("# c\ncpus = 3\n\nmemory=6\n").unwrap();
     assert_eq!((s.cpus, s.memory, s.disk), (3, 6, 64));
     assert_eq!(s.shares, [Share::home()]);
@@ -299,11 +287,5 @@ mod tests {
       let s = Settings { cpus: 2, memory: 6, disk: 20, shares };
       assert_eq!(Settings::parse(&s.to_string()).unwrap(), s);
     }
-  }
-
-  #[test]
-  fn host_defaults() {
-    let s = Settings::default();
-    assert!(s.cpus >= 1 && (2..=8).contains(&s.memory));
   }
 }
