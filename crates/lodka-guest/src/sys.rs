@@ -49,19 +49,26 @@ pub fn remount_ro(dst: &str) -> io::Result<()> {
   check(rc, &format!("remount {dst} read-only"))
 }
 
-/// What is mounted from the device `dev` (`major:minor`) or below `dir`, other than `dir`
-/// itself, in the order of `/proc/self/mountinfo`: the order they were mounted in.
+/// What is mounted from the device `dev` (`major:minor`) or below one of its mounts, other than
+/// `dir`, one of them, in the order of `/proc/self/mountinfo`: a mount comes after its parent.
 pub fn mounts_of(mountinfo: &str, dev: &str, dir: &str) -> Vec<String> {
-  let below = format!("{}/", dir.trim_end_matches('/'));
+  let mut tops = vec![dir.trim_end_matches('/').to_string()];
   let mut out = Vec::new();
   for line in mountinfo.lines() {
     // id, parent's id, major:minor, root in the file system, mount point, ...
     let mut f = line.split(' ').skip(2);
     let (Some(maj_min), Some(_), Some(path)) = (f.next(), f.next(), f.next()) else { continue };
     let path = unescape(path);
-    if path != dir && (maj_min == dev || path.starts_with(&below)) {
-      out.push(path);
+    let below = tops.iter().any(|x| path.starts_with(&format!("{x}/")));
+    if path == dir || maj_min != dev && !below {
+      continue;
     }
+
+    if maj_min == dev {
+      tops.push(path.clone());
+    }
+
+    out.push(path);
   }
 
   out
@@ -413,12 +420,14 @@ mod tests {
 40 31 254:16 /docker /var/lib/docker rw,noatime shared:1 - ext4 /dev/vdb rw,discard
 41 40 0:45 / /var/lib/docker/overlay2/ab/merged rw shared:2 - overlay overlay rw
 42 40 0:46 / /var/lib/docker/containers/ab/mounts/shm rw - tmpfs shm rw
-43 22 0:47 / /var/lib-other rw - tmpfs tmpfs rw";
+43 22 0:47 / /var/lib-other rw - tmpfs tmpfs rw
+44 32 0:48 / /root/cache rw - tmpfs tmpfs rw";
     let want = [
       "/root",
       "/var/lib/docker",
       "/var/lib/docker/overlay2/ab/merged",
       "/var/lib/docker/containers/ab/mounts/shm",
+      "/root/cache",
     ];
     assert_eq!(mounts_of(info, "254:16", "/var/lib"), want);
     assert_eq!(unescape("/a\\040b\\134c\\0"), "/a b\\c\\0");

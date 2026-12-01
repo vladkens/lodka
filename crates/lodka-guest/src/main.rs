@@ -387,9 +387,9 @@ pub fn shutdown(restart: bool) -> ! {
   sys::poweroff(restart)
 }
 
-/// Unmounts the data disk everywhere, so the next boot finds its journal closed: what is below
-/// /var/lib (Docker's root, bound onto itself) and the disk's other mounts (/root) first. When
-/// one stays, the disk turns read-only instead, which closes the journal too.
+/// Closes the data disk's journal, so the next boot replays none: unmounts the disk's other
+/// mounts (Docker's root, bound onto itself, and /root) and what is below them, makes it
+/// read-only, which closes the journal even if a mount stays, then unmounts /var/lib.
 fn unmount_data() {
   let dev = match fs::metadata("/var/lib") {
     Ok(x) => format!("{}:{}", libc::major(x.dev()), libc::minor(x.dev())),
@@ -406,9 +406,8 @@ fn unmount_data() {
     }
   }
 
-  if let Err(e) = sys::umount("/var/lib") {
-    log!("{e}, making it read-only");
-    if let Err(e) = sys::remount_ro("/var/lib") {
+  for x in [sys::remount_ro("/var/lib"), sys::umount("/var/lib")] {
+    if let Err(e) = x {
       log!("{e}");
     }
   }
