@@ -8,8 +8,9 @@ end by following this file.
 Each fact has one source, which this file points to: what lodka does is `readme.md` and
 `lodka help`, dependencies `Cargo.toml`, checks the `Makefile`, the guest's kernel
 `guest/kernel.config`, its packages `scripts/build-guest.sh`, its speed against the other VMs
-`docs/benchmarks.md` (made by `scripts/bench.py`, raw in `results/`), how it works inside
-`docs/how-it-works.md`, what comes next `docs/roadmap.md`, the work under way `docs/plans/`.
+`docs/benchmarks.md` (made by `scripts/bench.py`, raw in `results/`), where Docker VMs on a Mac
+break, as their users reported, `scripts/compat.py`, how it works inside `docs/how-it-works.md`,
+what comes next `docs/roadmap.md`, the work under way `docs/plans/`.
 
 ## Scope
 

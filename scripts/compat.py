@@ -426,6 +426,8 @@ def verdict(c: Case, lab: Lab) -> Result:
         res = Result("skip", str(e))
     except Broken as e:
         res = Result("error", str(e))
+    except Exception as e:  # noqa: BLE001 - one case's slip shouldn't end the run
+        res = Result("error", f"{type(e).__name__}: {e}")
     finally:
         try:
             lab.tidy()
@@ -567,6 +569,9 @@ def load(t: Lab, port: int) -> tuple[bool, str]:
     url = f"http://127.0.0.1:{port}/"
     if wait_http(url) != "200":
         raise Broken(f"{url} never answered")
+
+    if not shutil.which("ab"):
+        raise Skip("no ab (Apache Bench) on this Mac")
 
     pid = t.pid()
     before = files_open(pid)
@@ -1382,7 +1387,7 @@ def g1(t: Lab):
 
 @case("G2", "Swarm's routing mesh", "feature")
 def g2(t: Lab):
-    t.d("swarm", "init")
+    t.d("swarm", "init", "--advertise-addr", "eth0")
     t.d("service", "create", "-d", "--name", "lc-g2", "-p", "18093:80", NGINX)
     code = wait_http("http://localhost:18093/", 30)
     ipvs = t.guest("test -d /proc/sys/net/ipv4/vs && echo ipvs || echo no-ipvs").stdout.strip()
