@@ -5,57 +5,29 @@ use std::io;
 
 use crate::{bad, ui};
 
-/// `lodka help`: the commands, how Docker reaches the VM, the folders and lodka's files.
+/// `lodka help`: the commands, a line each; Docker, the folders and the files are in the readme.
 pub fn help() -> String {
   let (b, c) = (|x: &str| ui::bold(x), |x: &str| ui::cmd(x));
   let cmds = [
-    ("start", "Start the VM and point Docker at it".to_string()),
-    ("", format!("{}: sizes, kept for later starts", c("--cpus <n> --memory <GiB> --disk <GiB>"))),
-    ("stop", format!("Power the VM off; {} kills it", c("--force"))),
-    ("status", "Show whether the VM runs, its sizes, folders, address and Docker socket".into()),
-    ("ssh", format!("Open a root shell in the VM; {} runs one there", c("lodka ssh -- <command>"))),
-    ("delete", "Delete the VM's disk with all images, containers and volumes".into()),
-    ("", format!("{} asks nothing", c("--force"))),
+    ("start", format!("Start the VM; sizes with {}", c("--cpus N --memory GiB --disk GiB"))),
+    ("stop", "Stop the VM".to_string()),
+    ("status", "Show the VM's state, sizes and folders".into()),
+    ("ssh", "Open a shell in the VM".into()),
+    ("delete", "Delete the VM's disk with its images and volumes".into()),
     ("version", "Show lodka's version".into()),
   ];
   let cmds: Vec<String> =
     cmds.iter().map(|(name, what)| format!("  {} {what}", c(&format!("{name:<8}")))).collect();
-  let shares =
-    [("share = ~/Code", ""), ("share = ~/.config/gh:ro", "  read-only"), ("share = none", "")];
-  let shares: Vec<String> =
-    shares.iter().map(|(x, what)| format!("    {}{}", c(x), ui::dim(what))).collect();
-  let files = [
-    ("~/.config/lodka/lodka.conf", "settings ($XDG_CONFIG_HOME)"),
-    ("~/.local/share/lodka", "the disk and SSH key ($XDG_DATA_HOME)"),
-    ("~/.local/state/lodka", "logs and the Docker socket ($XDG_STATE_HOME)"),
-  ];
-  let files: Vec<String> =
-    files.iter().map(|(path, what)| format!("  {} {what}", c(&format!("{path:<27}")))).collect();
 
   format!(
-    "{} {}: a small, fast Docker VM for Apple silicon Macs\n\n\
-     {} lodka <command>\n\n\
-     {}\n{}\n\n\
-     {}\n  {} makes {} Docker's current context, for {} in every shell;\n  \
-     DOCKER_HOST set in a shell wins over it.\n\n\
-     {}\n  Your home is in the VM at the same path, without ~/Library and the dot names in ~\n  \
-     (~/.ssh, ~/.zshrc). {} lines in lodka.conf share exactly what they list instead, from\n  \
-     the next start; only folders under /Users and /Volumes:\n{}\n\n\
-     {}\n{}",
+    "{} {}: a small, fast Docker VM for Apple silicon Macs\n\n{} lodka <command>\n\n{}\n{}\n\n\
+     Docs: {}",
     b("lodka"),
     env!("CARGO_PKG_VERSION"),
     b("Usage:"),
     b("Commands:"),
     cmds.join("\n"),
-    b("Docker:"),
-    c("lodka start"),
-    b("lodka"),
-    c("docker"),
-    b("Folders:"),
-    c("share"),
-    shares.join("\n"),
-    b("Files:"),
-    files.join("\n"),
+    env!("CARGO_PKG_REPOSITORY"),
   )
 }
 
