@@ -1,3 +1,5 @@
+Done: 2026-12-02
+
 # The kernel built once in CI
 
 A release rebuilt the guest's kernel from scratch whenever main had no cache of it: images, which builds and caches the kernel, runs only for a release PR, a release commit and a manual run, and a PR's cache is seen by no other run, so main got its kernel cache only from a release commit, and v0.1.0's PR and commit each spent 6m47s in `make kernel` of their 7m14s images. Done when a run restores the kernel whenever its inputs (version, config, patches, build script) haven't changed, and a changed kernel is built once, then restored by main, by PRs and by releases.
@@ -14,9 +16,13 @@ A release rebuilt the guest's kernel from scratch whenever main had no cache of 
 
 - [x] 1. Where `make kernel`'s minutes go on CI's runner: download, unpacking, config, the build; ccache, more jobs.
 - [x] 2. A kernel job on every run: a lookup on a hit, the build on a miss, so pushes to main fill main's cache.
-- [ ] 3. CI runs: a hit against main's cache in this PR, a miss built once and then restored.
+- [x] 3. CI runs: a hit against main's cache in this PR, a miss built once and then restored.
 
 ## Checks
 
 - `make check`, `make test`.
-- CI runs with their timings: this PR's, and a branch whose kernel inputs changed, twice.
+- CI runs with their timings: this PR's; a branch whose kernel inputs changed, pushed twice, then run by hand.
+
+## Result
+
+In this PR's run the kernel job found main's cache in 6 s and downloaded nothing, and the lookup renewed the cache's last use, so a week with no runs is what it takes for GitHub to drop it. A branch standing in for main, with a changed kernel config: its first push built the kernel in the job in 6m01s and saved it; its second push found it in 4 s; a manual run, which builds the archive as a release does, found it in 5 s, and images restored the kernel instead of building it: images 32 s, the whole run 1m31s, against images 7m14s and 8m46s for v0.1.0's release commit. The branch and its cache are deleted.
