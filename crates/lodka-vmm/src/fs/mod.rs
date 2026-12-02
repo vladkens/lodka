@@ -162,7 +162,7 @@ impl Fs {
       return Err(io::Error::other(format!("virtio-fs: bad tag {tag:?}")));
     }
 
-    raise_nofile();
+    crate::raise_nofile();
     let queues = queues.max(1);
     let server = Arc::new(Server::new(root, rules)?.answering(ioctls));
     let wakes = (0..=queues).map(|_| Wake::new().map(Arc::new)).collect::<io::Result<_>>()?;
@@ -287,37 +287,6 @@ fn drain(q: &mut Queue, mem: &Mem, server: &Server) -> io::Result<bool> {
     q.set_notify(mem, true)?;
     if !q.pending(mem)? {
       return Ok(used);
-    }
-  }
-}
-
-/// Lets the process open as many files as macOS allows one: each file the guest has open is
-/// one here, and the shell's default is 256.
-fn raise_nofile() {
-  let mut max: libc::c_int = 0;
-  let mut len = size_of::<libc::c_int>();
-  // SAFETY: sysctlbyname reads one int into `max`; getrlimit and setrlimit take a local rlimit.
-  unsafe {
-    if libc::sysctlbyname(
-      c"kern.maxfilesperproc".as_ptr(),
-      (&mut max as *mut libc::c_int).cast(),
-      &mut len,
-      std::ptr::null_mut(),
-      0,
-    ) != 0
-    {
-      return;
-    }
-
-    let mut rl: libc::rlimit = std::mem::zeroed();
-    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) != 0 {
-      return;
-    }
-
-    let want = (max as libc::rlim_t).min(rl.rlim_max);
-    if rl.rlim_cur < want {
-      rl.rlim_cur = want;
-      libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
     }
   }
 }

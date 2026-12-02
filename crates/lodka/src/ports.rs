@@ -24,6 +24,9 @@ pub type Dial = Arc<dyn Fn(SocketAddr) -> io::Result<UnixStream> + Send + Sync>;
 /// doesn't wake a blocked reader when the other end writes or shuts down.
 const RECHECK: Duration = Duration::from_millis(250);
 
+/// How long a listener waits after it fails to take a connection: out of files, it would spin.
+const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
+
 /// Where each port listens on the Mac.
 const LOCAL: [IpAddr; 2] = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
 
@@ -111,33 +114,49 @@ fn accept(l: TcpListener, addr: SocketAddr, dial: &Dial, stop: &AtomicBool) {
       return;
     }
 
+    let x = match x {
+      Ok(x) => x,
+      Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
+      // Out of files: the connection waits in the listener's queue meanwhile.
+      Err(e) => {
+        eprintln!("lodka: port {addr}: {e}");
+        thread::sleep(ACCEPT_AGAIN);
+        continue;
+      }
+    };
+
     // Dropped, the connection closes: only a listener on every address gets others.
-    let Ok(x) = x else { continue };
     if !x.peer_addr().is_ok_and(from_mac) {
       continue;
     }
 
     let dial = dial.clone();
-    thread::spawn(move || match dial(addr) {
-      Ok(y) => relay(x, y),
-      Err(e) => eprintln!("lodka: port {addr}: {e}"),
-    });
+    let run = move || {
+      if let Err(e) = dial(addr).and_then(|y| relay(x, y)) {
+        eprintln!("lodka: port {addr}: {e}");
+      }
+    };
+    // Out of threads, the connection closes as `run` drops.
+    if let Err(e) = thread::Builder::new().spawn(run) {
+      eprintln!("lodka: port {addr}: {e}");
+    }
   }
 }
 
 /// Copies between the two connections both ways until both are done.
-fn relay(a: TcpStream, b: UnixStream) {
+fn relay(a: TcpStream, b: UnixStream) -> io::Result<()> {
   let _ = a.set_nodelay(true);
   let _ = b.set_read_timeout(Some(RECHECK));
-  let (Ok(a2), Ok(b2)) = (a.try_clone(), b.try_clone()) else { return };
-  let one = thread::spawn(move || {
+  let (a2, b2) = (a.try_clone()?, b.try_clone()?);
+  let one = thread::Builder::new().spawn(move || {
     let _ = copy(&mut &a, &mut &b2);
     let _ = b2.shutdown(Shutdown::Write);
-  });
+  })?;
 
   let _ = copy(&mut &b, &mut &a2);
   let _ = a2.shutdown(Shutdown::Write);
   let _ = one.join();
+  Ok(())
 }
 
 /// io::copy with a buffer of 256 KiB, not 8: a fast stream moves in fewer calls.
@@ -185,6 +204,39 @@ mod tests {
     ports.update(&[]);
     thread::sleep(std::time::Duration::from_millis(50));
     assert!(TcpListener::bind(("127.0.0.1", free)).is_ok());
+  }
+
+  #[test]
+  fn forwards_many_at_once() {
+    // As a load test: 500 connections open at once, each answered with what it sent.
+    lodka_vmm::raise_nofile();
+    let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let dial: Dial = Arc::new(|_| {
+      let (a, mut b) = UnixStream::pair()?;
+      thread::spawn(move || {
+        let mut buf = [0u8; 4];
+        b.read_exact(&mut buf).unwrap();
+        b.write_all(&buf).unwrap();
+      });
+
+      Ok(a)
+    });
+
+    let mut ports = Ports::new(dial);
+    ports.update(&[free]);
+    let mut all: Vec<TcpStream> = (0..500u32)
+      .map(|i| {
+        let mut c = TcpStream::connect(("127.0.0.1", free)).unwrap();
+        c.write_all(&i.to_le_bytes()).unwrap();
+        c
+      })
+      .collect();
+    for (i, c) in all.iter_mut().enumerate() {
+      let mut buf = [0u8; 4];
+      c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+      c.read_exact(&mut buf).unwrap();
+      assert_eq!(u32::from_le_bytes(buf), i as u32);
+    }
   }
 
   #[test]

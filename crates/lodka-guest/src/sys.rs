@@ -117,6 +117,18 @@ pub fn set_time(secs: u64, nanos: u32) -> io::Result<bool> {
   Ok(true)
 }
 
+/// Sets this process's limit of open files, soft and hard; returns the one it had.
+pub fn set_files(n: u64) -> io::Result<libc::rlimit> {
+  // SAFETY: a plain C struct, valid zeroed; getrlimit fills it.
+  let mut old: libc::rlimit = unsafe { std::mem::zeroed() };
+  // SAFETY: as above.
+  check(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut old) }, "getrlimit")?;
+  let new = libc::rlimit { rlim_cur: n, rlim_max: n };
+  // SAFETY: one valid rlimit.
+  check(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &new) }, "setrlimit")?;
+  Ok(old)
+}
+
 /// Powers the VM off, or restarts it: PSCI SYSTEM_OFF or SYSTEM_RESET.
 pub fn poweroff(restart: bool) -> ! {
   let how = if restart { libc::RB_AUTOBOOT } else { libc::RB_POWER_OFF };
@@ -198,6 +210,11 @@ pub fn grow_ext4(dir: &str, dev: &str) -> io::Result<()> {
 
 // MARK: vsock
 
+/// The connections a vsock listener holds until `accept` takes them: lodka opens one for each
+/// connection to a forwarded port, hundreds at once under load, and the kernel refuses those past
+/// this. net.core.somaxconn (main.rs) caps it.
+const BACKLOG: i32 = 4096;
+
 fn vsock_addr(cid: u32, port: u32) -> libc::sockaddr_vm {
   libc::sockaddr_vm {
     svm_family: libc::AF_VSOCK as libc::sa_family_t,
@@ -241,7 +258,7 @@ impl VsockListener {
     // SAFETY: a valid sockaddr_vm of `len` bytes.
     check(unsafe { libc::bind(fd.as_raw_fd(), (&raw const addr).cast(), len) }, "vsock bind")?;
     // SAFETY: listen on a bound socket.
-    check(unsafe { libc::listen(fd.as_raw_fd(), 128) }, "vsock listen")?;
+    check(unsafe { libc::listen(fd.as_raw_fd(), BACKLOG) }, "vsock listen")?;
     Ok(VsockListener(fd))
   }
 

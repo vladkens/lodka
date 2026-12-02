@@ -123,7 +123,8 @@ pub struct Connector {
 }
 
 impl Connector {
-  /// Joins `stream` to the guest's `port`; if nothing listens there, the stream is closed.
+  /// Joins `stream` to the guest's `port`; if the guest refuses it, the stream is closed and the
+  /// refusal logged.
   pub fn connect(&self, port: u32, stream: UnixStream) {
     self.dials.lock().unwrap().push((port, stream));
     self.wake.wake();
@@ -444,6 +445,12 @@ impl Mux {
             self.reset(key);
           }
         }
+      }
+      // One the host opened and the guest never took: nothing listens on the port, or its
+      // queue of connections not accepted yet is full. Its stream closes with nothing read.
+      OP_RST if self.conns.get(&key).is_some_and(|c| !c.connected) => {
+        self.conns.remove(&key);
+        eprintln!("lodka: vsock: the guest refused a connection to its port {}", key.1);
       }
       OP_RST => _ = self.conns.remove(&key),
       _ => self.queue(key, OP_RST),
