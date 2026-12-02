@@ -448,23 +448,37 @@ unsafe extern "C" {
 /// does, and decomposed (NFD). exFAT folds most scripts' case, FAT only Latin's (M2), so two
 /// names folded alike may be two files there. Not UTF-8, it is folded in ASCII alone.
 pub fn fold(path: &[u8]) -> Vec<u8> {
+  unicode(path, true)
+}
+
+/// `name` decomposed (NFD), as HFS+, exFAT and FAT keep a name whatever spelling it was made by.
+pub fn decomposed(name: &[u8]) -> Vec<u8> {
+  unicode(name, false)
+}
+
+/// `s` decomposed, and case-folded with `fold`.
+fn unicode(s: &[u8], fold: bool) -> Vec<u8> {
   // kCFStringEncodingUTF8, kCFCompareCaseInsensitive, kCFStringNormalizationFormD.
   const UTF8: u32 = 0x0800_0100;
 
-  if path.is_ascii() {
-    return path.to_ascii_lowercase();
+  let ascii = || if fold { s.to_ascii_lowercase() } else { s.to_vec() };
+  if s.is_ascii() {
+    return ascii();
   }
 
   // SAFETY: CoreFoundation calls on a string made, read and released here.
   unsafe {
-    let s = CFStringCreateWithBytes(null(), path.as_ptr(), path.len() as isize, UTF8, 0);
-    if s.is_null() {
-      return path.to_ascii_lowercase();
+    let x = CFStringCreateWithBytes(null(), s.as_ptr(), s.len() as isize, UTF8, 0);
+    if x.is_null() {
+      return ascii();
     }
 
-    let m = CFStringCreateMutableCopy(null(), 0, s);
-    CFRelease(s);
-    CFStringFold(m, 1, null());
+    let m = CFStringCreateMutableCopy(null(), 0, x);
+    CFRelease(x);
+    if fold {
+      CFStringFold(m, 1, null());
+    }
+
     CFStringNormalize(m, 0);
     let range = || CfRange { location: 0, length: CFStringGetLength(m) };
     let mut used = 0;
@@ -666,6 +680,7 @@ mod tests {
     assert_eq!(fold("/Ä/É".as_bytes()), fold("/ä/e\u{301}".as_bytes()), "case and NFD");
     assert_eq!(fold("/Σ/Ж".as_bytes()), fold("/σ/ж".as_bytes()));
     assert_ne!(fold("/é".as_bytes()), fold(b"/e"));
+    assert_eq!(decomposed("É".as_bytes()), "E\u{301}".as_bytes(), "no case folded");
     assert_eq!(fold(b"/\xff/A"), b"/\xff/a", "not UTF-8");
 
     // A symlink on the way is ELOOP, the symlink itself its own attributes.

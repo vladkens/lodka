@@ -257,6 +257,21 @@ impl Nodes {
   }
 }
 
+/// A descriptor of a node's file: the guest's open file, or one opened for a request alone.
+enum Fd {
+  Open(Arc<Handle>),
+  Own(OwnedFd),
+}
+
+impl AsRawFd for Fd {
+  fn as_raw_fd(&self) -> RawFd {
+    match self {
+      Fd::Open(x) => x.fd.as_raw_fd(),
+      Fd::Own(x) => x.as_raw_fd(),
+    }
+  }
+}
+
 struct Handle {
   fd: OwnedFd,
   /// The node it is open for, whose class counts as it is now: stricter as the guest finds the
@@ -1251,14 +1266,30 @@ impl Server {
     fd: impl FnOnce(RawFd) -> Result<T, i32>,
     name: impl FnOnce(&CStr) -> Result<T, i32>,
   ) -> Result<T, i32> {
-    if let Some(h) = self.handle_of(id, false) {
-      self.open_for_reading(id)?;
-      return fd(h.fd.as_raw_fd());
-    }
-
-    match self.open_any(id, self.node(id)?.kind)? {
+    match self.file_fd(id, self.node(id)?.kind)? {
       Some(x) => fd(x.as_raw_fd()),
       None => self.in_dir(id, name),
+    }
+  }
+
+  /// A descriptor of the node's file: the guest's open file, else one opened for this alone; None
+  /// where none opens. On a volume found by path, the file at the node's path first: the guest's
+  /// open one may be one the Mac has saved over since, and is taken once the path is gone.
+  fn file_fd(&self, id: u64, kind: u32) -> Result<Option<Fd>, i32> {
+    let by_path = self.node(id)?.by_path;
+    let open = || {
+      let h = self.handle_of(id, false).ok_or(ESTALE)?;
+      self.open_for_reading(id)?;
+      Ok(Some(Fd::Open(h)))
+    };
+
+    if !by_path && self.handle_of(id, false).is_some() {
+      return open();
+    }
+
+    match self.open_any(id, kind) {
+      Err(ESTALE) if by_path => open(),
+      x => Ok(x?.map(Fd::Own)),
     }
   }
 
@@ -1311,9 +1342,9 @@ impl Server {
     }
 
     let (stored, st) = mac::stat_at(dir.as_raw_fd(), name).map_err(err)?;
-    // Byte for byte: on a case- or normalization-insensitive volume another spelling finds the
-    // file too, and the guest would see one inode under two names.
-    if stored != name.to_bytes() {
+    // As spelled: on a case-insensitive volume another case finds the file too, and the guest
+    // would see one inode under two names.
+    if !self.spelled(p.place, &stored, name.to_bytes()) {
       return Err(ENOENT);
     }
 
@@ -1329,6 +1360,15 @@ impl Server {
     }
 
     reply(&e)
+  }
+
+  /// Whether the guest's `name` in a folder at `parent` is the `stored` one: byte for byte, or but
+  /// for the normalization, which HFS+, exFAT and FAT decompose whatever Linux sent, where the
+  /// rules tell the two apart in nothing.
+  fn spelled(&self, parent: Place, stored: &[u8], name: &[u8]) -> bool {
+    stored == name
+      || (mac::decomposed(stored) == mac::decomposed(name)
+        && self.rules.child(parent, stored) == self.rules.child(parent, name))
   }
 
   /// The entry for `st`, named `name` in the directory node `parent`, `p`.
@@ -1486,31 +1526,50 @@ impl Server {
     let n = self.node(id)?;
     let kind = n.kind;
 
-    // On a volume found by path, a file the guest has open is where its descriptor is now: the
-    // Mac's move takes the node's path, not the file. Out of the share, it stays as it was.
-    let open = (n.by_path && kind != S_IFDIR).then(|| self.handle_of(id, false)).flatten();
-    match open {
-      Some(h) => {
-        let fd = h.fd.as_raw_fd();
-        if let (Ok(path), Ok(st)) = (mac::fd_path(fd), mac::fstat(fd))
-          && self.rel(path.as_bytes()).is_some()
+    // On a volume found by path, the node's path and the files the guest has open for it may be
+    // different files after the Mac's moves: the strictest place of theirs.
+    let open = match n.by_path && kind != S_IFDIR {
+      true => self.handles_of(id),
+      false => Vec::new(),
+    };
+
+    let mut strictest: Option<(Class, Vec<u8>, u64)> = None;
+    let mut keep = |rel: &[u8], at: u64| {
+      let class = self.rules.path(rel).class;
+      if strictest.as_ref().is_none_or(|x| class > x.0) {
+        strictest = Some((class, rel.to_vec(), at));
+      }
+    };
+
+    for h in &open {
+      let fd = h.fd.as_raw_fd();
+      if let (Ok(path), Ok(st)) = (mac::fd_path(fd), mac::fstat(fd))
+        && st.nlink == 1
+        && let Some(rel) = self.rel(path.as_bytes())
+      {
+        keep(rel, moves);
+      }
+    }
+
+    // A directory takes its class in `located`. A file with one name takes the class of where it
+    // is now; a hard link keeps the strictest the guest found it by.
+    match self.located(id) {
+      Err(ESTALE) if kind != S_IFDIR => {}
+      Err(e) => return Err(e),
+      Ok((path, at)) => {
+        if kind != S_IFDIR
+          && id != abi::ROOT_ID
+          && let Ok(st) = mac::lstat(&path)
+          && self.same(id, st).is_ok()
+          && st.nlink == 1
         {
-          self.place_file(id, &path, &st, moves)?;
+          keep(self.rel(path.as_bytes()).ok_or(ESTALE)?, at);
         }
       }
-      // A directory takes its class in `located`.
-      None => match self.located(id) {
-        Err(ESTALE) if kind != S_IFDIR => {}
-        Err(e) => return Err(e),
-        Ok((path, moves)) => {
-          if kind != S_IFDIR
-            && let Ok(st) = mac::lstat(&path)
-            && self.same(id, st).is_ok()
-          {
-            self.place_file(id, &path, &st, moves)?;
-          }
-        }
-      },
+    }
+
+    if let Some((_, rel, at)) = strictest {
+      self.place_at(id, &rel, at)?;
     }
 
     // As it was where no path gives it a class: removed, or a hard link's.
@@ -1577,6 +1636,12 @@ impl Server {
   }
 
   /// A file the guest has open for the node, if any: one open for writing, with `write`.
+  /// The node's open files.
+  fn handles_of(&self, id: u64) -> Vec<Arc<Handle>> {
+    let handles = self.handles.lock().unwrap();
+    handles.values().filter(|x| x.node == id).cloned().collect()
+  }
+
   fn handle_of(&self, id: u64, write: bool) -> Option<Arc<Handle>> {
     // SAFETY: fcntl on an open file.
     let writes = |x: &Handle| unsafe { libc::fcntl(x.fd.as_raw_fd(), libc::F_GETFL) } & 3 != 0;
@@ -1619,9 +1684,10 @@ impl Server {
     let (name, _) = name(r.args, size_of::<abi::CreateIn>())?;
     let place = self.may_make(r.h.nodeid, name, false)?;
     let dir = self.dir(r.h.nodeid)?;
+    let parent = self.node(r.h.nodeid)?.place;
     let made = match mac::stat_at(dir.as_raw_fd(), name) {
       // Another spelling of the name would be opened, and maybe truncated, in its place.
-      Ok((stored, _)) if stored != name.to_bytes() => return Err(EEXIST),
+      Ok((stored, _)) if !self.spelled(parent, &stored, name.to_bytes()) => return Err(EEXIST),
       // A file the guest knows as read-only by another of its names.
       Ok((_, st)) if self.known_read_only(&st) => return Err(EROFS),
       Ok(_) => false,
@@ -1783,7 +1849,7 @@ impl Server {
     // By a descriptor, as a name may lead to another file by the time it is used: the guest's
     // open file, one opened to truncate, which needs write permission anyway, or one opened for
     // this alone. By the name only where none opens.
-    let (handle, file);
+    let (handle, file, any);
     let fd = if v & abi::FATTR_FH != 0 {
       handle = self.handle_fd(x.fh)?;
       // Its own node's class, not the one the request names.
@@ -1803,12 +1869,9 @@ impl Server {
           file.as_raw_fd()
         }
       }
-    } else if let Some(h) = self.handle_of(id, false) {
-      handle = h;
-      handle.fd.as_raw_fd()
-    } else if let Some(x) = self.open_any(id, node.kind)? {
-      file = x;
-      file.as_raw_fd()
+    } else if let Some(x) = self.file_fd(id, node.kind)? {
+      any = x;
+      any.as_raw_fd()
     } else {
       return self.setattr_at(id, node.kind, &x);
     };
@@ -4140,6 +4203,60 @@ mod tests {
     assert_eq!(t.call(abi::GETXATTR, f, &args, 64).0, -ESTALE);
   }
 
+  /// On a volume found by path, the guest opens a file again before the Mac's move of it is
+  /// told, and gets the one made in its place: each file it has open counts, the one now
+  /// read-only too.
+  #[test]
+  fn files_open_twice_by_path_take_the_strictest_place() {
+    let mut rules = Rules::new(false);
+    rules.add(Path::new("ro"), true);
+    let mut t = T::with("by-path-open-twice", &["ro/", "rw/f"], rules);
+    t.s.watched();
+    t.s.found_by_path();
+    let rw = t.lookup(abi::ROOT_ID, "rw").unwrap().nodeid;
+    let f = t.lookup(rw, "f").unwrap().nodeid;
+    let moved = t.open(f, 2).unwrap();
+
+    std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
+    std::fs::write(t.dir.join("rw/f"), b"new").unwrap();
+    // Several times: which one the server took was a matter of chance.
+    let again: Vec<u64> = (0..4).map(|_| t.open(f, 2).unwrap()).collect();
+    t.s.changed(&t.mac_path("rw/f"), 0x800);
+    t.s.changed(&t.mac_path("ro/f"), 0x800);
+
+    for fh in [moved].into_iter().chain(again) {
+      let w = abi::WriteIn { fh, size: 1, ..Default::default() };
+      assert_eq!(t.call(abi::WRITE, f, &cat(&[abi::bytes(&w), b"x"]), 16).0, -EROFS);
+    }
+
+    assert_eq!(std::fs::read(t.dir.join("ro/f")).unwrap(), b"secret");
+  }
+
+  /// On a volume found by path, a file the Mac saved over is the one at the path: a change by
+  /// the name reaches it, not the old one the guest still has open.
+  #[test]
+  fn files_saved_over_by_path_change_at_the_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut t = T::with("by-path-saved-over", &["f"], Rules::new(false));
+    t.s.watched();
+    t.s.found_by_path();
+    let f = t.lookup(abi::ROOT_ID, "f").unwrap().nodeid;
+    let fh = t.open(f, 0).unwrap();
+
+    std::fs::write(t.dir.join("f.tmp"), b"new").unwrap();
+    std::fs::rename(t.dir.join("f.tmp"), t.dir.join("f")).unwrap();
+    t.s.changed(&t.mac_path("f.tmp"), 0x800);
+    t.s.changed(&t.mac_path("f"), 0x800);
+
+    let sa = abi::SetattrIn { valid: abi::FATTR_MODE, mode: 0o600, ..Default::default() };
+    assert_eq!(t.call(abi::SETATTR, f, abi::bytes(&sa), 256).0, 0);
+    let mode = std::fs::metadata(t.dir.join("f")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let rd = abi::ReadIn { fh, size: 64, ..Default::default() };
+    assert_eq!(t.call(abi::READ, f, abi::bytes(&rd), 64), (0, b"secret".to_vec()));
+  }
+
   /// A folder the guest has open, moved on the Mac to a hidden name: nothing changes it.
   #[test]
   fn open_folders_moved_to_hidden_names_change_nothing() {
@@ -4325,6 +4442,20 @@ mod tests {
     let want: [&[u8]; 2] = if e == 0 { [b"c", b""] } else { [b"", b"c"] };
     assert!(e == 0 || e == -EINVAL, "{e}");
     assert_eq!(["b", "c"].map(|x| std::fs::read(t.dir.join("sub").join(x)).unwrap()), want);
+
+    // Linux spells names composed, HFS+, exFAT and FAT keep them decomposed: the guest's
+    // spelling finds what it made, and what the Mac made.
+    std::fs::create_dir(t.dir.join("e\u{301}")).unwrap();
+    std::fs::write(t.dir.join("e\u{301}/e\u{301}.txt"), b"mac").unwrap();
+    let e = t.lookup(abi::ROOT_ID, "\u{e9}").unwrap().nodeid;
+    assert_eq!(t.lookup(abi::ROOT_ID, "e\u{301}").unwrap().nodeid, e);
+    let m = abi::MkdirIn { mode: 0o755, umask: 0 };
+    assert_eq!(t.call(abi::MKDIR, e, &cat(&[abi::bytes(&m), &z("\u{e9}")]), 256).0, 0);
+    assert!(t.lookup(e, "\u{e9}").is_ok());
+    let txt = create(t, e, "\u{e9}.txt", b"new");
+    assert_eq!(t.lookup(e, "e\u{301}.txt").unwrap().nodeid, txt);
+    assert_eq!(read(t, txt).unwrap(), b"new");
+    std::fs::remove_dir_all(t.dir.join("e\u{301}")).unwrap();
   }
 
   /// On APFS each node is found by its inode, as fast as before: no paths kept.
