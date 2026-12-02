@@ -166,10 +166,13 @@ impl Net {
 
       // Owned once made, so a start that fails below stops it again.
       let made = vmnet_interface_start_with_network(network, desc, queue, &done);
-      let iface = (!made.is_null()).then_some(Iface { iface: made, queue, network });
-      if iface.is_none() {
-        CFRelease(network.cast_const());
-      }
+      let iface = match made.is_null() {
+        true => {
+          CFRelease(network.cast_const());
+          None
+        }
+        false => Some(Iface { iface: made, queue, network }),
+      };
 
       let (status, mac, vmnet_mtu) = rx
         .recv_timeout(Duration::from_secs(10))
