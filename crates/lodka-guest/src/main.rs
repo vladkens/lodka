@@ -325,10 +325,12 @@ fn start(name: &'static str, cmd: &[&str], files: Option<u64>, oom: i32) {
   let files = files.or(FIRST_FILES.get().copied());
   let mut c = Command::new(cmd[0]);
   c.args(&cmd[1..]).stdin(Stdio::null());
-  let oom = format!("{oom}\n");
+
+  let score = format!("{oom}\n");
+  let unset = format!("lodka-guest: {name}: oom_score_adj {oom} not set\n");
   // SAFETY: between fork and exec, calls that touch only the child and allocate nothing: it gets
   // no signals blocked (PID 1 blocks those it waits for, and a child keeps the mask), its open
-  // files' limit and its OOM score, from a string made before the fork.
+  // files' limit and its OOM score, from strings made before the fork, or a line on the console.
   unsafe {
     c.pre_exec(move || {
       let mut set: libc::sigset_t = std::mem::zeroed();
@@ -339,8 +341,11 @@ fn start(name: &'static str, cmd: &[&str], files: Option<u64>, oom: i32) {
       }
 
       let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+      if fd < 0 || libc::write(fd, score.as_ptr().cast(), score.len()) < 0 {
+        libc::write(libc::STDERR_FILENO, unset.as_ptr().cast(), unset.len());
+      }
+
       if fd >= 0 {
-        libc::write(fd, oom.as_ptr().cast(), oom.len());
         libc::close(fd);
       }
 

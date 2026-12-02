@@ -15,9 +15,10 @@
   guest, to dockerd's socket or the port on the guest's loopback.
 - In the guest, `lodka-guest` is PID 1: it mounts the file systems, starts DHCP, sshd and dockerd
   and keeps them running, and tells lodka the guest's address and listening ports.
-- Out of memory in the guest, the kernel kills a container's process first: dockerd and what it
-  starts (containerd, the shims, docker-proxy) run at oom_score_adj -500, as Docker's packages
-  set it, udhcpc and sshd's listener at -1000; PID 1 it never kills.
+- Out of memory in the guest, the kernel kills any container's or `lodka ssh` session's process
+  before dockerd and what it starts (containerd, the shims, docker-proxy, a build's RUN steps):
+  those run at oom_score_adj -500, as Docker's packages set it; udhcpc and sshd's listener at
+  -1000; PID 1 it never kills.
 
 Files, by the XDG Base Directory spec: settings in `~/.config/lodka/lodka.conf`, the disk and SSH
 key in `~/.local/share/lodka`, logs (`lodka.log`, `console.log`) and the Docker socket in
