@@ -29,7 +29,7 @@ use lodka_vmm::rosetta;
 use lodka_vmm::vsock::{self, Connector, Listener, Vsock};
 
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir};
-use crate::ports::{Dial, Ports};
+use crate::ports::{ACCEPT_AGAIN, Dial, Ports};
 use crate::{bad, share};
 
 /// How long the guest gets to power off after SIGTERM before the VM is stopped.
@@ -288,7 +288,10 @@ fn docker(conn: Connector) -> io::Result<()> {
     for x in l.incoming() {
       match x {
         Ok(x) => conn.connect(DOCKER_PORT, x),
-        Err(e) => eprintln!("lodka: docker socket: {e}"),
+        Err(e) => {
+          eprintln!("lodka: docker socket: {e}");
+          thread::sleep(ACCEPT_AGAIN);
+        }
       }
     }
   })?;

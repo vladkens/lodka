@@ -26,7 +26,7 @@ pub type Dial = Arc<dyn Fn(SocketAddr) -> io::Result<UnixStream> + Send + Sync>;
 const RECHECK: Duration = Duration::from_millis(250);
 
 /// How long a listener waits after it fails to take a connection: out of files, it would spin.
-const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
+pub const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
 
 /// Where each port listens on the Mac.
 const LOCAL: [IpAddr; 2] = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];

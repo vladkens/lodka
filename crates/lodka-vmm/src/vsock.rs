@@ -362,11 +362,14 @@ impl Mux {
   fn step(&mut self) -> io::Result<()> {
     let dials = std::mem::take(&mut *self.dials.lock().unwrap());
     for (port, stream, taken) in dials {
-      // A client gone before its turn fails here (macOS refuses a closed socket's buffer
-      // sizes): it alone goes, not the dials after it.
-      if stream.set_nonblocking(true).and_then(|()| grow(&stream)).is_err() {
+      if let Err(e) = stream.set_nonblocking(true) {
+        eprintln!("lodka: vsock: port {port}: {e}");
         continue;
       }
+
+      // Fails for a client gone before its turn (macOS refuses a closed socket's buffer sizes),
+      // which may have left a request: it goes to the guest with the default sizes.
+      let _ = grow(&stream);
 
       let local = self.next_port;
       self.next_port = self.next_port.wrapping_add(1).max(1 << 20);
@@ -688,19 +691,26 @@ mod tests {
   }
 
   #[test]
-  fn a_gone_client_drops_no_other_dial() {
+  fn a_gone_client_still_dials() {
     let mem = Arc::new(Mem::new(0x4000_0000, 0x10000).unwrap());
     let queues = [Queue::default(), Queue::default()];
     let (dials, wake): (Dials, _) = (Default::default(), Arc::new(Wake::new().unwrap()));
     let irq = Irq::new(0, Arc::new(|| {}));
     let mut mux = Mux::new(mem, &queues, irq, HashMap::new(), dials.clone(), wake);
-    let (gone, _) = UnixStream::pair().unwrap();
+
+    // A client that wrote its request and left before its turn, then a live one.
+    let (gone, mut client) = UnixStream::pair().unwrap();
+    client.write_all(b"POST /kill").unwrap();
+    drop(client);
     let (open, _peer) = UnixStream::pair().unwrap();
     let (tx, rx) = mpsc::channel();
     dials.lock().unwrap().extend([(1024, gone, None), (1025, open, Some(tx))]);
 
     mux.step().unwrap();
-    assert_eq!(mux.conns.keys().map(|x| x.1).collect::<Vec<_>>(), [1025]);
+    let mut ports: Vec<u32> = mux.conns.keys().map(|x| x.1).collect();
+    ports.sort();
+    assert_eq!(ports, [1024, 1025]);
+    assert_eq!(mux.ctrl.iter().filter(|x| x.op == OP_REQUEST).count(), 2);
     assert!(rx.try_recv().is_err_and(|e| e == mpsc::TryRecvError::Empty));
   }
 }
