@@ -31,7 +31,9 @@ exFAT disk image mounted under /Volumes and shared. The Mac-side files go in
 The cases run in one VM, then those that stop and start it (settings that should survive, restart
 policies, stop timeouts, binfmt, `share = none`, a killed VM), then one in a VM with a disk of its
 own (a full disk, grown). Everything goes at the end unless `--keep`; `--json` saves the results.
-A full run takes about 40 minutes and pulls about 3 GB.
+A case during which dockerd died fails, whatever it checked; one during which Docker's API didn't
+answer is an error. The cases that write gigabytes skip when the Mac has no room for them. A full
+run takes about 15 minutes, 10 VM starts, and pulls about 3 GB.
 """
 
 import argparse
@@ -72,7 +74,8 @@ DEBIAN = f"{MIRROR}/debian:12"
 HELLO = f"{MIRROR}/hello-world"
 ELASTIC = f"{MIRROR}/elasticsearch:8.15.0"
 BINFMT = "tonistiigi/binfmt:latest"
-PULL = [ALPINE, NGINX, REDIS, PY, PY_GLIBC, POSTGRES, MYSQL, REGISTRY, DOCKER_CLI, UBUNTU, DEBIAN]
+PULL = [ALPINE, NGINX, REDIS, PY, POSTGRES]  # the others as cases need them
+MIN_FREE = 2  # GiB on the Mac to start; heavier cases ask for more
 CONF = "cpus = 4\nmemory = 4\ndisk = 32\nshare = ~\nshare = {volume}\n"
 VOLUMES = {"shared": "LCSHARED", "unshared": "LCUNSHARED"}  # exFAT disk images, 64 MiB each
 # What runs a VM on a Mac: lodka's, Virtualization.framework's, OrbStack's, Docker Desktop's,
@@ -90,6 +93,8 @@ VERDICTS = ["pass", "fail", "missing", "design", "error", "skip", "manual"]
 def run(*cmd: str, timeout: float = 120, input: str | bytes | None = None, env=None, **kw):
     """A command's result, whatever its exit; a timeout is exit -9 with `timeout` as its error."""
     text = not isinstance(input, bytes)
+    if input is None:
+        kw.setdefault("stdin", subprocess.DEVNULL)  # not the caller's, which ssh would read
     try:
         return subprocess.run(
             cmd, capture_output=True, text=text, timeout=timeout, input=input, env=env, **kw
@@ -100,8 +105,13 @@ def run(*cmd: str, timeout: float = 120, input: str | bytes | None = None, env=N
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
 
 
+PULLING = re.compile(r"^(Unable to find image|.*: Pulling from |[0-9a-f]{12}: |Digest: |Status: )")
+
+
 def out(r: subprocess.CompletedProcess) -> str:
-    return f"{r.stdout or ''}\n{r.stderr or ''}".strip()
+    """Both streams, without a pull's progress: the error is what's left."""
+    text = f"{r.stdout or ''}\n{r.stderr or ''}"
+    return "\n".join(x for x in text.splitlines() if not PULLING.match(x)).strip()
 
 
 def trim(text: str, n: int = 240) -> str:
@@ -192,6 +202,20 @@ def footprint(pid: int) -> str:
     """What Activity Monitor shows for a process: its physical footprint."""
     r = run("top", "-l", "1", "-pid", str(pid), "-stats", "mem")
     return r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "?"
+
+
+def need(gib: float):
+    """Skips a case that writes more than the Mac has room for: the VM's disk is a file there."""
+    free = shutil.disk_usage(ROOT).free / 2**30
+    if free < gib:
+        raise Skip(f"needs {gib:.0f} GiB free on the Mac, {free:.1f} GiB is")
+
+
+def brew_plugins() -> Path | None:
+    """Homebrew's folder of Docker CLI plugins, which the CLI doesn't look in by itself."""
+    where = os.path.realpath(shutil.which("docker") or "docker")
+    brew = Path(where.split("/Cellar/")[0]) / "lib/docker/cli-plugins"
+    return brew if "/Cellar/" in where and brew.is_dir() else None
 
 
 def files_open(pid: int) -> int:
@@ -354,6 +378,16 @@ class Lab:
         """A shell script run as root in the VM: ssh hands it to the guest's shell whole."""
         return run(LODKA, "ssh", "--", script, timeout=timeout)
 
+    def dockerd(self) -> str:
+        """dockerd's pid in the guest, Docker's API waited for: lodka-guest restarts a dead one."""
+        until(lambda: self.docker("info", timeout=10).returncode == 0, 90, 1)
+        return self.guest("pidof dockerd").stdout.strip()
+
+    def killed(self) -> str:
+        """The guest kernel's last OOM kill, or nothing."""
+        r = self.guest("dmesg | grep 'Out of memory: Killed' | tail -1")
+        return trim(re.sub(r"total-vm.*", "", r.stdout), 100)
+
     def logged(self, needle: str) -> str:
         """lodka.log's last line with `needle`, or nothing."""
         lines = self.log.read_text(errors="replace").splitlines() if self.log.exists() else []
@@ -419,6 +453,7 @@ def verdict(c: Case, lab: Lab) -> Result:
         return Result("manual", c.steps.splitlines()[0])
 
     t = time.monotonic()
+    pid = lab.dockerd() if c.group in ("vm", "last") else ""
     try:
         x = c.fn(lab)
         res = x if isinstance(x, Result) else Result("pass" if x[0] else FAILS[c.kind], x[1])
@@ -433,6 +468,12 @@ def verdict(c: Case, lab: Lab) -> Result:
             lab.tidy()
         except Exception as e:  # noqa: BLE001 - a case's leftovers shouldn't stop the run
             print(f"  ({c.id}: tidy failed: {e})", file=sys.stderr)
+
+    if "error during connect" in res.detail and res.verdict != "skip":
+        res = Result("error", f"Docker's API didn't answer: {res.detail}")
+    if pid and lab.dockerd() != pid:
+        why = lab.killed() or "not by the OOM killer"
+        res = Result("fail", f"dockerd died and lodka-guest restarted it ({why}); {res.detail}")
 
     res.secs = round(time.monotonic() - t, 1)
     return res
@@ -549,22 +590,28 @@ def p9(t: Lab):
 @case("P10", "A range of 1000 published ports", "guard")
 def p10(t: Lab):
     t0 = time.monotonic()
-    t.d("run", "-d", "--name", "lc-p10", "-p", "20000-20999:20000-20999", ALPINE, "sleep", "600",
-        timeout=300)  # fmt: skip
+    r = t.docker("run", "-d", "--name", "lc-p10", "-p", "20000-20999:20000-20999", ALPINE, "sleep",
+                 "600", timeout=300)  # fmt: skip
     took = time.monotonic() - t0
+    proxies = t.guest("pgrep -c docker-proxy").stdout.strip()
+    if r.returncode != 0:
+        return False, f"docker run → exit {r.returncode}, {proxies} docker-proxy in the guest"
+
     probe = (20000, 20500, 20999)
     until(lambda: all(connects("127.0.0.1", x) for x in probe), 30)
     up = [x for x in probe if connects("127.0.0.1", x)]
     threads = len(run("ps", "-M", "-p", str(t.pid())).stdout.splitlines()) - 1
     t.d("rm", "-f", "lc-p10", timeout=120)
     freed = until(lambda: not connects("127.0.0.1", 20500), 30)
-    detail = f"docker run {took:.1f} s; up on the Mac: {up}; lodka _vm threads: {threads}; "
+    detail = f"docker run {took:.1f} s, {proxies} docker-proxy; up on the Mac: {up}; "
+    detail += f"lodka _vm threads: {threads}; "
     return len(up) == 3 and freed, detail + f"freed after rm: {freed}"
 
 
 def load(t: Lab, port: int) -> tuple[bool, str]:
-    """20 000 requests, 500 at a time, through a forwarded port: failures, the VM process's
-    descriptors before, at most during and after, and its CPU after."""
+    """20 000 requests, 200 at a time, through a forwarded port: failures, the VM process's
+    descriptors before, at most during and after, and its CPU after. macOS itself takes 200: ab
+    at 500 fails against any server on the Mac, its listen queue being 128 (kern.ipc.somaxconn)."""
     t.d("run", "-d", "--name", f"lc-load{port}", "-p", f"{port}:80", NGINX)
     url = f"http://127.0.0.1:{port}/"
     if wait_http(url) != "200":
@@ -575,7 +622,7 @@ def load(t: Lab, port: int) -> tuple[bool, str]:
 
     pid = t.pid()
     before = files_open(pid)
-    ab = subprocess.Popen(["ab", "-q", "-r", "-n", "20000", "-c", "500", url],
+    ab = subprocess.Popen(["ab", "-q", "-r", "-n", "20000", "-c", "200", url],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                           preexec_fn=lift_files)  # fmt: skip
     peak = before
@@ -586,16 +633,18 @@ def load(t: Lab, port: int) -> tuple[bool, str]:
     report = ab.stdout.read()
     done = re.search(r"Complete requests:\s+(\d+)", report)
     failed = re.search(r"Failed requests:\s+(\d+)", report)
+    kinds = re.search(r"\(Connect: \d+, Receive: \d+, Length: \d+, Exceptions: \d+\)", report)
     time.sleep(5)
     after = files_open(pid)
     cpu0 = cputime(pid)
     time.sleep(10)
     cpu = (cputime(pid) - cpu0) / 10 * 100
     if not done:
-        return False, f"ab: {trim(report)}; descriptors {before} → peak {peak}"
+        return False, f"ab: …{trim(report[-200:])}; descriptors {before} → peak {peak}"
 
     ok = int(done[1]) == 20000 and int(failed[1]) == 0 and after <= before + 20 and cpu < 5
-    detail = f"{done[1]} done, {failed[1]} failed; lodka _vm descriptors {before} → peak {peak} "
+    detail = f"{done[1]} done, {failed[1]} failed {kinds[0] if kinds else ''}; "
+    detail += f"lodka _vm descriptors {before} → peak {peak} "
     return ok, detail + f"→ {after} after; CPU after {cpu:.0f}%"
 
 
@@ -676,7 +725,8 @@ def n5(t: Lab):
 @case("N7", "Container IPs from the Mac", "feature")
 def n7(t: Lab):
     t.d("run", "-d", "--name", "lc-n7", NGINX)
-    ip = t.d("inspect", "-f", "{{.NetworkSettings.IPAddress}}", "lc-n7").stdout.strip()
+    fmt = "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"
+    ip = t.d("inspect", "-f", fmt, "lc-n7").stdout.strip()
     time.sleep(2)
     code = http(f"http://{ip}/", 3)
     return code == "200", f"http://{ip}/ from the Mac → {code} (OrbStack: 200)"
@@ -843,13 +893,15 @@ def f5(t: Lab):
     want = ["/w/ MODIFY a", "/w/ MOVED_TO a", "/w/ CREATE,ISDIR d", "/w/d/ CREATE n",
             "/w/d/ DELETE n", "/w/ DELETE,ISDIR d"]  # fmt: skip
     lost = [x for x in want if x not in logs]
+    seen = [x.removeprefix("/w/ ") for x in logs.splitlines() if x.endswith((" a", " b.tmp"))]
     t.d("restart", "lc-f5")
     until(lambda: out(t.docker("logs", "lc-f5")).count("Watches established") >= 2, 60, 0.5)
     mark = len(t.docker("logs", "lc-f5").stdout)
     (d / "a").open("a").write("2\n")
     time.sleep(1.5)
     again = "/w/ MODIFY a" in t.docker("logs", "lc-f5").stdout[mark:]
-    detail = f"events lost: {lost or 'none'}; MODIFY after the container's restart: {again} "
+    detail = f"events lost: {lost or 'none'}; of a and b.tmp: {', '.join(seen)}; "
+    detail += f"MODIFY after the container's restart: {again} "
     return not lost and again, detail + "(30 min idle not run here)"
 
 
@@ -915,6 +967,7 @@ def f7(t: Lab):
 
 @case("F8", "Postgres and MySQL data in bind mounts, restarted", "guard")
 def f8(t: Lab):
+    need(3)
     pg, my = WORK / "f8" / "pg", WORK / "f8" / "my"
     shutil.rmtree(WORK / "f8", ignore_errors=True)
     pg.mkdir(parents=True)
@@ -934,6 +987,8 @@ def f8(t: Lab):
     t.d("restart", *ready, timeout=120)
     again = {x: until(lambda x=x: up(x, since), 120, 1) for x in ready}
     denied = [x for x in ready if "Operation not permitted" in out(t.docker("logs", x))]
+    t.tidy()
+    t.docker("rmi", MYSQL, timeout=120)  # the VM's disk gives the space back to the Mac
     detail = (
         f"ready: {first}; after a restart: {again}; 'Operation not permitted': {denied or 'none'}"
     )
@@ -1103,12 +1158,15 @@ def s2(t: Lab):
     return a.returncode == 0, detail
 
 
-@case("S3", "The VM's socket in a container, as root and as a user", "guard")
+@case("S3", "The VM's socket in a container, as root and as a user", "feature")
 def s3(t: Lab):
     m = ["-v", "/var/run/docker.sock:/var/run/docker.sock", DOCKER_CLI, "docker", "ps", "-q"]
     a = t.docker("run", "--rm", *m)
     b = t.docker("run", "--rm", "-u", "1000", *m)
-    detail = f"root → exit {a.returncode}; -u 1000 → exit {b.returncode} {trim(b.stderr, 100)}"
+    gid = t.guest("stat -c %g /var/run/docker.sock").stdout.strip()
+    c = t.docker("run", "--rm", "-u", "1000", "--group-add", gid, *m)
+    detail = f"root → exit {a.returncode}; -u 1000 → exit {b.returncode} {trim(b.stderr, 100)}; "
+    detail += f"-u 1000 --group-add {gid} (the socket's group) → exit {c.returncode}"
     return a.returncode == 0 and b.returncode == 0, detail
 
 
@@ -1133,7 +1191,7 @@ def s4(t: Lab):
     return ok, detail + f"docker cp there and back the same: {same}"
 
 
-@case("S5", "docker compose and buildx with a fresh Docker config", "bug")
+@case("S5", "docker compose and buildx with a fresh Docker config", "feature")
 def s5(t: Lab):
     where = os.path.realpath(shutil.which("docker") or "docker")
     c = t.docker("compose", "version")
@@ -1141,7 +1199,10 @@ def s5(t: Lab):
     df = f"FROM {ALPINE}\nRUN --mount=type=cache,target=/c true\n"
     r = t.docker("build", "-q", "-", input=df, timeout=180)
     got = [x.returncode == 0 for x in (c, b, r)]
-    detail = f"docker is {where}; compose {got[0]}, buildx {got[1]}, a cache mount build {got[2]} "
+    brew = brew_plugins()
+    plugins = sorted(x.name for x in brew.iterdir()) if brew else []
+    detail = f"docker is {where}, Homebrew's plugins {plugins or 'none'}; "
+    detail += f"compose {got[0]}, buildx {got[1]}, a cache mount build {got[2]} "
     return all(got), detail + f"{trim(out(r), 100) if not got[2] else ''}"
 
 
@@ -1211,8 +1272,9 @@ def t2(t: Lab):
         f.touch()
         ages.append(float(t.d("exec", "lc-t2", "python", "-c", code).stdout))
 
-    off = t.guest("date +%s.%N").stdout.strip()
-    skew = float(off) - time.time() if off else float("nan")
+    t0 = time.time()
+    off = t.docker("exec", "lc-t2", "python", "-c", "import time; print(time.time())").stdout
+    skew = float(off) - (t0 + time.time()) / 2 if off.strip() else float("nan")
     return min(
         ages
     ) >= 0, f"a fresh Mac file's age in the container: {ages} s; the guest's clock {skew:+.2f} s"
@@ -1220,15 +1282,16 @@ def t2(t: Lab):
 
 @case("K1", "Freed space goes back to the Mac", "guard")
 def k1(t: Lab):
+    need(2)
     du = lambda: int(run("du", "-k", str(t.disk)).stdout.split()[0]) >> 10  # noqa: E731
     a = du()
     t.d("run", "--rm", "-v", "lc-k1:/v", ALPINE, "dd", "if=/dev/urandom", "of=/v/f", "bs=1M",
-        "count=2048", timeout=300)  # fmt: skip
+        "count=1024", timeout=300)  # fmt: skip
     b = du()
     t.d("volume", "rm", "lc-k1")
     until(lambda: du() < a + 256, 60, 2)
     c = du()
-    detail = f"data.img on the Mac: {a} MiB → {b} MiB with 2 GiB written → {c} MiB "
+    detail = f"data.img on the Mac: {a} MiB → {b} MiB with 1 GiB written → {c} MiB "
     return c < a + 256, detail + "after the volume's removal"
 
 
@@ -1248,9 +1311,8 @@ def k2(t: Lab):
 def m1(t: Lab):
     pid = t.pid()
     a = footprint(pid)
-    t.d(
-        "run", "--rm", ALPINE, "sh", "-c", "head -c 2500m /dev/zero | tail > /dev/null", timeout=120
-    )
+    t.d("run", "--rm", PY, "python3", "-c", "a = [b'x' * (64 << 20) for _ in range(40)]",
+        timeout=120)  # fmt: skip
     time.sleep(15)
     b = footprint(pid)
     time.sleep(180)
@@ -1267,19 +1329,13 @@ def m1(t: Lab):
 
 @case("M2", "Out of memory inside the VM", "guard")
 def m2(t: Lab):
-    r = t.docker(
-        "run",
-        "--rm",
-        ALPINE,
-        "sh",
-        "-c",
-        "head -c 40000m /dev/zero | tail > /dev/null",
-        timeout=300,
-    )
+    grow = "a = []\nwhile True: a.append(b'x' * (64 << 20))"
+    r = t.docker("run", "--rm", PY, "python3", "-c", grow, timeout=300)
     ok = t.docker("run", "--rm", ALPINE, "echo", "docker-ok").stdout.strip() == "docker-ok"
     g = t.guest("pidof dockerd; pidof lodka-guest || echo no-guest-pid; cat /proc/swaps | wc -l")
-    detail = f"the container → exit {r.returncode}; then docker run ok {ok}; "
-    return r.returncode == 137 and ok, detail + f"guest: {trim(g.stdout, 80)}"
+    pids = g.stdout.split()
+    detail = f"the container → exit {r.returncode} ({t.killed()}); then docker run ok {ok}; "
+    return r.returncode == 137 and ok, detail + f"dockerd {pids[:1]}, swap lines {pids[-1:]}"
 
 
 @case("M3", "Idle CPU", "guard")
@@ -1313,7 +1369,7 @@ def l2(t: Lab):
     time.sleep(3)
     got = t.d(
         "ps", "-a", "--filter", "name=^lc-l2", "--format", "{{.Names}} {{.State}}"
-    ).stdout.split("\n")
+    ).stdout.splitlines()
     return sorted(got) == [
         "lc-l2a running",
         "lc-l2b exited",
@@ -1347,13 +1403,20 @@ def b1(t: Lab):
 
 @case("B2", "Multi-platform builds", "feature")
 def b2(t: Lab):
-    if t.docker("buildx", "version").returncode != 0:
-        raise Skip("no docker buildx here (S5)")
+    # Homebrew's buildx, as a user who followed its caveat has it (S5).
+    conf = t.root / "docker-b2"
+    conf.mkdir(exist_ok=True)
+    brew = brew_plugins()
+    (conf / "config.json").write_text(json.dumps({"cliPluginsExtraDirs": [str(brew or "")]}))
+    env = os.environ | {"DOCKER_CONFIG": str(conf)}
+    if t.docker("buildx", "version", env=env).returncode != 0:
+        raise Skip("no docker buildx here, Homebrew's included")
 
     df = t.root / "Dockerfile.b2"
     df.write_text(f"FROM {ALPINE}\nRUN uname -m\n")
     both = "linux/amd64,linux/arm64"
-    r = t.docker("buildx", "build", "--platform", both, "-f", str(df), str(t.root), timeout=300)
+    r = t.docker("buildx", "build", "--platform", both, "-f", str(df), str(t.root), env=env,
+                 timeout=300)  # fmt: skip
     detail = f"buildx --platform {both} → exit {r.returncode} {trim(r.stderr[-200:], 120)}"
     return r.returncode == 0, detail
 
@@ -1361,14 +1424,25 @@ def b2(t: Lab):
 @case("B3", "binfmt registrations after a VM restart", "feature", "restart")
 def b3(t: Lab):
     i = t.docker("run", "--privileged", "--rm", BINFMT, "--install", "amd64", timeout=180)
-    a = t.docker("run", "--rm", "--platform", "linux/amd64", ALPINE, "uname", "-m", timeout=120)
-    t.restart()
-    b = t.docker("run", "--rm", "--platform", "linux/amd64", ALPINE, "uname", "-m", timeout=120)
     if i.returncode != 0:
         raise Broken(f"tonistiigi/binfmt: {trim(out(i))}")
 
+    amd64 = ["run", "--rm", "--platform", "linux/amd64", ALPINE, "uname", "-m"]
+    a = t.docker(*amd64, timeout=120)
+    # Since Linux 6.7 the registrations go with the last binfmt_misc mount: the installer's own,
+    # when its container exits, unless the guest keeps one.
+    mounted = t.guest("grep -c binfmt_misc /proc/mounts").stdout.strip()
     detail = f"QEMU's amd64 via tonistiigi/binfmt: {trim(out(a), 40)}; "
-    return b.stdout.strip() == "x86_64", detail + f"after lodka stop and start: {trim(out(b), 80)}"
+    detail += f"binfmt_misc mounts in the guest: {mounted}"
+    if a.stdout.strip() != "x86_64":
+        return Result("fail", detail)
+
+    t.restart()
+    b = t.docker(*amd64, timeout=120)
+    return (
+        b.stdout.strip() == "x86_64",
+        detail + f"; after lodka stop and start: {trim(out(b), 80)}",
+    )
 
 
 # MARK: Guest kernel
@@ -1387,7 +1461,8 @@ def g1(t: Lab):
 
 @case("G2", "Swarm's routing mesh", "feature")
 def g2(t: Lab):
-    t.d("swarm", "init", "--advertise-addr", "eth0")
+    addr = t.guest("ip -4 -o addr show eth0").stdout.split()
+    t.d("swarm", "init", "--advertise-addr", addr[3].split("/")[0] if len(addr) > 3 else "eth0")
     t.d("service", "create", "-d", "--name", "lc-g2", "-p", "18093:80", NGINX)
     code = wait_http("http://localhost:18093/", 30)
     ipvs = t.guest("test -d /proc/sys/net/ipv4/vs && echo ipvs || echo no-ipvs").stdout.strip()
@@ -1418,6 +1493,7 @@ def g4(t: Lab):
 
 @case("G5", "Elasticsearch's vm.max_map_count, inotify limits", "guard")
 def g5(t: Lab):
+    need(4)
     s = t.docker(
         "run", "--rm", ALPINE, "sysctl", "-n", "vm.max_map_count", "fs.inotify.max_user_instances"
     )
@@ -1428,6 +1504,8 @@ def g5(t: Lab):
     ok = until(
         lambda: "tagline" in run("curl", "-s", "-m", "3", "http://localhost:19200/").stdout, 120, 3
     )
+    t.tidy()
+    t.docker("rmi", ELASTIC, timeout=120)
     return (
         vals[0] >= 262144 and vals[1] >= 8192 and ok,
         f"max_map_count {vals[0]}, inotify instances {vals[1]}; Elasticsearch answers: {ok}",
@@ -1478,10 +1556,11 @@ def k4(t: Lab):
 
 @case("K3", "A full data disk, then grown", "guard", "fresh")
 def k3(t: Lab):
+    need(4)
     t.stop()
     t.env("data-k3")
     try:
-        t.start("--disk", "8")
+        t.start("--disk", "3")
         fill = t.docker(
             "run",
             "--rm",
@@ -1490,25 +1569,26 @@ def k3(t: Lab):
             ALPINE,
             "sh",
             "-c",
-            "dd if=/dev/zero of=/v/f bs=1M 2>&1 | tail -1",
+            "dd if=/dev/zero of=/v/f bs=1M",
             timeout=600,
         )
         pull = t.docker("pull", "-q", NGINX, timeout=180)
         alive = t.docker("info", timeout=20).returncode == 0
         t.docker("volume", "rm", "lc-k3", timeout=60)
         again = t.docker("pull", "-q", NGINX, timeout=180)
-        t.restart("--disk", "16")
+        t.restart("--disk", "4")
         df = t.guest("df -h /var/lib | tail -1").stdout.split()
         ok = (
-            "No space left" in fill.stdout
+            "No space left" in out(fill)
             and alive
             and again.returncode == 0
             and len(df) > 1
-            and df[1].startswith(("15", "16"))
+            and df[1].startswith(("3.", "4"))
         )
-        detail = f"dd → {trim(fill.stdout, 60)}; pull while full → exit {pull.returncode}; "
+        full = [x for x in out(fill).splitlines() if "dd:" in x] or [out(fill)]
+        detail = f"dd → {trim(full[0], 60)}; pull while full → exit {pull.returncode}; "
         detail += f"dockerd alive {alive}; pull after freeing → exit {again.returncode}; "
-        return ok, detail + f"/var/lib after --disk 16: {df[1] if len(df) > 1 else '?'}"
+        return ok, detail + f"/var/lib after --disk 4: {df[1] if len(df) > 1 else '?'}"
     finally:
         t.tidy()
         t.stop()
@@ -1638,6 +1718,8 @@ def main_run(args):
         sys.exit(
             f"a VM runs on this Mac ({', '.join(found)}): stop it first, this runs one of its own"
         )
+    if shutil.disk_usage("/private/tmp").free < MIN_FREE * 2**30:
+        sys.exit(f"less than {MIN_FREE} GiB free on the Mac")
 
     cases = chosen(args.cases)
     order = {"vm": 0, "last": 1, "restart": 2, "fresh": 3, "manual": 4}
