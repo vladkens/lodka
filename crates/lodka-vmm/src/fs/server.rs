@@ -33,9 +33,9 @@ const ENOMEM: i32 = 12;
 const EACCES: i32 = 13;
 const EBUSY: i32 = 16;
 const EEXIST: i32 = 17;
+const ENOTDIR: i32 = 20;
 const EINVAL: i32 = 22;
 const ENFILE: i32 = 23;
-const ENOTDIR: i32 = 20;
 const ENOTTY: i32 = 25;
 const EROFS: i32 = 30;
 const ERANGE: i32 = 34;
@@ -124,8 +124,8 @@ struct Nodes {
   ids: HashMap<u64, Node>,
   /// The nodes by their files; on volumes found by path, only those with paths.
   keys: HashMap<(i32, u64), u64>,
-  /// The paths of the nodes on the others, and those nodes by them. A node without one is
-  /// gone, as a file removed.
+  /// On volumes found by path, each node's path and the node at each path. A node without one
+  /// is gone, as a file removed.
   paths: HashMap<u64, Arc<[u8]>>,
   at: HashMap<Arc<[u8]>, u64>,
   /// Each volume the guest reached, by `dev`: whether it finds no path by inode.
@@ -182,20 +182,19 @@ impl Nodes {
     self.keys.insert((st.dev, st.ino), id);
   }
 
-  /// The nodes at each `from` move to its `to`, or lose their paths with None; with `deep`, the
-  /// nodes under it too, as a folder's.
-  fn move_paths(&mut self, moves: &[(&[u8], Option<&[u8]>)], deep: bool) {
-    let under = |p: &[u8], from: &[u8]| {
-      p.starts_with(from) && (p.len() == from.len() || p[from.len()] == b'/')
-    };
+  /// The nodes at each `from` move to its `to`, or lose their paths with None: a folder's with
+  /// every node under it.
+  fn move_paths(&mut self, moves: &[(&[u8], Option<&[u8]>)]) {
+    let under =
+      |p: &[u8], from: &[u8]| p.len() > from.len() && p.starts_with(from) && p[from.len()] == b'/';
     let mut moved = Vec::new();
     for &(from, to) in moves {
-      let found: Vec<_> = match deep {
-        true => {
-          self.paths.iter().filter(|x| under(x.1, from)).map(|x| (*x.0, x.1.clone())).collect()
-        }
-        false => self.at.get_key_value(from).map(|x| (*x.1, x.0.clone())).into_iter().collect(),
-      };
+      let Some((path, &id)) = self.at.get_key_value(from) else { continue };
+      let mut found = vec![(id, path.clone())];
+      if self.ids.get(&id).is_some_and(|x| x.kind == S_IFDIR) {
+        let x = self.paths.iter().filter(|x| under(x.1, from));
+        found.extend(x.map(|x| (*x.0, x.1.clone())));
+      }
 
       for (id, p) in found {
         moved.push((id, to.map(|to| Arc::from([to, &p[from.len()..]].concat()))));
@@ -303,14 +302,14 @@ impl Server {
       Node { dev, ino, kind: S_IFDIR, refs: 1, seen: None, told: true, place, placed: 0, by_path };
     let mut nodes = Nodes {
       ids: HashMap::from([(abi::ROOT_ID, node)]),
-      keys: HashMap::new(),
+      keys: HashMap::from([((dev, ino), abi::ROOT_ID)]),
       paths: HashMap::new(),
       at: HashMap::new(),
       vols: HashMap::from([(dev, by_path)]),
       next: abi::ROOT_ID + 1,
       told: HashSet::new(),
     };
-    nodes.keys.insert((dev, ino), abi::ROOT_ID);
+
     if by_path {
       nodes.set_path(abi::ROOT_ID, Some(Arc::from(root.as_bytes())));
     }
@@ -421,7 +420,7 @@ impl Server {
     let Some(st) = lstat(path) else {
       // On a volume found by path, a node whose name is gone is gone too: a file made there later
       // is another. One under a folder moved away leads nowhere, or to another file.
-      self.nodes.lock().unwrap().move_paths(&[(path, None)], false);
+      self.nodes.lock().unwrap().move_paths(&[(path, None)]);
       let Some(parent) = parent else { return Vec::new() };
       let namelen = name.len() as u32;
       let x = abi::NotifyDeleteOut { parent, child: 0, namelen, padding: is_dir };
@@ -646,7 +645,7 @@ impl Server {
           return Err(os());
         }
 
-        self.moved(id, name, None);
+        self.removed(id, name);
         Ok(Out::Bytes(Vec::new()))
       }
       abi::RENAME => {
@@ -961,11 +960,8 @@ impl Server {
     let (dev, ino, kind, by_path) = (st.dev, st.ino, st.kind(), path.is_some());
     let node = Node { dev, ino, kind, refs: 1, seen, told, place, placed: 0, by_path };
     n.ids.insert(id, node);
-    // Another file at the path, as one the Mac saved over it, is another node.
-    if path.is_some() {
-      n.set_path(id, path);
-    }
-
+    // A file of another kind at a node's path, as a folder made where a file was, takes the path.
+    n.set_path(id, path);
     n.keys.insert((st.dev, st.ino), id);
     Ok(id)
   }
@@ -1841,38 +1837,25 @@ impl Server {
       return Err(os());
     }
 
-    match flags & 2 {
-      0 => self.moved(from, old, Some((to, new, &b))),
-      _ => self.exchanged((from, old, &a), (to, new, &b)),
-    }
-
+    self.renamed((from, old), (to, new), flags & 2 != 0);
     Ok(Out::Bytes(Vec::new()))
   }
 
-  /// The guest moved `name` in the directory node `dir` to `to`, a name in a directory node open
-  /// as a descriptor, or removed it with None. On a volume found by path, the nodes there move
-  /// with it, and the one it replaced is gone.
-  fn moved(&self, dir: u64, name: &CStr, to: Option<(u64, &CStr, &OwnedFd)>) {
-    let Some(from) = self.child_of(dir, name) else { return };
-    let Some((to, new, fd)) = to else {
-      self.nodes.lock().unwrap().move_paths(&[(&from, None)], false);
-      return;
-    };
-
-    let Some(dest) = self.child_of(to, new) else { return };
-    let deep = mac::stat_at(fd.as_raw_fd(), new).is_ok_and(|x| x.1.is_dir());
-    let moves = [(&dest[..], None), (&from[..], Some(&dest[..]))];
-    self.nodes.lock().unwrap().move_paths(&moves, deep);
+  /// The guest removed `name` from the directory node `dir`: on a volume found by path, its node
+  /// is gone.
+  fn removed(&self, dir: u64, name: &CStr) {
+    if let Some(x) = self.child_of(dir, name) {
+      self.nodes.lock().unwrap().move_paths(&[(&x, None)]);
+    }
   }
 
-  /// As `moved`, for two names the guest exchanged.
-  fn exchanged(&self, a: (u64, &CStr, &OwnedFd), b: (u64, &CStr, &OwnedFd)) {
-    let (Some(x), Some(y)) = (self.child_of(a.0, a.1), self.child_of(b.0, b.1)) else { return };
-    let dir = |(_, name, fd): (u64, &CStr, &OwnedFd)| {
-      mac::stat_at(fd.as_raw_fd(), name).is_ok_and(|x| x.1.is_dir())
-    };
-    let deep = dir(a) || dir(b);
-    self.nodes.lock().unwrap().move_paths(&[(&x, Some(&y)), (&y, Some(&x))], deep);
+  /// The guest renamed `old` in the directory node `from` to `new` in `to`, or exchanged the two:
+  /// on a volume found by path, the nodes there move with their names, and one renamed over is
+  /// gone.
+  fn renamed(&self, (from, old): (u64, &CStr), (to, new): (u64, &CStr), exchange: bool) {
+    let (Some(a), Some(b)) = (self.child_of(from, old), self.child_of(to, new)) else { return };
+    let back = exchange.then_some(&a[..]);
+    self.nodes.lock().unwrap().move_paths(&[(&b, back), (&a, Some(&b))]);
   }
 
   /// The path of `name` in the directory node `dir`, on a volume found by path.
@@ -4190,8 +4173,8 @@ mod tests {
     assert_eq!(dropped(&t.s.changed(&t.mac_path("a.txt"), 0x1000)), [a.nodeid]);
     assert_eq!(read(t, a.nodeid).unwrap(), b"hello again");
 
-    for (dir, name, op) in [(made, "moved.txt", abi::UNLINK), (made, "f", abi::UNLINK)] {
-      assert_eq!(t.call(op, dir, &z(name), 0).0, 0, "{name}");
+    for name in ["moved.txt", "f"] {
+      assert_eq!(t.call(abi::UNLINK, made, &z(name), 0).0, 0, "{name}");
     }
 
     assert_eq!(t.call(abi::RMDIR, abi::ROOT_ID, &z("made2"), 0).0, 0);
