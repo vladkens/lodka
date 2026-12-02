@@ -124,7 +124,7 @@ fn accept(l: TcpListener, addr: SocketAddr, to: &Sender<TcpStream>, stop: &Atomi
     let x = match x {
       Ok(x) => x,
       Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
-      // Out of files: the connection waits in the listener's queue meanwhile.
+      // Out of files: macOS closes the connection it couldn't take; a pause, not a spin.
       Err(e) => {
         eprintln!("lodka: port {addr}: {e}");
         thread::sleep(ACCEPT_AGAIN);

@@ -362,8 +362,12 @@ impl Mux {
   fn step(&mut self) -> io::Result<()> {
     let dials = std::mem::take(&mut *self.dials.lock().unwrap());
     for (port, stream, taken) in dials {
-      stream.set_nonblocking(true)?;
-      grow(&stream)?;
+      // A client gone before its turn fails here (macOS refuses a closed socket's buffer
+      // sizes): it alone goes, not the dials after it.
+      if stream.set_nonblocking(true).and_then(|()| grow(&stream)).is_err() {
+        continue;
+      }
+
       let local = self.next_port;
       self.next_port = self.next_port.wrapping_add(1).max(1 << 20);
       self.conns.insert((local, port), Conn { taken, ..Conn::new(stream, false) });
@@ -681,5 +685,22 @@ mod tests {
     assert_eq!(c.credit(), 610);
     c.peer_fwd_cnt = c.tx_cnt;
     assert_eq!(c.credit(), 1000);
+  }
+
+  #[test]
+  fn a_gone_client_drops_no_other_dial() {
+    let mem = Arc::new(Mem::new(0x4000_0000, 0x10000).unwrap());
+    let queues = [Queue::default(), Queue::default()];
+    let (dials, wake): (Dials, _) = (Default::default(), Arc::new(Wake::new().unwrap()));
+    let irq = Irq::new(0, Arc::new(|| {}));
+    let mut mux = Mux::new(mem, &queues, irq, HashMap::new(), dials.clone(), wake);
+    let (gone, _) = UnixStream::pair().unwrap();
+    let (open, _peer) = UnixStream::pair().unwrap();
+    let (tx, rx) = mpsc::channel();
+    dials.lock().unwrap().extend([(1024, gone, None), (1025, open, Some(tx))]);
+
+    mux.step().unwrap();
+    assert_eq!(mux.conns.keys().map(|x| x.1).collect::<Vec<_>>(), [1025]);
+    assert!(rx.try_recv().is_err_and(|e| e == mpsc::TryRecvError::Empty));
   }
 }
