@@ -163,4 +163,24 @@ mod tests {
       assert!(args(x).is_err(), "{x}");
     }
   }
+
+  #[test]
+  fn help_fits_80_columns() {
+    // What the terminal shows: a color's codes take no column.
+    let mut text = String::new();
+    let mut code = false;
+    for x in help().chars() {
+      match x {
+        '\x1b' => code = true,
+        'm' if code => code = false,
+        _ if !code => text.push(x),
+        _ => {}
+      }
+    }
+
+    assert!(text.starts_with(&format!("lodka {}: ", env!("CARGO_PKG_VERSION"))));
+    for x in text.lines() {
+      assert!(x.chars().count() <= 80, "wider than 80 columns: {x}");
+    }
+  }
 }

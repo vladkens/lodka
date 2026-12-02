@@ -1,0 +1,21 @@
+# How lodka works
+
+- The VMM: Hypervisor.framework's vCPUs and its in-kernel GICv3; virtio over MMIO for the console,
+  entropy, the two disks, the network, vsock, the Mac's folders and the balloon; PSCI for the vCPUs
+  and power; the Linux `Image` booted directly with a device tree, no firmware.
+- The Mac's folders: virtio-fs, served from macOS files on the vCPU's own thread. Edits on the Mac
+  reach the guest's caches and inotify in containers.
+- Memory: guest RAM in 2 MiB pieces, then 64 KiB once given back; the guest reports the memory it
+  frees (free page reporting), and the VMM gives whole pieces back to macOS at once. Idle, the
+  guest trims its page cache.
+- The network: a vmnet shared network, so macOS does NAT, DHCP and DNS. Packets go between vmnet
+  and guest memory with no copy. The guest's MTU is that of the Mac's route at the VM's start: a
+  VPN turned on later with a smaller MTU takes a `lodka stop` and `lodka start`.
+- Docker's socket and containers' ports on the Mac: each connection goes over vsock into the
+  guest, to dockerd's socket or the port on the guest's loopback.
+- In the guest, `lodka-guest` is PID 1: it mounts the file systems, starts DHCP, sshd and dockerd
+  and keeps them running, and tells lodka the guest's address and listening ports.
+
+Files, by the XDG Base Directory spec: settings in `~/.config/lodka/lodka.conf`, the disk and SSH
+key in `~/.local/share/lodka`, logs (`lodka.log`, `console.log`) and the Docker socket in
+`~/.local/state/lodka`.
