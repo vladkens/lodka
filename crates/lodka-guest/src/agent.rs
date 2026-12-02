@@ -164,11 +164,15 @@ fn listen(port: u32, join: fn(UnixStream) -> io::Result<()>) {
   loop {
     match l.accept() {
       Ok(x) => {
-        thread::spawn(move || {
+        let run = move || {
           if let Err(e) = join(x) {
             log!("vsock {port}: {e}");
           }
-        });
+        };
+        // Out of threads, the connection closes as `run` drops.
+        if let Err(e) = thread::Builder::new().spawn(run) {
+          log!("vsock {port}: {e}");
+        }
       }
       Err(e) => {
         log!("vsock {port}: {e}");
@@ -179,8 +183,7 @@ fn listen(port: u32, join: fn(UnixStream) -> io::Result<()>) {
 }
 
 fn docker(x: UnixStream) -> io::Result<()> {
-  splice(x, UnixStream::connect(DOCKER_SOCK)?);
-  Ok(())
+  splice(x, UnixStream::connect(DOCKER_SOCK)?)
 }
 
 /// Joins a connection to the port of the Mac's address its first line names, on the guest's
@@ -214,21 +217,21 @@ fn forward(mut x: UnixStream) -> io::Result<()> {
   let tcp = TcpStream::connect(&to[..])?;
   tcp.set_nodelay(true)?;
   // As the vsock streams: a UnixStream only reads, writes and shuts down its descriptor.
-  splice(x, UnixStream::from(OwnedFd::from(tcp)));
-  Ok(())
+  splice(x, UnixStream::from(OwnedFd::from(tcp)))
 }
 
 /// Copies between two streams both ways until both are done.
-fn splice(a: UnixStream, b: UnixStream) {
-  let (Ok(a2), Ok(b2)) = (a.try_clone(), b.try_clone()) else { return };
-  let one = thread::spawn(move || {
+fn splice(a: UnixStream, b: UnixStream) -> io::Result<()> {
+  let (a2, b2) = (a.try_clone()?, b.try_clone()?);
+  let one = thread::Builder::new().spawn(move || {
     let _ = copy(&mut &a, &mut &b2);
     let _ = b2.shutdown(Shutdown::Write);
-  });
+  })?;
 
   let _ = copy(&mut &b, &mut &a2);
   let _ = a2.shutdown(Shutdown::Write);
   let _ = one.join();
+  Ok(())
 }
 
 /// io::copy with a buffer of 256 KiB, not 8: a fast stream moves in fewer calls.

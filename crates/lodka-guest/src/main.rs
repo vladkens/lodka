@@ -11,8 +11,8 @@ mod trim;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
@@ -22,6 +22,11 @@ const DATA_DEV: &str = "/dev/vdb";
 const HOST_KEY: &str = "/var/lib/lodka/ssh/ssh_host_ed25519_key";
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+/// The open files PID 1 may have: four for each connection lodka forwards (agent.rs), thousands
+/// under load; the kernel starts it with 1024.
+const FILES: u64 = 1 << 20;
+/// The limit PID 1 started with, which the services get back unless they have one of their own.
+static FIRST_FILES: OnceLock<libc::rlimit> = OnceLock::new();
 /// Set once the VM powers off: services that exit are no longer started again.
 pub static STOPPING: AtomicBool = AtomicBool::new(false);
 /// How long containers get to stop when the VM powers off; lodka waits a bit longer.
@@ -42,6 +47,11 @@ fn main() {
 
   // SAFETY: setting the environment before any thread starts.
   unsafe { std::env::set_var("PATH", PATH) };
+  match sys::set_files(FILES) {
+    Ok(x) => _ = FIRST_FILES.set(x),
+    Err(e) => log!("{e}"),
+  }
+
   watch_signals();
   if let Err(e) = boot() {
     log!("boot failed: {e}");
@@ -292,7 +302,7 @@ const SYSCTLS: &[(&str, &str)] = &[
 /// The services running now: pid and name.
 static RUNNING: Mutex<Vec<(u32, &str)>> = Mutex::new(Vec::new());
 
-/// Name, command line, and the open files it may have when more than the default.
+/// Name, command line, and the open files it may have when more than the kernel's default.
 const SERVICES: &[(&str, &[&str], Option<u64>)] = &[
   (
     "udhcpc",
@@ -304,6 +314,8 @@ const SERVICES: &[(&str, &[&str], Option<u64>)] = &[
 ];
 
 fn start(name: &'static str, cmd: &[&str], files: Option<u64>) {
+  let files = files.map(|n| libc::rlimit { rlim_cur: n, rlim_max: n });
+  let files = files.or(FIRST_FILES.get().copied());
   let mut c = Command::new(cmd[0]);
   c.args(&cmd[1..]).stdin(Stdio::null());
   // SAFETY: between fork and exec, calls that touch only the child: it gets no signals blocked
@@ -313,9 +325,8 @@ fn start(name: &'static str, cmd: &[&str], files: Option<u64>) {
       let mut set: libc::sigset_t = std::mem::zeroed();
       libc::sigemptyset(&mut set);
       libc::pthread_sigmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
-      if let Some(n) = files {
-        let lim = libc::rlimit { rlim_cur: n, rlim_max: n };
-        libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+      if let Some(x) = files {
+        libc::setrlimit(libc::RLIMIT_NOFILE, &x);
       }
 
       Ok(())
