@@ -153,6 +153,51 @@ pub fn stat_at(dir: RawFd, name: &CStr) -> io::Result<Entry> {
   parse(bytes)
 }
 
+/// Whether the volume of the open file `fd` exchanges two names (RENAME_SWAP). FAT says it
+/// doesn't, yet takes the flag and renames one over the other.
+pub fn swaps(fd: RawFd) -> io::Result<bool> {
+  #[repr(C)]
+  struct Caps {
+    len: u32,
+    caps: libc::vol_capabilities_attr_t,
+  }
+
+  // SAFETY: plain C structs, valid zeroed.
+  let (mut s, mut b): (libc::statfs, Caps) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+  // SAFETY: fstatfs fills one statfs.
+  if unsafe { libc::fstatfs(fd, &mut s) } != 0 {
+    return Err(io::Error::last_os_error());
+  }
+
+  // Volume attributes come only for the volume's root.
+  let al = libc::attrlist {
+    bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+    reserved: 0,
+    commonattr: 0,
+    volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_CAPABILITIES,
+    dirattr: 0,
+    fileattr: 0,
+    forkattr: 0,
+  };
+  // SAFETY: getattrlist writes at most the buffer's size; the mount point is NUL-terminated.
+  let r = unsafe {
+    libc::getattrlist(
+      s.f_mntonname.as_ptr(),
+      (&al as *const libc::attrlist).cast_mut().cast(),
+      (&mut b as *mut Caps).cast(),
+      size_of::<Caps>(),
+      0,
+    )
+  };
+  if r != 0 {
+    return Err(io::Error::last_os_error());
+  }
+
+  let i = libc::VOL_CAPABILITIES_INTERFACES;
+  let (caps, valid) = (b.caps.capabilities[i], b.caps.valid[i]);
+  Ok(caps & valid & libc::VOL_CAP_INT_RENAME_SWAP != 0)
+}
+
 /// The directory open as `fd` listed again from its start: getattrlistbulk starts again only
 /// from 0.
 pub fn rewind(fd: RawFd) -> io::Result<()> {
@@ -527,6 +572,7 @@ mod tests {
 
     let p = path(metadata(&d).dev, metadata(&d.join("File.txt")).ino).unwrap();
     assert!(p.to_bytes().ends_with(b"/File.txt"));
+    assert!(swaps(dir.as_raw_fd()).unwrap(), "APFS exchanges names");
     let _ = std::fs::remove_dir_all(&d);
   }
 

@@ -5,7 +5,7 @@
   and power; the Linux `Image` booted directly with a device tree, no firmware.
 - The Mac's folders: virtio-fs, served from macOS files on the vCPU's own thread. Edits on the Mac
   reach the guest's caches and inotify in containers. A file is found again by its inode, or on a
-  volume that can't turn an inode into a path (exFAT, FAT, SMB) by the path the guest found it at.
+  volume that can't turn an inode into a path (exFAT, FAT) by the path the guest found it at.
 - Memory: guest RAM in 2 MiB pieces, then 64 KiB once given back; the guest reports the memory it
   frees (free page reporting), and the VMM gives whole pieces back to macOS at once. Idle, the
   guest trims its page cache.
