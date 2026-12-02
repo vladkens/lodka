@@ -138,13 +138,24 @@ struct Nodes {
 impl Nodes {
   /// The node of `st`, found at `path`: by its file, or on a volume found by path, by the path
   /// while it holds the same file. FSEvents may spell a path otherwise than it is stored, as on a
-  /// case-insensitive volume: then by the file, if its node has a path still.
+  /// case-insensitive volume: then by the file.
   fn find(&self, path: &[u8], st: &Stat) -> Option<u64> {
-    let id = self.keys.get(&(st.dev, st.ino)).copied();
     match self.vols.get(&st.dev) {
-      Some(true) => self.found_at(path, st).or(id.filter(|x| self.paths.contains_key(x))),
-      _ => id,
+      Some(true) => self.found_at(path, st).or_else(|| self.numbered_as(st)),
+      _ => self.numbered_as(st),
     }
+  }
+
+  /// The node of `st` by its number. On a volume found by path, only while the file at the node's
+  /// path has it: a number there passes to another file once its own is written again.
+  fn numbered_as(&self, st: &Stat) -> Option<u64> {
+    let id = self.keys.get(&(st.dev, st.ino)).copied()?;
+    if self.vols.get(&st.dev) != Some(&true) {
+      return Some(id);
+    }
+
+    let x = lstat(self.paths.get(&id)?)?;
+    ((x.dev, x.ino) == (st.dev, st.ino)).then_some(id)
   }
 
   /// The node at `path`, if `st` is of its kind: the file there now is the node's.
@@ -1361,7 +1372,7 @@ impl Server {
   /// The guest knows the file, and as read-only: by another name, as a hard link.
   fn known_read_only(&self, st: &Stat) -> bool {
     let n = self.nodes.lock().unwrap();
-    let node = n.keys.get(&(st.dev, st.ino)).and_then(|x| n.ids.get(x));
+    let node = n.numbered_as(st).and_then(|x| n.ids.get(&x));
     node.is_some_and(|x| x.place.class != Class::Rw)
   }
 
@@ -4274,6 +4285,17 @@ mod tests {
     assert_eq!(t.lookup(abi::ROOT_ID, "c").unwrap().nodeid, c);
     let ino = std::fs::metadata(t.dir.join("c")).map(|x| x.ino()).unwrap();
     assert_eq!(getattr(&mut t, c).unwrap().ino, ino);
+
+    // Its old number passes to a file the Mac makes: that one is neither the node's file nor
+    // read-only as the node is.
+    std::fs::write(t.dir.join("n"), b"").unwrap();
+    let st = mac::lstat(&cpath(&t.dir.join("n"))).unwrap();
+    let mut n = t.s.nodes.lock().unwrap();
+    n.keys.insert((st.dev, st.ino), c);
+    n.ids.get_mut(&c).unwrap().place.class = Class::Ro;
+    drop(n);
+    assert!(dropped(&t.s.changed(&t.mac_path("n"), 0x1000)).is_empty());
+    assert!(!t.s.known_read_only(&st));
     std::fs::remove_file(t.dir.join("c")).unwrap();
     std::fs::create_dir(t.dir.join("c")).unwrap();
     assert_eq!(getattr(&mut t, c).unwrap_err(), ESTALE);
