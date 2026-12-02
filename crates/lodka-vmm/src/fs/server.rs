@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::Ioctls;
 use super::abi::{self, Pod};
 use super::mac::{self, Entry, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat};
 use super::rules::{Class, Place, Rules};
@@ -32,6 +33,7 @@ const EBUSY: i32 = 16;
 const EEXIST: i32 = 17;
 const EINVAL: i32 = 22;
 const ENFILE: i32 = 23;
+const ENOTTY: i32 = 25;
 const EROFS: i32 = 30;
 const ERANGE: i32 = 34;
 const EDEADLK: i32 = 35;
@@ -91,6 +93,8 @@ pub struct Server {
   changes: AtomicU64,
   /// The moves FSEvents saw so far: a class found before the last may be old.
   moves: AtomicU64,
+  /// The ioctls answered, on one file.
+  ioctls: Option<Ioctls>,
 }
 
 #[derive(Clone, Copy)]
@@ -233,7 +237,14 @@ impl Server {
       mac_changes: AtomicU64::new(0),
       changes: AtomicU64::new(0),
       moves: AtomicU64::new(0),
+      ioctls: None,
     })
+  }
+
+  /// Answers these ioctls on their file; every other ioctl gets ENOTTY.
+  pub fn answering(mut self, ioctls: Option<Ioctls>) -> Server {
+    self.ioctls = ioctls;
+    self
   }
 
   /// The folder shared, with no symlink on the way.
@@ -723,6 +734,18 @@ impl Server {
         }
 
         reply(&abi::LseekOut { offset: at as u64 })
+      }
+      abi::IOCTL => {
+        let x: abi::IoctlIn = arg(r.args, 0)?;
+        let n = self.node(id)?;
+        let ioctls = self.ioctls.as_ref().filter(|i| i.file == (n.dev, n.ino));
+        let data = ioctls.and_then(|i| i.answers.iter().find(|a| a.0 == x.cmd)).map(|a| &a.1);
+        match data {
+          Some(data) if data.len() <= x.out_size as usize => {
+            Ok(Out::Bytes([abi::bytes(&abi::IoctlOut::default()), data].concat()))
+          }
+          _ => Err(ENOTTY),
+        }
       }
       _ => Err(ENOSYS),
     }
@@ -2691,6 +2714,32 @@ mod tests {
     assert!(t.s.changed(&t.mac_path(".ssh/id_ed25519"), 0x100).is_empty());
     assert!(t.s.changed(&t.mac_path("Library/Keychains"), 0x100).is_empty());
     assert!(!t.s.changed(&t.mac_path("b"), 0x100).is_empty());
+  }
+
+  #[test]
+  fn ioctls_answered_on_their_file_only() {
+    use std::os::unix::fs::MetadataExt;
+
+    fn ioctl(t: &mut T, node: u64, cmd: u32, out_size: u32) -> (i32, Vec<u8>) {
+      let fh = t.open(node, 0).unwrap();
+      let x = abi::IoctlIn { fh, cmd, out_size, ..Default::default() };
+      t.call(abi::IOCTL, node, abi::bytes(&x), 256)
+    }
+
+    let mut t = T::with("ioctl", &["rosetta", "other"], Rules::new(true));
+    let meta = std::fs::metadata(t.dir.join("rosetta")).unwrap();
+    let file = (meta.dev() as i32, meta.ino());
+    t.s.ioctls = Some(Ioctls { file, answers: vec![(0x8045_6125, vec![7; 69]), (0x6124, vec![])] });
+    let rosetta = t.lookup(abi::ROOT_ID, "rosetta").unwrap().nodeid;
+    let other = t.lookup(abi::ROOT_ID, "other").unwrap().nodeid;
+
+    let (e, b) = ioctl(&mut t, rosetta, 0x8045_6125, 69);
+    assert_eq!((e, &b[..16], &b[16..]), (0, &[0; 16][..], &[7; 69][..]));
+    assert_eq!(ioctl(&mut t, rosetta, 0x6124, 0), (0, vec![0; 16]));
+    // The reply can't be longer than the guest's buffer.
+    assert_eq!(ioctl(&mut t, rosetta, 0x8045_6125, 68).0, -ENOTTY);
+    assert_eq!(ioctl(&mut t, rosetta, 0x8008_6601, 8).0, -ENOTTY);
+    assert_eq!(ioctl(&mut t, other, 0x8045_6125, 69).0, -ENOTTY);
   }
 
   #[test]

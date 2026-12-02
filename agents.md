@@ -14,7 +14,8 @@ Each fact has one source, which this file points to: what lodka does is `readme.
 ## Scope
 
 - Host: macOS 26+ on Apple silicon (Hypervisor.framework's in-kernel GICv3 needs macOS 15, a
-  vmnet network without root needs 26). Guests are arm64 only.
+  vmnet network without root needs 26). Guests are arm64; x86-64 programs in them run through
+  the Mac's Rosetta.
 - Our own VMM, not Virtualization.framework, in a crate of its own (`crates/lodka-vmm`) that
   knows nothing of lodka's commands, files or settings: one process per VM (`lodka _vm`), one
   thread per vCPU, virtio devices over MMIO, each on a thread of its own, moving data straight

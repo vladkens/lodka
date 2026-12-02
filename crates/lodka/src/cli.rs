@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::dirs::{self, GIB, Settings, mkdir, running};
+use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir, running};
 use crate::{bad, context, share, ui};
 
 const START_WAIT: Duration = Duration::from_secs(120);
@@ -169,6 +169,20 @@ pub fn status() -> io::Result<()> {
     };
 
     field("share", &x);
+  }
+
+  let rosetta = pid.and_then(|_| fs::read_to_string(dirs::rosetta_file()).ok());
+  let rosetta = match rosetta {
+    Some(x) => x.trim().to_string(),
+    None if !s.rosetta => "off".into(),
+    None if lodka_vmm::rosetta::installed() => "on".into(),
+    None => NO_ROSETTA.into(),
+  };
+
+  match rosetta.as_str() {
+    "on" => field("rosetta", &rosetta),
+    "off" => field("rosetta", &ui::dim(rosetta)),
+    _ => field("rosetta", &ui::yellow(rosetta)),
   }
 
   if pid.is_none() {

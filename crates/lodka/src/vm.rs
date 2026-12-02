@@ -18,16 +18,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 
-use lodka_proto::{CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_PORT};
+use lodka_proto::{CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_PORT, ROSETTA_ARG, ROSETTA_TAG};
 use lodka_vmm::balloon::Balloon;
 use lodka_vmm::blk::Blk;
 use lodka_vmm::console::{Console, Rng};
 use lodka_vmm::fs::Fs;
 use lodka_vmm::machine::{Config, Machine, Stop, Stopper};
 use lodka_vmm::net::Net;
+use lodka_vmm::rosetta;
 use lodka_vmm::vsock::{self, Connector, Listener, Vsock};
 
-use crate::dirs::{self, GIB, Settings, mkdir};
+use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir};
 use crate::ports::{Dial, Ports};
 use crate::{bad, share};
 
@@ -84,6 +85,13 @@ pub fn serve() -> io::Result<()> {
     cmdline += &format!(" {}", share::cmdline(&shares));
   }
 
+  let queues = s.cpus as usize;
+  let (rosetta, state) = rosetta(s.rosetta, queues);
+  fs::write(dirs::rosetta_file(), format!("{state}\n"))?;
+  if rosetta.is_some() {
+    cmdline += &format!(" {ROSETTA_ARG}");
+  }
+
   let memory = s.memory as u64 * GIB;
   let cfg = Config {
     cpus: s.cpus as usize,
@@ -120,7 +128,6 @@ pub fn serve() -> io::Result<()> {
   // In this order the guest names them: hvc0, then /dev/vda (root) and /dev/vdb (data).
   m.add(Box::new(Console::new(console)?));
   m.add(Box::new(Rng::new()?));
-  let queues = s.cpus as usize;
   m.add(Box::new(Blk::new(File::open(guest.join("rootfs.img"))?, true, "lodka-root", 1)?));
   m.add(Box::new(Blk::new(disk, false, "lodka-data", queues)?));
   m.add(Box::new(net));
@@ -129,6 +136,10 @@ pub fn serve() -> io::Result<()> {
   for (i, x) in shares.iter().enumerate() {
     let tag = lodka_proto::share_tag(i);
     m.add(Box::new(Fs::new(&tag, &x.root.path, x.rules(&home), queues)?));
+  }
+
+  if let Some(x) = rosetta {
+    m.add(Box::new(x));
   }
 
   // What the guest frees goes back to the Mac.
@@ -159,6 +170,26 @@ pub fn serve() -> io::Result<()> {
   }
 
   Ok(())
+}
+
+/// Rosetta's folder for the guest, which runs x86-64 images through it, and how `lodka status`
+/// puts that.
+fn rosetta(on: bool, queues: usize) -> (Option<Fs>, String) {
+  if !on {
+    return (None, "off".into());
+  }
+
+  if !rosetta::installed() {
+    return (None, NO_ROSETTA.into());
+  }
+
+  match rosetta::share(ROSETTA_TAG, queues) {
+    Ok(x) => (Some(x), "on".into()),
+    Err(e) => {
+      eprintln!("lodka: rosetta: {e}");
+      (None, format!("not used: {e}"))
+    }
+  }
 }
 
 /// Runs the next VM in this process with the lock kept open across exec, so it holds on: no

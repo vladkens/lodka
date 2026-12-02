@@ -117,7 +117,7 @@ pub fn console_file() -> PathBuf {
 /// Removes what the last VM left behind: its address and the Docker socket. Called with the
 /// VM's lock held; the pid file stays, as the lock is on the file, not on its name.
 pub fn clear_state() {
-  for x in [ip_file(), docker_sock(), shares_file()] {
+  for x in [ip_file(), docker_sock(), shares_file(), rosetta_file()] {
     let _ = fs::remove_file(x);
   }
 }
@@ -126,6 +126,14 @@ pub fn clear_state() {
 pub fn shares_file() -> PathBuf {
   state_dir().join("shares")
 }
+
+/// Whether the running VM has Rosetta, as `lodka status` shows it.
+pub fn rosetta_file() -> PathBuf {
+  state_dir().join("rosetta")
+}
+
+/// What `lodka status` says of Rosetta when the Mac has none: x86-64 images don't run then.
+pub const NO_ROSETTA: &str = "not installed: softwareupdate --install-rosetta";
 
 /// The guest's address, written once its DHCP lease is known.
 pub fn ip_file() -> PathBuf {
@@ -175,13 +183,15 @@ pub struct Settings {
   pub disk: u32,
   /// The Mac folders in the VM, exactly these; none for `share = none`.
   pub shares: Vec<Share>,
+  /// x86-64 images run through Rosetta, when the Mac has it.
+  pub rosetta: bool,
 }
 
 impl Default for Settings {
   /// 2 CPUs and 4 GiB: enough for a developer's containers, and all a runaway one takes from the
-  /// Mac; a big build gets more with `--cpus` and `--memory`. The home.
+  /// Mac; a big build gets more with `--cpus` and `--memory`. The home, Rosetta.
   fn default() -> Settings {
-    Settings { cpus: 2, memory: 4, disk: 64, shares: vec![Share::home()] }
+    Settings { cpus: 2, memory: 4, disk: 64, shares: vec![Share::home()], rosetta: true }
   }
 }
 
@@ -215,6 +225,13 @@ impl Settings {
         "memory" => s.memory = number()?,
         "disk" => s.disk = number()?,
         "share" => shares.push(value),
+        "rosetta" => {
+          s.rosetta = match value {
+            "true" => true,
+            "false" => false,
+            _ => return Err(bad(format!("lodka.conf: true or false: {line}"))),
+          }
+        }
         x => return Err(bad(format!("lodka.conf: unknown setting {x}"))),
       }
     }
@@ -249,7 +266,8 @@ impl fmt::Display for Settings {
       writeln!(f, "share = {x}")?;
     }
 
-    Ok(())
+    writeln!(f, "# x86-64 images through Rosetta, when the Mac has it: true or false")?;
+    writeln!(f, "rosetta = {}", self.rosetta)
   }
 }
 
@@ -274,7 +292,8 @@ mod tests {
     let s = Settings::parse("# c\ncpus = 3\n\nmemory=6\n").unwrap();
     assert_eq!((s.cpus, s.memory, s.disk), (3, 6, 64));
     assert_eq!(s.shares, [Share::home()]);
-    for x in ["cpus", "cpus = 0", "cpus = x", "swap = 1", "share =", "share = none\nshare = ~"] {
+    let wrong = ["cpus", "cpus = 0", "cpus = x", "swap = 1", "share =", "share = none\nshare = ~"];
+    for x in wrong.into_iter().chain(["rosetta = 1", "rosetta = off", "rosetta ="]) {
       assert!(Settings::parse(x).is_err(), "{x}");
     }
 
@@ -282,9 +301,10 @@ mod tests {
     let ro = |path: &str| Share { path: path.into(), ro: true };
     assert_eq!(s.shares, [Share { path: "~/Code".into(), ro: false }, ro("/Volumes/a b")]);
     assert!(Settings::parse("share = none").unwrap().shares.is_empty());
+    assert!(s.rosetta && !Settings::parse("rosetta = false").unwrap().rosetta);
 
-    for shares in [vec![], vec![Share::home(), ro("~/.config")]] {
-      let s = Settings { cpus: 2, memory: 6, disk: 20, shares };
+    for (shares, rosetta) in [(vec![], false), (vec![Share::home(), ro("~/.config")], true)] {
+      let s = Settings { cpus: 2, memory: 6, disk: 20, shares, rosetta };
       assert_eq!(Settings::parse(&s.to_string()).unwrap(), s);
     }
   }

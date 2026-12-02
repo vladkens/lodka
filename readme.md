@@ -27,6 +27,7 @@ docker run --rm hello-world   # then the docker commands you know
 - 🔒 **No `~/Library` or `~/.*` in the VM**; read-only folders even its root can't change
 - 🧠 **Light when idle**: about 1% of one core and 0.5 GB; freed memory goes back to the Mac
 - 🔌 Containers' ports on `localhost`; the VM's own address (new each start) reachable too
+- 🧬 x86-64 images (`--platform linux/amd64`) run through the Mac's own Rosetta
 - 💾 Docker's data on a sparse disk that gives freed space back to the Mac
 - 🪶 A small guest: a kernel with only what Docker needs and a read-only erofs root
 - 🦀 One Rust binary with its own VMM on Hypervisor.framework, no QEMU
