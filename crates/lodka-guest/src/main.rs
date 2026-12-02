@@ -112,6 +112,7 @@ fn boot() -> io::Result<()> {
 
   var()?;
   shares();
+  rosetta();
   host_key()?;
   run("ip", &["link", "set", "lo", "up"])?;
   run("ip", &["link", "set", "eth0", "up"])?;
@@ -188,11 +189,59 @@ fn shares() {
   }
 }
 
+/// binfmt_misc's entry for x86-64 ELF files, Apple's magic and mask, its escapes left for the
+/// kernel to read. F opens Rosetta now, so an exec in any container finds it whatever its mounts;
+/// C gives a program its own file's credentials, so a setuid one works.
+const ROSETTA_BINFMT: &str = concat!(
+  r":rosetta:M::",
+  r"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:",
+  r"\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:",
+  "/mnt/rosetta/rosetta:CF",
+);
+/// prctl's PR_SET_MEM_MODEL (guest/patches): x86's memory ordering for a thread, which Rosetta
+/// asks for.
+const PR_SET_MEM_MODEL: libc::c_int = 0x4d4d_444c;
+
+/// x86-64 programs through Rosetta, when lodka shares its folder: mounted at /mnt/rosetta, its
+/// binary their interpreter.
+fn rosetta() {
+  if !flag(lodka_proto::ROSETTA_ARG) {
+    return;
+  }
+
+  let register = || -> io::Result<()> {
+    let ro = libc::MS_RDONLY | NOSUID | NODEV;
+    mount(lodka_proto::ROSETTA_TAG, "/mnt/rosetta", "virtiofs", ro, "")?;
+    let binfmt = "/proc/sys/fs/binfmt_misc";
+    mount("binfmt_misc", binfmt, "binfmt_misc", NOSUID | NODEV | NOEXEC, "")?;
+    fs::write(format!("{binfmt}/register"), ROSETTA_BINFMT)
+  };
+
+  if let Err(e) = register() {
+    log!("rosetta: {e}");
+    return;
+  }
+
+  // SAFETY: switches this thread to x86's ordering and back, which the kernel refuses where it
+  // can't; nothing runs on it in between.
+  let tso = unsafe { libc::prctl(PR_SET_MEM_MODEL, 1, 0, 0, 0) == 0 };
+  // SAFETY: as above.
+  unsafe { libc::prctl(PR_SET_MEM_MODEL, 0, 0, 0, 0) };
+  if !tso {
+    log!("rosetta: no x86 memory ordering here, multithreaded x86-64 programs may fail");
+  }
+}
+
 /// Whether lodka says the data disk is blank, none of it on the Mac yet: a disk only gets a file
 /// system then, as one with a damaged file system may still hold data.
 fn blank_disk() -> bool {
+  flag("lodka.blank")
+}
+
+/// Whether the kernel command line has this word, a flag lodka sets.
+fn flag(x: &str) -> bool {
   let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
-  cmdline.split_whitespace().any(|x| x == "lodka.blank")
+  cmdline.split_whitespace().any(|w| w == x)
 }
 
 /// sshd's host key, made on the first boot and synced at once: a VM stopped before the guest
@@ -416,5 +465,55 @@ fn unmount_data() {
     if let Err(e) = x {
       log!("{e}");
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The magic and mask as binfmt_misc reads them, and an ELF header's first 20 bytes.
+  fn matches(header: &[u8]) -> bool {
+    let fields: Vec<&str> = ROSETTA_BINFMT.split(':').collect();
+    assert_eq!((fields.len(), fields[1], fields[2], fields[7]), (8, "rosetta", "M", "CF"));
+    // Unquoted as the kernel does: `\xHH` a byte, any other character itself.
+    let bytes = |x: &str| -> Vec<u8> {
+      let (mut out, mut s) = (Vec::new(), x.as_bytes());
+      while let Some(&b) = s.first() {
+        match s.strip_prefix(b"\\x") {
+          Some(hex) => {
+            out.push(u8::from_str_radix(std::str::from_utf8(&hex[..2]).unwrap(), 16).unwrap());
+            s = &hex[2..];
+          }
+          None => {
+            out.push(b);
+            s = &s[1..];
+          }
+        }
+      }
+
+      out
+    };
+    let (magic, mask) = (bytes(fields[4]), bytes(fields[5]));
+    assert_eq!((magic.len(), mask.len()), (20, 20));
+    (0..20).all(|i| (header[i] ^ magic[i]) & mask[i] == 0)
+  }
+
+  #[test]
+  fn binfmt_takes_x86_64_elf_only() {
+    // ELF64, little-endian, version 1, then e_type and e_machine.
+    let elf = |abi: u8, kind: u8, machine: u8| {
+      let mut h = [0u8; 20];
+      h[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, abi]);
+      h[16..20].copy_from_slice(&[kind, 0, machine, 0]);
+      h
+    };
+
+    for (abi, kind) in [(0, 2), (0, 3), (3, 2)] {
+      assert!(matches(&elf(abi, kind, 0x3e)), "x86-64, abi {abi}, type {kind}");
+    }
+
+    assert!(!matches(&elf(0, 2, 0xb7)), "arm64");
+    assert!(!matches(&elf(0, 1, 0x3e)), "a relocatable object");
   }
 }

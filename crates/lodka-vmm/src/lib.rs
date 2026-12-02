@@ -12,5 +12,6 @@ mod hv;
 pub mod machine;
 mod mem;
 pub mod net;
+pub mod rosetta;
 mod virtio;
 pub mod vsock;

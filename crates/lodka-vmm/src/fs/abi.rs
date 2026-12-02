@@ -51,6 +51,7 @@ pub const CREATE: u32 = 35;
 /// Never sent over virtio-fs.
 pub const INTERRUPT: u32 = 36;
 pub const DESTROY: u32 = 38;
+pub const IOCTL: u32 = 39;
 /// No reply.
 pub const BATCH_FORGET: u32 = 42;
 pub const READDIRPLUS: u32 = 44;
@@ -370,6 +371,21 @@ pub struct LseekIn {
   pub padding: u32,
 }
 
+/// An ioctl the guest's kernel passes on: over virtio-fs only a restricted one, whose
+/// direction and size come from `cmd` (`_IOC_DIR`, `_IOC_SIZE`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IoctlIn {
+  pub fh: u64,
+  pub flags: u32,
+  pub cmd: u32,
+  pub arg: u64,
+  /// The data that follows the record.
+  pub in_size: u32,
+  /// The most data the reply may carry after its record.
+  pub out_size: u32,
+}
+
 /// Also COPY_FILE_RANGE_64's request.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -527,6 +543,17 @@ pub struct GetxattrOut {
   pub padding: u32,
 }
 
+/// IOCTL's reply; the data the ioctl returns follows.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IoctlOut {
+  /// The ioctl's return value, or a negative errno.
+  pub result: i32,
+  pub flags: u32,
+  pub in_iovs: u32,
+  pub out_iovs: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LseekOut {
@@ -638,9 +665,9 @@ macro_rules! pod {
 pod! {
   InHeader, InitIn, ForgetIn, BatchForgetIn, ForgetOne, GetattrIn, SetattrIn, MknodIn, MkdirIn,
   RenameIn, Rename2In, LinkIn, OpenIn, CreateIn, ReleaseIn, ReadIn, WriteIn, FsyncIn,
-  SetxattrIn, GetxattrIn, AccessIn, LseekIn, CopyFileRangeIn,
+  SetxattrIn, GetxattrIn, AccessIn, IoctlIn, LseekIn, CopyFileRangeIn,
   OutHeader, InitOut, Attr, EntryOut, AttrOut, OpenOut, WriteOut, Kstatfs, StatfsOut, GetxattrOut,
-  LseekOut, CopyFileRangeOut,
+  IoctlOut, LseekOut, CopyFileRangeOut,
   NotifyInvalInodeOut, NotifyInvalEntryOut, NotifyDeleteOut,
   Dirent, Direntplus,
 }
@@ -693,6 +720,7 @@ mod tests {
       ("SetxattrIn", size_of::<SetxattrIn>(), 16),
       ("GetxattrIn", size_of::<GetxattrIn>(), 8),
       ("AccessIn", size_of::<AccessIn>(), 8),
+      ("IoctlIn", size_of::<IoctlIn>(), 32),
       ("LseekIn", size_of::<LseekIn>(), 24),
       ("CopyFileRangeIn", size_of::<CopyFileRangeIn>(), 56),
       ("OutHeader", size_of::<OutHeader>(), 16),
@@ -705,6 +733,7 @@ mod tests {
       ("Kstatfs", size_of::<Kstatfs>(), 80),
       ("StatfsOut", size_of::<StatfsOut>(), 80),
       ("GetxattrOut", size_of::<GetxattrOut>(), 8),
+      ("IoctlOut", size_of::<IoctlOut>(), 16),
       ("LseekOut", size_of::<LseekOut>(), 8),
       ("CopyFileRangeOut", size_of::<CopyFileRangeOut>(), 8),
       ("NotifyInvalInodeOut", size_of::<NotifyInvalInodeOut>(), 24),

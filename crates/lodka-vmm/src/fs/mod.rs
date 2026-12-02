@@ -39,6 +39,13 @@ const NOTE_SIZE: u32 = 2048;
 /// cache of names instead.
 const NOTES: usize = 64 * 1024;
 
+/// Fixed answers to the ioctls on one file of a share, `(dev, ino)` on the Mac: each ioctl's
+/// number and the data it returns. Any other ioctl gets ENOTTY.
+pub struct Ioctls {
+  pub file: (i32, u64),
+  pub answers: Vec<(u32, Vec<u8>)>,
+}
+
 pub struct Fs {
   tag: String,
   server: Arc<Server>,
@@ -130,13 +137,34 @@ impl Fs {
   /// Shares `root` under `tag` (at most 36 bytes), as `rules` let the guest see and change it,
   /// with `queues` request queues and as many sync queues: one each per vCPU.
   pub fn new(tag: &str, root: &Path, rules: Rules, queues: usize) -> io::Result<Fs> {
+    Fs::make(tag, root, rules, queues, None)
+  }
+
+  /// As `new`, with the ioctls on one file answered.
+  pub fn answering(
+    tag: &str,
+    root: &Path,
+    rules: Rules,
+    queues: usize,
+    ioctls: Ioctls,
+  ) -> io::Result<Fs> {
+    Fs::make(tag, root, rules, queues, Some(ioctls))
+  }
+
+  fn make(
+    tag: &str,
+    root: &Path,
+    rules: Rules,
+    queues: usize,
+    ioctls: Option<Ioctls>,
+  ) -> io::Result<Fs> {
     if tag.is_empty() || tag.len() > 36 {
       return Err(io::Error::other(format!("virtio-fs: bad tag {tag:?}")));
     }
 
     raise_nofile();
     let queues = queues.max(1);
-    let server = Arc::new(Server::new(root, rules)?);
+    let server = Arc::new(Server::new(root, rules)?.answering(ioctls));
     let wakes = (0..=queues).map(|_| Wake::new().map(Arc::new)).collect::<io::Result<_>>()?;
     let notes = Arc::new(Notes { pending: Mutex::default(), wake: Arc::new(Wake::new()?) });
     let (s, n) = (server.clone(), notes.clone());

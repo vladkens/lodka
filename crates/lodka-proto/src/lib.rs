@@ -114,6 +114,11 @@ fn unhex(s: &str) -> Option<String> {
   String::from_utf8(bytes.collect::<Option<Vec<u8>>>()?).ok()
 }
 
+/// The tag of the virtio-fs device with Rosetta's folder, which runs x86-64 programs; the kernel
+/// command line has `ROSETTA_ARG` when the VM has it.
+pub const ROSETTA_TAG: &str = "rosetta";
+pub const ROSETTA_ARG: &str = "lodka.rosetta";
+
 /// The tag of the virtio-fs device for the i-th shared folder.
 pub fn share_tag(i: usize) -> String {
   format!("lodka-share{i}")
