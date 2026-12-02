@@ -103,8 +103,12 @@ impl Drop for Iface {
     // SAFETY: the interface is started and stopped once, here; the handler runs on `queue`.
     // The network is released once, after its interface.
     unsafe {
-      if vmnet_stop_interface(self.iface, self.queue, &done) == VMNET_SUCCESS {
-        let _ = rx.recv_timeout(Duration::from_secs(2));
+      if vmnet_stop_interface(self.iface, self.queue, &done) == VMNET_SUCCESS
+        && rx.recv_timeout(Duration::from_secs(2)).is_err()
+      {
+        eprintln!(
+          "lodka: vmnet: the interface didn't stop in 2s: its subnet may stay taken an hour"
+        );
       }
 
       CFRelease(self.network.cast_const());
@@ -160,16 +164,20 @@ impl Net {
         let _ = tx.send((status, mac, mtu));
       });
 
-      let iface = vmnet_interface_start_with_network(network, desc, queue, &done);
+      // Owned once made, so a start that fails below stops it again.
+      let made = vmnet_interface_start_with_network(network, desc, queue, &done);
+      let iface = (!made.is_null()).then_some(Iface { iface: made, queue, network });
+      if iface.is_none() {
+        CFRelease(network.cast_const());
+      }
+
       let (status, mac, vmnet_mtu) = rx
         .recv_timeout(Duration::from_secs(10))
         .map_err(|_| io::Error::other("vmnet interface did not start"))?;
-      if iface.is_null() || status != VMNET_SUCCESS {
-        CFRelease(network.cast_const());
+      let Some(iface) = iface.filter(|_| status == VMNET_SUCCESS) else {
         return Err(io::Error::other(format!("vmnet interface: status {status}")));
-      }
+      };
 
-      let iface = Iface { iface, queue, network };
       let waker = wake.clone();
       let event = RcBlock::new(move |_event: u32, _info: Handle| waker.wake());
       let status =
