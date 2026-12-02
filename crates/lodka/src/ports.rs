@@ -14,6 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, Tc
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 use std::{io, thread};
 
@@ -75,9 +76,12 @@ impl Fwd {
   fn open(addr: SocketAddr, dial: &Dial) -> io::Result<Fwd> {
     let l = listen(addr)?;
     let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
     let (dial, s) = (dial.clone(), stop.clone());
-    let run = move || accept(l, addr, &dial, &s);
-    thread::Builder::new().name(format!("port-{}", addr.port())).spawn(run)?;
+    let name = format!("port-{}", addr.port());
+    thread::Builder::new().name(name.clone()).spawn(move || serve(rx, addr, &dial))?;
+    // Should this one fail, `serve` ends as `tx` drops.
+    thread::Builder::new().name(name).spawn(move || accept(l, addr, &tx, &s))?;
     Ok(Fwd { stop, addr })
   }
 }
@@ -108,7 +112,10 @@ fn from_mac(peer: SocketAddr) -> bool {
   peer.ip().to_canonical().is_loopback()
 }
 
-fn accept(l: TcpListener, addr: SocketAddr, dial: &Dial, stop: &AtomicBool) {
+/// Takes the listener's connections for `serve` as fast as they come: macOS queues at most 128
+/// that a listener hasn't taken (kern.ipc.somaxconn) and resets some past that, and a burst comes
+/// faster than threads are made.
+fn accept(l: TcpListener, addr: SocketAddr, to: &Sender<TcpStream>, stop: &AtomicBool) {
   for x in l.incoming() {
     if stop.load(Ordering::Acquire) {
       return;
@@ -125,11 +132,16 @@ fn accept(l: TcpListener, addr: SocketAddr, dial: &Dial, stop: &AtomicBool) {
       }
     };
 
-    // Dropped, the connection closes: only a listener on every address gets others.
-    if !x.peer_addr().is_ok_and(from_mac) {
-      continue;
+    // Only a listener on every address gets others than the Mac's: they close as they drop.
+    if x.peer_addr().is_ok_and(from_mac) {
+      let _ = to.send(x);
     }
+  }
+}
 
+/// Joins each connection to the guest's port on a thread of its own.
+fn serve(rx: Receiver<TcpStream>, addr: SocketAddr, dial: &Dial) {
+  for x in rx {
     let dial = dial.clone();
     let run = move || {
       if let Err(e) = dial(addr).and_then(|y| relay(x, y)) {
