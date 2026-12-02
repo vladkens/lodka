@@ -297,12 +297,12 @@ fn docker(conn: Connector) -> io::Result<()> {
 }
 
 /// Each connection to a forwarded port: a vsock stream to the guest that starts with the Mac's
-/// address it came to.
+/// address it came to, once the guest took it.
 fn dial(conn: Connector) -> Dial {
   Arc::new(move |addr| {
     let (a, mut b) = vsock::pair()?;
     writeln!(b, "{addr}")?;
-    conn.connect(FORWARD_PORT, a);
+    conn.dial(FORWARD_PORT, a)?;
     Ok(b)
   })
 }

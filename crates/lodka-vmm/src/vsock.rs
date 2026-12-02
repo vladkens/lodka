@@ -9,6 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
 use crate::mem::Mem;
@@ -115,25 +116,41 @@ impl From<&Hdr> for [u8; HDR] {
 
 // MARK: Device
 
+/// Connections the host opens, for the device's thread: the guest's port, the host's end, and
+/// whom to tell once the guest takes it.
+type Dials = Arc<Mutex<Vec<(u32, UnixStream, Option<Sender<()>>)>>>;
+
 /// Opens connections from the host into the guest, from any thread.
 #[derive(Clone)]
 pub struct Connector {
-  dials: Arc<Mutex<Vec<(u32, UnixStream)>>>,
+  dials: Dials,
   wake: Arc<Wake>,
 }
 
 impl Connector {
-  /// Joins `stream` to the guest's `port`; if the guest refuses it, the stream is closed and the
-  /// refusal logged.
+  /// Joins `stream` to the guest's `port`; if the guest refuses it, the stream is closed.
   pub fn connect(&self, port: u32, stream: UnixStream) {
-    self.dials.lock().unwrap().push((port, stream));
+    self.push(port, stream, None);
+  }
+
+  /// As `connect`, and waits until the guest takes the connection: an error if it refuses it,
+  /// as it does when nothing listens on the port or its queue of connections is full.
+  pub fn dial(&self, port: u32, stream: UnixStream) -> io::Result<()> {
+    let (tx, rx) = mpsc::channel();
+    self.push(port, stream, Some(tx));
+    let refused = || io::Error::new(io::ErrorKind::ConnectionRefused, "the guest refused it");
+    rx.recv().map_err(|_| refused())
+  }
+
+  fn push(&self, port: u32, stream: UnixStream, taken: Option<Sender<()>>) {
+    self.dials.lock().unwrap().push((port, stream, taken));
     self.wake.wake();
   }
 }
 
 pub struct Vsock {
   listeners: Option<HashMap<u32, Listener>>,
-  dials: Arc<Mutex<Vec<(u32, UnixStream)>>>,
+  dials: Dials,
   wake: Arc<Wake>,
 }
 
@@ -195,6 +212,9 @@ struct Conn {
   /// The guest sends no more, or receives no more.
   peer_done_send: bool,
   peer_done_recv: bool,
+  /// Told once the guest takes a connection the host opened; dropped before, it says the guest
+  /// refused it.
+  taken: Option<Sender<()>>,
 }
 
 impl Conn {
@@ -211,6 +231,7 @@ impl Conn {
       eof: false,
       peer_done_send: false,
       peer_done_recv: false,
+      taken: None,
     }
   }
 
@@ -252,7 +273,7 @@ struct Mux {
   txq: Queue,
   irq: Irq,
   listeners: HashMap<u32, Listener>,
-  dials: Arc<Mutex<Vec<(u32, UnixStream)>>>,
+  dials: Dials,
   wake: Arc<Wake>,
   conns: HashMap<Key, Conn>,
   /// Packets without data waiting for a receive buffer.
@@ -271,7 +292,7 @@ impl Mux {
     queues: &[Queue],
     irq: Irq,
     listeners: HashMap<u32, Listener>,
-    dials: Arc<Mutex<Vec<(u32, UnixStream)>>>,
+    dials: Dials,
     wake: Arc<Wake>,
   ) -> Mux {
     Mux {
@@ -340,12 +361,12 @@ impl Mux {
 
   fn step(&mut self) -> io::Result<()> {
     let dials = std::mem::take(&mut *self.dials.lock().unwrap());
-    for (port, stream) in dials {
+    for (port, stream, taken) in dials {
       stream.set_nonblocking(true)?;
       grow(&stream)?;
       let local = self.next_port;
       self.next_port = self.next_port.wrapping_add(1).max(1 << 20);
-      self.conns.insert((local, port), Conn::new(stream, false));
+      self.conns.insert((local, port), Conn { taken, ..Conn::new(stream, false) });
       self.queue((local, port), OP_REQUEST);
     }
 
@@ -423,7 +444,12 @@ impl Mux {
         }
       }
       OP_RESPONSE => match self.conns.get_mut(&key) {
-        Some(c) => c.connected = true,
+        Some(c) => {
+          c.connected = true;
+          if let Some(x) = c.taken.take() {
+            let _ = x.send(());
+          }
+        }
         None => self.queue(key, OP_RST),
       },
 
@@ -445,12 +471,6 @@ impl Mux {
             self.reset(key);
           }
         }
-      }
-      // One the host opened and the guest never took: nothing listens on the port, or its
-      // queue of connections not accepted yet is full. Its stream closes with nothing read.
-      OP_RST if self.conns.get(&key).is_some_and(|c| !c.connected) => {
-        self.conns.remove(&key);
-        eprintln!("lodka: vsock: the guest refused a connection to its port {}", key.1);
       }
       OP_RST => _ = self.conns.remove(&key),
       _ => self.queue(key, OP_RST),
