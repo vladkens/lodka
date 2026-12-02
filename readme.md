@@ -56,8 +56,8 @@ starts the VM.
 ## 🚀 Usage
 
 ```sh
-lodka start                        # all the Mac's CPUs, half its memory up to 8 GiB, 64 GiB disk
-lodka start --cpus 4 --memory 6    # sizes are kept for the next start
+lodka start                        # 2 CPUs, 4 GiB memory, 64 GiB disk
+lodka start --cpus 6 --memory 8    # more for big builds; sizes are kept for the next start
 docker run --rm -p 8080:80 nginx   # http://localhost:8080
 lodka ssh                          # a root shell in the VM; lodka ssh -- uname -a
 lodka status
