@@ -10,7 +10,7 @@ lodka was released before the first-release checklist existed, and a check again
 - Features: four phrases in bold (the start, the home in the VM, what's hidden, light when idle), the most useful bullets first; the idle cost moves there from Usage.
 - Usage: the code block and one line pointing at `lodka help`, with the Docker context, which `lodka start` also prints.
 - "Speed" becomes "Compared to Docker Desktop, OrbStack and Colima": how they differ in a line, then the same table.
-- "How it works" moves word for word to `docs/how-it-works.md`, linked from the comparison: the checklist keeps such a section out of the readme. The files' paths go with it.
+- "How it works" moves word for word to `docs/how-it-works.md`, linked from the comparison: the checklist keeps such a section out of the readme. The files' paths go with it. `agents.md` lists it among the docs and as the source of how lodka works inside.
 - The fixed Contributing section, word for word as the siblings'.
 - The roadmap keeps Rosetta, the one item not done; done items are deleted, as the checklist says.
 - The help's test strips the colors' codes before measuring, as the help is colored in a terminal.
