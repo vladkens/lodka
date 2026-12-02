@@ -10,10 +10,9 @@
 
 </div>
 
-lodka runs Docker on your Mac. macOS has no Docker of its own: containers need a Linux kernel, so
-Docker Desktop, OrbStack and Colima each run a small Linux VM and point the `docker` command at
-it. lodka is such a VM, free and open, run from the terminal as Colima is and as fast as OrbStack:
-its own VMM on Hypervisor.framework, no QEMU, no Virtualization.framework.
+lodka runs Docker on your Apple silicon Mac. Containers need Linux, so every Docker for Mac runs
+a small Linux VM; lodka is a free, open one, up in about a second from the terminal, with fast
+shared folders and light when idle: an alternative to Docker Desktop, OrbStack and Colima.
 
 ```sh
 brew install vladkens/tap/lodka docker
@@ -23,15 +22,15 @@ docker run --rm hello-world   # then the docker commands you know
 
 ## 🌟 Features
 
-- 🦀 One binary in Rust; the VM runs in the background in a process of its own
-- 🪶 A small guest: a kernel with only what Docker needs and a read-only erofs root
-- 💾 Docker's data on a sparse disk that gives freed space back to the Mac
+- ⚡ **Up in about a second**; `git status` in your folders 5× faster than in OrbStack
+- 📂 **Your home in the VM** at the same path: `docker run -v "$PWD:/app"` just works
+- 🔒 **No `~/Library` or `~/.*` in the VM**; read-only folders even its root can't change
+- 🧠 **Light when idle**: about 1% of one core and 0.5 GB; freed memory goes back to the Mac
 - 🔌 Containers' ports on `localhost`; the VM's own address (new each start) reachable too
-- 📂 Your home in the VM at the same path: `docker run -v "$PWD:/app"` just works
-- 🔒 No `~/Library` or `~/.*` in the VM; read-only folders even its root can't change
-- 🧠 Memory the VM no longer uses goes back to the Mac, its idle file cache too
+- 💾 Docker's data on a sparse disk that gives freed space back to the Mac
+- 🪶 A small guest: a kernel with only what Docker needs and a read-only erofs root
+- 🦀 One Rust binary with its own VMM on Hypervisor.framework, no QEMU
 - 🔑 `lodka ssh` into the VM as root, with a key lodka makes
-- ⚡ `git status` in the Mac's folders 5× faster than in OrbStack, `find` 4×: see [Speed](#-speed)
 
 Requires a Mac with Apple silicon on macOS 26 or later.
 
@@ -65,13 +64,8 @@ lodka stop
 lodka delete                       # the disk, with all images, containers and volumes
 ```
 
-`lodka start` makes `lodka` Docker's current context, as `colima start` does, so `docker` talks to
-the VM in every shell; `DOCKER_HOST` set in a shell wins over it. lodka only runs the VM: images,
-containers and volumes are Docker's, with its own commands.
-
-The CPUs and memory are a ceiling, not a reservation: a vCPU is a thread that sleeps while the
-containers do nothing, and the Mac gives the VM memory only as it uses it, taking it back once it
-is freed. Idle, the VM takes about 1% of one core and 0.5 GB.
+`lodka help` lists the commands. `lodka start` makes `lodka` Docker's current context, so
+`docker` in every shell talks to the VM.
 
 ## 📂 Folders
 
@@ -94,7 +88,12 @@ own mode, and the folders on the way to it list only it and are read-only. lodka
 holds to this, not the guest: root in the VM sees nothing hidden and changes nothing read-only.
 `lodka status` lists what is shared.
 
-## ⚡ Speed
+## ⚖️ Compared to Docker Desktop, OrbStack and Colima
+
+[Docker Desktop](https://www.docker.com/products/docker-desktop/) and
+[OrbStack](https://orbstack.dev) are apps with a window, paid for work in a company (Docker
+Desktop in bigger ones); [Colima](https://github.com/abiosoft/colima) is free and open, run from
+the terminal, on Lima's VMs. lodka is free and open as Colima is and as fast as OrbStack.
 
 How fast each VM does a developer's daily work, and what it costs idle. Every VM gets 4 CPUs
 and 8 GiB, no containers of its own, and runs alone on the Mac, with the same image.
@@ -116,29 +115,12 @@ Apple M2 and 24 GB, macOS 27.
 
 The first `git status` after a start, `find`, Mac edits seen through inotify, `npm ci` and 1 GiB
 written inside a container, the stop, idle CPU, the versions and the method are in
-[docs/benchmarks.md](docs/benchmarks.md).
+[docs/benchmarks.md](docs/benchmarks.md); how lodka works inside, in
+[docs/how-it-works.md](docs/how-it-works.md).
 
-## ⚙️ How it works
+## 🤝 Contributing
 
-- The VMM: Hypervisor.framework's vCPUs and its in-kernel GICv3; virtio over MMIO for the console,
-  entropy, the two disks, the network, vsock, the Mac's folders and the balloon; PSCI for the vCPUs
-  and power; the Linux `Image` booted directly with a device tree, no firmware.
-- The Mac's folders: virtio-fs, served from macOS files on the vCPU's own thread. Edits on the Mac
-  reach the guest's caches and inotify in containers.
-- Memory: guest RAM in 2 MiB pieces, then 64 KiB once given back; the guest reports the memory it
-  frees (free page reporting), and the VMM gives whole pieces back to macOS at once. Idle, the
-  guest trims its page cache.
-- The network: a vmnet shared network, so macOS does NAT, DHCP and DNS. Packets go between vmnet
-  and guest memory with no copy. The guest's MTU is that of the Mac's route at the VM's start: a
-  VPN turned on later with a smaller MTU takes a `lodka stop` and `lodka start`.
-- Docker's socket and containers' ports on the Mac: each connection goes over vsock into the
-  guest, to dockerd's socket or the port on the guest's loopback.
-- In the guest, `lodka-guest` is PID 1: it mounts the file systems, starts DHCP, sshd and dockerd
-  and keeps them running, and tells lodka the guest's address and listening ports.
-
-Files, by the XDG Base Directory spec: settings in `~/.config/lodka/lodka.conf`, the disk and SSH
-key in `~/.local/share/lodka`, logs (`lodka.log`, `console.log`) and the Docker socket in
-`~/.local/state/lodka`.
+Pull requests are welcome, including ones made with agents: point yours at [agents.md](agents.md).
 
 ## 📝 License
 
