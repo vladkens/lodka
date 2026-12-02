@@ -43,6 +43,14 @@ pub fn pair() -> io::Result<(UnixStream, UnixStream)> {
   Ok((a, b))
 }
 
+/// The bytes waiting to be read on `s`.
+fn unread(s: &UnixStream) -> libc::c_int {
+  let mut n: libc::c_int = 0;
+  // SAFETY: FIONREAD writes one c_int.
+  let rc = unsafe { libc::ioctl(s.as_raw_fd(), libc::FIONREAD, &mut n) };
+  if rc == 0 { n } else { 0 }
+}
+
 fn grow(s: &UnixStream) -> io::Result<()> {
   let (size, len) = (SOCK_BUF, size_of::<libc::c_int>() as libc::socklen_t);
   for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
@@ -367,9 +375,12 @@ impl Mux {
         continue;
       }
 
-      // Fails for a client gone before its turn (macOS refuses a closed socket's buffer sizes),
-      // which may have left a request: it goes to the guest with the default sizes.
-      let _ = grow(&stream);
+      // Fails for a client gone before its turn (macOS refuses a closed socket's buffer sizes).
+      // One that left a request still goes to the guest, with the default sizes; one that left
+      // nothing is dropped, or a storm of connect-and-close floods the guest.
+      if grow(&stream).is_err() && unread(&stream) == 0 {
+        continue;
+      }
 
       let local = self.next_port;
       self.next_port = self.next_port.wrapping_add(1).max(1 << 20);
@@ -698,13 +709,14 @@ mod tests {
     let irq = Irq::new(0, Arc::new(|| {}));
     let mut mux = Mux::new(mem, &queues, irq, HashMap::new(), dials.clone(), wake);
 
-    // A client that wrote its request and left before its turn, then a live one.
+    // A client that left with nothing, one that wrote its request and left, then a live one.
+    let (empty, _) = UnixStream::pair().unwrap();
     let (gone, mut client) = UnixStream::pair().unwrap();
     client.write_all(b"POST /kill").unwrap();
     drop(client);
     let (open, _peer) = UnixStream::pair().unwrap();
     let (tx, rx) = mpsc::channel();
-    dials.lock().unwrap().extend([(1024, gone, None), (1025, open, Some(tx))]);
+    dials.lock().unwrap().extend([(1023, empty, None), (1024, gone, None), (1025, open, Some(tx))]);
 
     mux.step().unwrap();
     let mut ports: Vec<u32> = mux.conns.keys().map(|x| x.1).collect();

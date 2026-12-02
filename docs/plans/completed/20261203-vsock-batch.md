@@ -6,7 +6,7 @@ The vsock device takes the connections waiting for the guest in one batch, and t
 
 ## Decisions
 
-- A client gone before its turn still goes to the guest, with the default buffer sizes: it may have written a request before it closed (`docker kill` that doesn't wait for the answer), and the guest gets it and then the end. Only a stream that can't be made non-blocking is dropped, logged, alone.
+- A client gone before its turn that left a request still goes to the guest, with the default buffer sizes: it may have written one before it closed (`docker kill` that doesn't wait for the answer), and the guest gets it and then the end. A gone client that left nothing is dropped: passed on, a storm of connect-and-close on Docker's socket (9000 a second on M2) became a guest connection and a thread each, and the guest fell a minute behind. A stream that can't be made non-blocking is dropped alone, logged.
 - On macOS an `accept` out of files closes the connection it took, so the comment that it waits in the listener's queue was wrong. The pause stays, so the loop doesn't spin, and Docker's socket gets the same pause; it had none.
 
 ## Tasks
