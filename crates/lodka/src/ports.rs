@@ -3,6 +3,10 @@
 //! localhost:8080. The guest reports the ports it listens on; each gets a listener on 127.0.0.1
 //! and ::1 whose connections go into the guest over vsock, not to its address on the shared
 //! network: macOS lets a process reach that address only with the Local Network permission.
+//! A port below 1024 listens on every address instead, for the Mac's own connections only: macOS
+//! lets a process that isn't root take such a port only on every address (since 10.14).
+//! With the Mac's firewall on, macOS then asks whether lodka may take connections from the
+//! network; the loopback works whatever the answer.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -66,7 +70,7 @@ struct Fwd {
 
 impl Fwd {
   fn open(addr: SocketAddr, dial: &Dial) -> io::Result<Fwd> {
-    let l = TcpListener::bind(addr)?;
+    let l = listen(addr)?;
     let stop = Arc::new(AtomicBool::new(false));
     let (dial, s) = (dial.clone(), stop.clone());
     let run = move || accept(l, addr, &dial, &s);
@@ -82,13 +86,37 @@ impl Drop for Fwd {
   }
 }
 
+/// A listener for `addr`, a loopback address, or for every address of its family where macOS
+/// refuses a port below 1024 on the loopback: `accept` then drops what doesn't come from the Mac.
+fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
+  match TcpListener::bind(addr) {
+    Err(e) if e.kind() == io::ErrorKind::PermissionDenied && addr.port() < 1024 => {
+      let any =
+        if addr.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+      TcpListener::bind(SocketAddr::new(any, addr.port()))
+    }
+    x => x,
+  }
+}
+
+/// Whether a connection comes from the Mac itself: an IPv6 listener sees 127.0.0.1 as
+/// ::ffff:127.0.0.1.
+fn from_mac(peer: SocketAddr) -> bool {
+  peer.ip().to_canonical().is_loopback()
+}
+
 fn accept(l: TcpListener, addr: SocketAddr, dial: &Dial, stop: &AtomicBool) {
   for x in l.incoming() {
     if stop.load(Ordering::Acquire) {
       return;
     }
 
+    // Dropped, the connection closes: only a listener on every address gets others.
     let Ok(x) = x else { continue };
+    if !x.peer_addr().is_ok_and(from_mac) {
+      continue;
+    }
+
     let dial = dial.clone();
     thread::spawn(move || match dial(addr) {
       Ok(y) => relay(x, y),
@@ -157,6 +185,57 @@ mod tests {
     ports.update(&[]);
     thread::sleep(std::time::Duration::from_millis(50));
     assert!(TcpListener::bind(("127.0.0.1", free)).is_ok());
+  }
+
+  #[test]
+  fn forwards_a_low_port() {
+    // A port below 1024 free on every address: macOS refuses it on 127.0.0.1 to all but root.
+    let free = |p| TcpListener::bind((Ipv4Addr::UNSPECIFIED, p)).is_ok();
+    let port = (900..1024).find(|&p| free(p)).unwrap();
+    let dial: Dial = Arc::new(|_| {
+      let (a, mut b) = UnixStream::pair()?;
+      thread::spawn(move || b.write_all(b"hi").unwrap());
+      Ok(a)
+    });
+
+    let mut ports = Ports::new(dial);
+    ports.update(&[port]);
+    assert!(ports.failed.is_empty(), "{:?}", ports.failed);
+    for ip in LOCAL {
+      let mut buf = [0u8; 2];
+      TcpStream::connect((ip, port)).unwrap().read_exact(&mut buf).unwrap();
+      assert_eq!(&buf, b"hi");
+    }
+
+    // From the Mac's own network address, as another machine connects: nothing from the guest.
+    // A firewall may hold the connection instead, which gives nothing too.
+    let wait = Duration::from_secs(2);
+    let lan = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|x| {
+      x.connect("192.0.2.1:9")?;
+      x.local_addr()
+    });
+    if let Ok(lan) = lan
+      && let Ok(mut x) = TcpStream::connect_timeout(&SocketAddr::new(lan.ip(), port), wait)
+    {
+      let mut buf = Vec::new();
+      x.set_read_timeout(Some(wait)).unwrap();
+      let _ = x.read_to_end(&mut buf);
+      assert!(buf.is_empty(), "{lan}: {buf:?}");
+    }
+  }
+
+  #[test]
+  fn only_the_mac_connects() {
+    for (peer, want) in [
+      ("127.0.0.1:5000", true),
+      ("[::1]:5000", true),
+      ("[::ffff:127.0.0.1]:5000", true),
+      ("192.168.1.20:5000", false),
+      ("[::ffff:192.168.1.20]:5000", false),
+      ("[fe80::1]:5000", false),
+    ] {
+      assert_eq!(from_mac(peer.parse().unwrap()), want, "{peer}");
+    }
   }
 
   #[test]
