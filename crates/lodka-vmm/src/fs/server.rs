@@ -1000,10 +1000,11 @@ impl Server {
 
     let path = path.map(|x| x.0);
     let found = match &path {
-      // In another spelling, which the volume may tell from this one (FAT folds only Latin's
-      // case), the same file only by its number.
+      // In another case, which the volume may tell from this one (FAT folds only Latin's), the
+      // same file only by its number. Each of the Mac's volumes takes either normalization.
       Some(p) => n.found_at(p, st).filter(|id| {
-        let x = n.paths.get(id).is_some_and(|x| x[..] == p[..]);
+        let same = |x: &Arc<[u8]>| x[..] == p[..] || mac::decomposed(x) == mac::decomposed(p);
+        let x = n.paths.get(id).is_some_and(same);
         x || n.ids.get(id).is_some_and(|x| (x.dev, x.ino) == (st.dev, st.ino))
       }),
       None => n.keys.get(&(st.dev, st.ino)).copied(),
@@ -1355,7 +1356,8 @@ impl Server {
       return Err(ENOENT);
     }
 
-    let mut e = self.entry(&st, parent, &p, name.to_bytes(), place)?;
+    // A node's path as the volume spells it, which any spelling of the guest's finds the same.
+    let mut e = self.entry(&st, parent, &p, &stored, place)?;
     if made {
       self.told(e.nodeid);
     }
@@ -1700,13 +1702,13 @@ impl Server {
     let place = self.may_make(r.h.nodeid, name, false)?;
     let dir = self.dir(r.h.nodeid)?;
     let parent = self.node(r.h.nodeid)?.place;
-    let made = match mac::stat_at(dir.as_raw_fd(), name) {
+    let (made, stored) = match mac::stat_at(dir.as_raw_fd(), name) {
       // Another spelling of the name would be opened, and maybe truncated, in its place.
       Ok((stored, _)) if !self.spelled(parent, &stored, name.to_bytes()) => return Err(EEXIST),
       // A file the guest knows as read-only by another of its names.
       Ok((_, st)) if self.known_read_only(&st) => return Err(EROFS),
-      Ok(_) => false,
-      Err(_) => true,
+      Ok((stored, _)) => (false, stored),
+      Err(_) => (true, name.to_bytes().to_vec()),
     };
 
     let changes = self.mac_changes.load(Ordering::SeqCst);
@@ -1731,7 +1733,7 @@ impl Server {
     let st = mac::fstat(fd.as_raw_fd()).map_err(err)?;
     let fd = plain(fd, &st, flags)?;
     let p = self.node(r.h.nodeid)?;
-    let mut entry = self.entry(&st, r.h.nodeid, &p, name.to_bytes(), place)?;
+    let mut entry = self.entry(&st, r.h.nodeid, &p, &stored, place)?;
     self.told(entry.nodeid);
     // As in `entry_at`.
     if self.mac_changes.load(Ordering::SeqCst) != changes {
@@ -4731,6 +4733,20 @@ mod tests {
     assert_eq!(t.call(abi::UNLINK, d, &z("x"), 0).0, 0);
     std::fs::write(t.dir.join("D/x"), b"new").unwrap();
     assert_eq!(getattr(&mut t, x).unwrap_err(), ESTALE);
+  }
+
+  /// On a volume found by path, a file the Mac spells anew in another normalization, then saves
+  /// over, is still the node's, with new contents: exFAT numbers a file anew at each write.
+  #[test]
+  fn nodes_by_path_take_saves_in_any_normalization() {
+    let mut t = T::with("by-path-nfd-save", &["\u{e9}"], Rules::new(false));
+    t.s.found_by_path();
+    let e = t.lookup(abi::ROOT_ID, "\u{e9}").unwrap().nodeid;
+    std::fs::rename(t.dir.join("\u{e9}"), t.dir.join("e\u{301}")).unwrap();
+    std::fs::write(t.dir.join("tmp"), b"saved").unwrap();
+    std::fs::rename(t.dir.join("tmp"), t.dir.join("e\u{301}")).unwrap();
+    assert_eq!(t.lookup(abi::ROOT_ID, "\u{e9}").unwrap().nodeid, e);
+    assert_eq!(read(&mut t, e).unwrap(), b"saved");
   }
 
   /// The tests above on each folder in `LODKA_TEST_VOLUMES` (`:`-separated), as on exFAT, FAT or
