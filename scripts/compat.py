@@ -49,6 +49,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -56,7 +57,8 @@ from pathlib import Path
 from statistics import median
 
 HOME = Path.home()
-ROOT = Path(os.environ.get("COMPAT", "/private/tmp/lodka-compat"))
+# Absolute: lodka ignores a relative XDG folder and would take the Mac's own.
+ROOT = Path(os.environ.get("COMPAT", "/private/tmp/lodka-compat")).absolute()
 WORK = HOME / "lodka-compat.noindex"  # under the home, so the VM shares it
 LODKA = os.environ.get("LODKA", "lodka")
 MIRROR = "mirror.gcr.io/library"
@@ -702,6 +704,17 @@ def n3(t: Lab):
     return "ping-ok" in r.stdout, f"gateway {gw}: {trim(out(r), 120)}"
 
 
+def route(dest: str) -> ipaddress.IPv4Network:
+    """A destination as netstat -rn prints it, short: `172.16/12`, `192.168.8` (a /24)."""
+    addr, _, bits = dest.partition("/")
+    parts = addr.split(".")
+    if not 1 <= len(parts) <= 4 or not all(x.isdigit() for x in parts):
+        raise ValueError(dest)
+
+    prefix = int(bits) if bits else 8 * len(parts)
+    return ipaddress.ip_network(".".join(parts + ["0"] * (4 - len(parts))) + f"/{prefix}", False)
+
+
 @case("N5", "Docker's subnets against the Mac's routes", "guard")
 def n5(t: Lab):
     t.d("network", "create", "lc-n5")
@@ -711,7 +724,7 @@ def n5(t: Lab):
     for x in run("netstat", "-rn", "-f", "inet").stdout.splitlines():
         dest = x.split()[0] if x.split() else ""
         try:
-            r = ipaddress.ip_network(dest if "/" in dest else f"{dest}/32", strict=False)
+            r = route(dest)
         except ValueError:
             continue
 
@@ -754,7 +767,7 @@ def d3(t: Lab):
     mac = sorted(
         set(re.findall(r"search domain\[\d+\]\s*:\s*(\S+)", run("scutil", "--dns").stdout))
     )
-    r = t.docker("run", "--rm", ALPINE, "cat", "/etc/resolv.conf")
+    r = t.d("run", "--rm", ALPINE, "cat", "/etc/resolv.conf")
     vm = sorted({y for x in r.stdout.splitlines() if x.startswith("search") for y in x.split()[1:]})
     return set(mac) <= set(vm), f"the Mac's: {mac or 'none'}; a container's: {vm or 'none'}"
 
@@ -806,7 +819,7 @@ def f1(t: Lab):
     tmp.mkdir(exist_ok=True)
     (tmp / "a").write_text("hi\n")
     a = t.docker("run", "--rm", "-v", f"{tmp}:/d", ALPINE, "ls", "/d")
-    var = Path(run("mktemp", "-d").stdout.strip())
+    var = Path(tempfile.mkdtemp())
     (var / "a").write_text("hi\n")
     b = t.docker("run", "--rm", "-v", f"{var}:/d", ALPINE, "cat", "/d/a")
     shutil.rmtree(tmp)
@@ -931,20 +944,27 @@ def f6(t: Lab):
     got = r.stdout.split()
     # A git branch switch: files of the same size whose content changes.
     git = ["git", "-C", str(d), "-c", "user.email=x@y", "-c", "user.name=x"]
-    run(*git, "init", "-q", "-b", "one")
+    git += ["-c", "commit.gpgsign=false"]
+
+    def g(*args: str):
+        r = run(*git, *args)
+        if r.returncode != 0:
+            raise Broken(f"git {args[0]}: {trim(out(r))}")
+
+    g("init", "-q", "-b", "one")
     for i in range(20):
         (d / f"g{i}").write_text(f"one-{i:04}\n")
 
-    run(*git, "add", "-A")
-    run(*git, "commit", "-qm", "one")
-    run(*git, "checkout", "-qb", "two")
+    g("add", "-A")
+    g("commit", "-qm", "one")
+    g("checkout", "-qb", "two")
     for i in range(20):
         (d / f"g{i}").write_text(f"two-{i:04}\n")
 
-    run(*git, "commit", "-qam", "two")
+    g("commit", "-qam", "two")
     t.d("exec", "lc-f6", "sh", "-c", "cat /w/g*")  # cached as branch two
     for branch in ["one", "two"] * 5 + ["one"]:
-        run(*git, "checkout", "-q", branch)
+        g("checkout", "-q", branch)
 
     mac = run("sh", "-c", f"cd {d} && cat g*").stdout
     vm = t.d("exec", "lc-f6", "sh", "-c", "cat /w/g*").stdout
@@ -1211,12 +1231,23 @@ def s6(t: Lab):
     cfg = t.root / "docker-s6"
     cfg.mkdir(exist_ok=True)
     (cfg / "config.json").write_text('{"credsStore": "desktop"}\n')
-    path = [
+    # PATH without the helper's folders, and docker and lodka, which may be in one of them.
+    tools = t.root / "bin-s6"
+    tools.mkdir(exist_ok=True)
+    for x in ("docker", LODKA):
+        found = shutil.which(x)
+        if found and not (tools / Path(found).name).exists():
+            (tools / Path(found).name).symlink_to(os.path.realpath(found))
+
+    path = [str(tools)] + [
         x
         for x in os.environ["PATH"].split(":")
         if not (Path(x) / "docker-credential-desktop").exists()
     ]
     env = {**os.environ, "DOCKER_CONFIG": str(cfg), "PATH": ":".join(path)}
+    if shutil.which("docker-credential-desktop", path=env["PATH"]):
+        raise Broken("docker-credential-desktop stayed on the PATH")
+
     st = t.lodka("start", env=env)
     pull = run("docker", "pull", "-q", HELLO, env=env)
     warned = "credential" in out(st) or "credsStore" in out(st)
