@@ -36,6 +36,23 @@ jobs:
       - run: make check
       - run: make test
 
+  # The guest's kernel, cached by its inputs; on a hit it only looks the cache up. It runs on every
+  # push to main, so a changed kernel is built once into main's cache, which images below, PRs and
+  # releases restore; a PR's own cache no other run sees. A PR that changes the kernel builds it too.
+  kernel:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - id: kernel
+        uses: actions/cache@v6
+        with:
+          key: kernel-${{ hashFiles('guest/kernel.config', 'guest/patches/**', 'scripts/build-guest.sh') }}
+          path: guest/out/Image
+          lookup-only: true
+
+      - if: steps.kernel.outputs.cache-hit != 'true'
+        run: make kernel
+
   # The guest's kernel and root file system, built in a container: macOS runners have no Docker.
   # Only for what rust-build builds below: a release PR or commit, or a manual run.
   images:
