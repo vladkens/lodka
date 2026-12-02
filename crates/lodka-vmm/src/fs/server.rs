@@ -484,9 +484,13 @@ impl Server {
       // is another. One under a folder moved away leads nowhere, or to another file.
       self.nodes.lock().unwrap().move_paths(&[(path, None)], since);
       let Some(parent) = parent else { return Vec::new() };
-      let namelen = name.len() as u32;
-      let x = abi::NotifyDeleteOut { parent, child: 0, namelen, padding: is_dir };
-      return vec![note(abi::NOTIFY_DELETE, &[abi::bytes(&x), name, &[0]])];
+      let deleted = |name: &[u8]| {
+        let namelen = name.len() as u32;
+        let x = abi::NotifyDeleteOut { parent, child: 0, namelen, padding: is_dir };
+        note(abi::NOTIFY_DELETE, &[abi::bytes(&x), name, &[0]])
+      };
+
+      return spellings(name).iter().map(|x| deleted(x)).collect();
     };
 
     let mut out = Vec::new();
@@ -505,9 +509,12 @@ impl Server {
     }
 
     let Some(parent) = parent else { return out };
+    let names = spellings(name);
     let mut entry = |flags| {
-      let x = abi::NotifyInvalEntryOut { parent, namelen: name.len() as u32, flags };
-      out.push(note(abi::NOTIFY_INVAL_ENTRY, &[abi::bytes(&x), name, &[0]]));
+      for name in &names {
+        let x = abi::NotifyInvalEntryOut { parent, namelen: name.len() as u32, flags };
+        out.push(note(abi::NOTIFY_INVAL_ENTRY, &[abi::bytes(&x), name, &[0]]));
+      }
     };
 
     // FSEvents keeps a file's Created flag on its later events: a name is news once, as the
@@ -701,13 +708,13 @@ impl Server {
         let (name, _) = name(r.args, 0)?;
         let flag = if r.h.opcode == abi::RMDIR { libc::AT_REMOVEDIR } else { 0 };
         let dir = self.dir(id)?;
-        self.may_remove(id, &dir, name)?;
+        let name = self.may_remove(id, &dir, name)?;
         // SAFETY: as for MKDIR.
         if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flag) } != 0 {
           return Err(os());
         }
 
-        self.removed(id, name);
+        self.removed(id, &name);
         Ok(Out::Bytes(Vec::new()))
       }
       abi::RENAME => {
@@ -1597,9 +1604,9 @@ impl Server {
   }
 
   /// Whether the guest may remove or move `name` from the directory node `parent`, open as
-  /// `dir`: ENOENT for a name it can't see, EROFS for what is read-only, EBUSY for a name a rule
-  /// holds.
-  fn may_remove(&self, parent: u64, dir: &OwnedFd, name: &CStr) -> Result<(), i32> {
+  /// `dir`, and the name to do it by: ENOENT for a name it can't see, EROFS for what is
+  /// read-only, EBUSY for a name a rule holds.
+  fn may_remove(&self, parent: u64, dir: &OwnedFd, name: &CStr) -> Result<CString, i32> {
     let p = self.writable(parent)?.place;
     let place = self.rules.child(p, name.to_bytes());
     match place.class {
@@ -1609,10 +1616,18 @@ impl Server {
       Class::Rw => {}
     }
 
-    // Byte for byte, as a lookup: another spelling may find a file its own name hides.
-    match other_spelling(dir.as_raw_fd(), name) {
-      Some(_) => Err(ENOENT),
-      None => Ok(()),
+    self.stored(p, dir, name).ok_or(ENOENT)
+  }
+
+  /// The name the volume keeps for the guest's `name` in `dir`, a folder at `parent`: `name`
+  /// where there's no file; None for another case, as a lookup finds none. Another
+  /// normalization is the volume's own (`spelled`), which exFAT removes by alone.
+  fn stored(&self, parent: Place, dir: &OwnedFd, name: &CStr) -> Option<CString> {
+    match mac::stat_at(dir.as_raw_fd(), name) {
+      Ok((x, _)) if x == name.to_bytes() => Some(name.to_owned()),
+      Ok((x, _)) if self.spelled(parent, &x, name.to_bytes()) => CString::new(x).ok(),
+      Ok(_) => None,
+      Err(_) => Some(name.to_owned()),
     }
   }
 
@@ -1974,21 +1989,29 @@ impl Server {
       return Err(EINVAL);
     }
 
-    self.may_remove(from, &a, old)?;
+    let old = self.may_remove(from, &a, old)?;
     self.may_make(to, new, true)?;
     // An exchange moves the new name's file too.
     if flags & 2 != 0 {
       self.may_remove(to, &b, new)?;
-      self.may_make(from, old, true)?;
+      self.may_make(from, &old, true)?;
     }
 
-    // Another spelling of the new name would be replaced, unless it is the file renamed: a
-    // change of case.
-    if let Some(st) = other_spelling(b.as_raw_fd(), new)
-      && mac::stat_at(a.as_raw_fd(), old).map_or(true, |(_, x)| (x.dev, x.ino) != (st.dev, st.ino))
-    {
-      return Err(EEXIST);
-    }
+    // The new name in another normalization is the volume's name for it. In another case it
+    // would replace another file, unless it is the file renamed: a change of case.
+    let place = self.node(to)?.place;
+    let new = match mac::stat_at(b.as_raw_fd(), new) {
+      Ok((x, _)) if self.spelled(place, &x, new.to_bytes()) => {
+        CString::new(x).map_err(|_| EINVAL)?
+      }
+      Ok((_, st))
+        if mac::stat_at(a.as_raw_fd(), &old)
+          .map_or(true, |(_, x)| (x.dev, x.ino) != (st.dev, st.ino)) =>
+      {
+        return Err(EEXIST);
+      }
+      _ => new.to_owned(),
+    };
 
     // SAFETY: NUL-terminated names in open directories.
     if unsafe { libc::renameatx_np(a.as_raw_fd(), old.as_ptr(), b.as_raw_fd(), new.as_ptr(), f) }
@@ -1997,7 +2020,7 @@ impl Server {
       return Err(os());
     }
 
-    self.renamed((from, old), (to, new), flags & 2 != 0);
+    self.renamed((from, &old), (to, &new), flags & 2 != 0);
     Ok(Out::Bytes(Vec::new()))
   }
 
@@ -2268,13 +2291,18 @@ fn inval_inode(ino: u64, off: i64) -> Vec<u8> {
   note(abi::NOTIFY_INVAL_INODE, &[abi::bytes(&x)])
 }
 
-/// The file `name` finds in `dir` when it is stored under another spelling: a case- or
-/// normalization-insensitive volume would open or replace it for `name`.
-fn other_spelling(dir: RawFd, name: &CStr) -> Option<Stat> {
-  match mac::stat_at(dir, name) {
-    Ok((stored, st)) if stored != name.to_bytes() => Some(st),
-    _ => None,
+/// `name` and its other normalizations, by each of which the guest finds the file.
+fn spellings(name: &[u8]) -> Vec<Vec<u8>> {
+  let mut out = vec![name.to_vec()];
+  if !name.is_ascii() {
+    for x in [mac::composed(name), mac::decomposed(name)] {
+      if !out.contains(&x) {
+        out.push(x);
+      }
+    }
   }
+
+  out
 }
 
 /// Whether the volume of `st`, found at `path`, finds no path by inode: `fsgetpath` can't there
@@ -3056,6 +3084,25 @@ mod tests {
     let n = t.s.changed(&path("f"), 0x200);
     assert_eq!(code(&n[0]).unwrap().0, abi::NOTIFY_DELETE);
     assert_eq!(code(&t.s.changed(&path("f"), 0x1)[0]).unwrap(), (abi::NOTIFY_INC_EPOCH, 16, 0));
+  }
+
+  /// The guest finds a name in either normalization: the Mac's change of it reaches both, as
+  /// the guest may have looked it up, or found it missing, by either.
+  #[test]
+  fn mac_changes_reach_names_in_any_normalization() {
+    let t = T::new("changed-spelling");
+    let path = t.mac_path("e\u{301}");
+    let names = |n: &[Vec<u8>], code: i32, at: usize| -> Vec<String> {
+      let n = n.iter().filter(|x| abi::read::<abi::OutHeader>(x).unwrap().error == code);
+      n.map(|x| String::from_utf8(x[at..x.len() - 1].to_vec()).unwrap()).collect()
+    };
+
+    std::fs::write(t.dir.join("e\u{301}"), b"").unwrap();
+    let n = t.s.changed(&path, 0x100);
+    assert_eq!(names(&n, abi::NOTIFY_INVAL_ENTRY, 32), ["e\u{301}", "\u{e9}"]);
+    std::fs::remove_file(t.dir.join("e\u{301}")).unwrap();
+    let n = t.s.changed(&path, 0x200);
+    assert_eq!(names(&n, abi::NOTIFY_DELETE, 40), ["e\u{301}", "\u{e9}"]);
   }
 
   #[test]
@@ -4455,7 +4502,17 @@ mod tests {
     let txt = create(t, e, "\u{e9}.txt", b"new");
     assert_eq!(t.lookup(e, "e\u{301}.txt").unwrap().nodeid, txt);
     assert_eq!(read(t, txt).unwrap(), b"new");
-    std::fs::remove_dir_all(t.dir.join("e\u{301}")).unwrap();
+
+    // Saved over, then removed, by the guest's spelling.
+    let saved = create(t, e, "tmp", b"saved");
+    assert_eq!(t.rename(e, "tmp", e, "\u{e9}.txt"), 0);
+    assert_eq!(t.lookup(e, "\u{e9}.txt").unwrap().nodeid, saved);
+    assert_eq!(std::fs::read(t.dir.join("e\u{301}/e\u{301}.txt")).unwrap(), b"saved");
+    assert_eq!(t.list(e).len(), 2);
+    assert_eq!(t.call(abi::UNLINK, e, &z("\u{e9}.txt"), 0).0, 0);
+    assert_eq!(t.call(abi::RMDIR, e, &z("\u{e9}"), 0).0, 0);
+    assert_eq!(t.call(abi::RMDIR, abi::ROOT_ID, &z("\u{e9}"), 0).0, 0);
+    assert_eq!(t.list(abi::ROOT_ID), ["a.txt", "sub"]);
   }
 
   /// On APFS each node is found by its inode, as fast as before: no paths kept.

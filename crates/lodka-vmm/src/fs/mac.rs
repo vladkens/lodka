@@ -448,17 +448,26 @@ unsafe extern "C" {
 /// does, and decomposed (NFD). exFAT folds most scripts' case, FAT only Latin's (M2), so two
 /// names folded alike may be two files there. Not UTF-8, it is folded in ASCII alone.
 pub fn fold(path: &[u8]) -> Vec<u8> {
-  unicode(path, true)
+  unicode(path, true, NFD)
 }
 
 /// `name` decomposed (NFD), as HFS+, exFAT and FAT keep a name whatever spelling it was made by.
 pub fn decomposed(name: &[u8]) -> Vec<u8> {
-  unicode(name, false)
+  unicode(name, false, NFD)
 }
 
-/// `s` decomposed, and case-folded with `fold`.
-fn unicode(s: &[u8], fold: bool) -> Vec<u8> {
-  // kCFStringEncodingUTF8, kCFCompareCaseInsensitive, kCFStringNormalizationFormD.
+/// `name` composed (NFC), as Linux spells names.
+pub fn composed(name: &[u8]) -> Vec<u8> {
+  unicode(name, false, NFC)
+}
+
+/// kCFStringNormalizationFormD and FormC.
+const NFD: isize = 0;
+const NFC: isize = 2;
+
+/// `s` normalized to `form`, and case-folded with `fold`.
+fn unicode(s: &[u8], fold: bool, form: isize) -> Vec<u8> {
+  // kCFStringEncodingUTF8; kCFCompareCaseInsensitive below.
   const UTF8: u32 = 0x0800_0100;
 
   let ascii = || if fold { s.to_ascii_lowercase() } else { s.to_vec() };
@@ -479,7 +488,7 @@ fn unicode(s: &[u8], fold: bool) -> Vec<u8> {
       CFStringFold(m, 1, null());
     }
 
-    CFStringNormalize(m, 0);
+    CFStringNormalize(m, form);
     let range = || CfRange { location: 0, length: CFStringGetLength(m) };
     let mut used = 0;
     CFStringGetBytes(m, range(), UTF8, 0, 0, null_mut(), 0, &mut used);
