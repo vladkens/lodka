@@ -13,11 +13,13 @@ The vsock device takes the connections waiting for the guest in one batch, and t
 
 - [x] 1. Keep the gone client, skip only a stream that fails to set up; a unit test with a gone client that left a request before a live one.
 - [x] 2. The pause on Docker's socket after a failed `accept`.
-- [ ] 3. On M2: a burst on a forwarded port while clients connect to Docker's socket and close at once, #28's build against the branch.
+- [x] 3. On M2: a burst on a forwarded port while clients connect to Docker's socket and close at once, #28's build against the branch.
 
 ## Checks
 
 - `make check`, `make test`; the new test fails on main with EINVAL.
-- On M2: ab at 200 on a forwarded port, three rounds, with a connect-and-close loop on Docker's socket; refusals in `lodka.log` and ab's failures, main against the branch.
+- On M2, #28's build against the branch: ab at 200 on a forwarded port (20 000 requests) alone, then beside 50 connect-and-close a second on Docker's socket, then alone after 10 s of them as fast as they go; ab's failures, refusals in `lodka.log`, open files of `lodka _vm`.
 
 ## Result
+
+On M2, #28's build: ab alone 0 failed; beside 50 connect-and-close a second 250 of 20 000 failed, logged as refused by the guest; after the storm, alone again, 325 failed, and the log had 377 241 lines of `vsock: Invalid argument`. The branch: 0 failed in all three, nothing logged, `lodka _vm` at 66 open files throughout. Passing on the gone clients that left nothing, as the branch first did, took `lodka _vm` to 92 000 open files in the storm and ab failed for a minute after it. Reviewed by a separate model (Fable 5.2): its finding that a gone client's request was lost is the first decision.
