@@ -1,0 +1,219 @@
+arm64: x86's memory ordering per thread for Rosetta (PR_SET_MEM_MODEL)
+
+Apple silicon can run a thread with x86's memory ordering, total store ordering: bit 1 of the
+implementation-defined ACTLR_EL1, which bit 9 of AIDR_EL1 advertises. Rosetta for Linux asks
+for it on its threads with prctl(0x4d4d444c, 1); a kernel that answers EINVAL leaves translated
+x86 code on ARM's weaker ordering, where a multithreaded program may see stores out of order,
+silently. The setting is a thread's: fork and clone inherit it, exec resets it, and the register
+is written only when the next thread wants another ordering than the CPU runs with, so native
+threads pay nothing (the whole VM in TSO cost memcpy a quarter of its bandwidth, as lighter
+measured). At boot the bit is written and read back before it is trusted: a hypervisor may
+advertise it and drop the write.
+After Apple's patch for Linux 6.10 (RosettaPatch.zip, MIT,
+https://developer.apple.com/documentation/virtualization/accelerating-the-performance-of-rosetta)
+and lighter's port of it (guest/kernel/patches/0023-apple-tso-per-thread.patch,
+https://github.com/fieldwork-ai/lighter).
+diff --git a/arch/arm64/include/asm/processor.h b/arch/arm64/include/asm/processor.h
+index ba0517d80..f047e5af2 100644
+--- a/arch/arm64/include/asm/processor.h
++++ b/arch/arm64/include/asm/processor.h
+@@ -184,6 +184,8 @@ struct thread_struct {
+ 	u64			mte_ctrl;
+ #endif
+ 	u64			sctlr_user;
++	/* PR_SET_MEM_MODEL: x86's memory ordering, Apple silicon's TSO */
++	unsigned int		tso;
+ 	u64			svcr;
+ 	u64			tpidr2_el0;
+ 	u64			por_el0;
+diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
+index b3cde5f60..c40907fb8 100644
+--- a/arch/arm64/kernel/process.c
++++ b/arch/arm64/kernel/process.c
+@@ -42,11 +42,13 @@
+ #include <linux/thread_info.h>
+ #include <linux/prctl.h>
+ #include <linux/stacktrace.h>
++#include <linux/mem_model.h>
+ 
+ #include <asm/alternative.h>
+ #include <asm/arch_timer.h>
+ #include <asm/compat.h>
+ #include <asm/cpufeature.h>
++#include <asm/cputype.h>
+ #include <asm/cacheflush.h>
+ #include <asm/exec.h>
+ #include <asm/fpsimd.h>
+@@ -339,8 +341,95 @@ static int copy_thread_gcs(struct task_struct *p,
+ 
+ #endif
+ 
++/*
++ * x86's memory ordering (total store ordering) per thread on Apple silicon:
++ * ACTLR_EL1 bit 1, which AIDR_EL1 bit 9 advertises. Rosetta asks for it with
++ * PR_SET_MEM_MODEL; other threads keep ARM's ordering and pay nothing for it.
++ * The register is written only when the next thread wants another ordering
++ * than this CPU runs with.
++ */
++#define ACTLR_EL1_TSOEN		BIT(1)
++#define AIDR_EL1_TSO		BIT(9)
++
++static bool tso_ok __ro_after_init;
++static u64 actlr_rest __ro_after_init;
++/* What this CPU runs with: 0 not written yet, 1 ARM's ordering, 2 TSO. */
++static DEFINE_PER_CPU(unsigned int, tso_now);
++
++static void tso_set(unsigned int tso)
++{
++	write_sysreg(actlr_rest | (tso ? ACTLR_EL1_TSOEN : 0), actlr_el1);
++	isb();
++	__this_cpu_write(tso_now, tso + 1);
++}
++
++static void tso_thread_switch(struct task_struct *next)
++{
++	if (tso_ok && __this_cpu_read(tso_now) != next->thread.tso + 1)
++		tso_set(next->thread.tso);
++}
++
++/*
++ * The bit is written and read back before it is trusted: a hypervisor may
++ * advertise it and drop the write, and x86 code would then run with ARM's
++ * ordering without a word.
++ */
++static int __init tso_init(void)
++{
++	u64 actlr;
++
++	if (read_cpuid_implementor() != ARM_CPU_IMP_APPLE)
++		return 0;
++
++	if (!(read_sysreg_s(SYS_AIDR_EL1) & AIDR_EL1_TSO)) {
++		pr_info("TSO: not advertised\n");
++		return 0;
++	}
++
++	actlr = read_sysreg(actlr_el1);
++	write_sysreg(actlr ^ ACTLR_EL1_TSOEN, actlr_el1);
++	isb();
++	if ((read_sysreg(actlr_el1) ^ actlr) != ACTLR_EL1_TSOEN) {
++		write_sysreg(actlr, actlr_el1);
++		isb();
++		pr_info("TSO: advertised, but ACTLR_EL1 doesn't take it\n");
++		return 0;
++	}
++
++	actlr_rest = actlr & ~ACTLR_EL1_TSOEN;
++	tso_ok = true;
++	preempt_disable();
++	tso_set(0);
++	preempt_enable();
++	pr_info("TSO: per thread (PR_SET_MEM_MODEL)\n");
++	return 0;
++}
++early_initcall(tso_init);
++
++int arch_set_mem_model(struct task_struct *t, unsigned long model)
++{
++	if (!tso_ok)
++		return model == PR_SET_MEM_MODEL_DEFAULT ? 0 : -EINVAL;
++
++	if (model > PR_SET_MEM_MODEL_TSO)
++		return -EINVAL;
++
++	t->thread.tso = model;
++	preempt_disable();
++	tso_set(model);
++	preempt_enable();
++	return 0;
++}
++
+ void flush_thread(void)
+ {
++	if (current->thread.tso) {
++		current->thread.tso = 0;
++		preempt_disable();
++		tso_set(0);
++		preempt_enable();
++	}
++
+ 	fpsimd_flush_thread();
+ 	tls_thread_flush();
+ 	flush_ptrace_hw_breakpoint(current);
+@@ -771,6 +860,7 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	ptrauth_thread_switch_user(next);
+ 	permission_overlay_switch(next);
+ 	gcs_thread_switch(next);
++	tso_thread_switch(next);
+ 
+ 	/*
+ 	 * Complete any pending TLB or cache maintenance on this CPU in case the
+diff --git a/include/linux/mem_model.h b/include/linux/mem_model.h
+new file mode 100644
+index 000000000..787567615
+--- /dev/null
++++ b/include/linux/mem_model.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_MEM_MODEL_H
++#define _LINUX_MEM_MODEL_H
++
++struct task_struct;
++
++/* PR_SET_MEM_MODEL for a thread; -EINVAL where the CPU has one memory ordering only. */
++int arch_set_mem_model(struct task_struct *t, unsigned long model);
++
++#endif
+diff --git a/include/uapi/linux/prctl.h b/include/uapi/linux/prctl.h
+index 51c4e8c82..d3812b8f4 100644
+--- a/include/uapi/linux/prctl.h
++++ b/include/uapi/linux/prctl.h
+@@ -386,4 +386,12 @@ struct prctl_mm_map {
+ # define PR_FUTEX_HASH_SET_SLOTS	1
+ # define PR_FUTEX_HASH_GET_SLOTS	2
+ 
++/*
++ * The calling thread's memory ordering, on a CPU that has another than its own: x86's on Apple
++ * silicon (TSO). Reset by exec. The numbers Rosetta for Linux asks for.
++ */
++#define PR_SET_MEM_MODEL		0x4d4d444c
++# define PR_SET_MEM_MODEL_DEFAULT	0
++# define PR_SET_MEM_MODEL_TSO		1
++
+ #endif /* _LINUX_PRCTL_H */
+diff --git a/kernel/sys.c b/kernel/sys.c
+index bc89bd133..c87fbcce6 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -67,6 +67,7 @@
+ #include <linux/cred.h>
+ 
+ #include <linux/nospec.h>
++#include <linux/mem_model.h>
+ 
+ #include <linux/kmsg_dump.h>
+ /* Move somewhere else to avoid recompiling? */
+@@ -2365,6 +2366,11 @@ static int propagate_has_child_subreaper(struct task_struct *p, void *data)
+ 	return 1;
+ }
+ 
++int __weak arch_set_mem_model(struct task_struct *t, unsigned long model)
++{
++	return -EINVAL;
++}
++
+ int __weak arch_prctl_spec_ctrl_get(struct task_struct *t, unsigned long which)
+ {
+ 	return -EINVAL;
+@@ -2814,6 +2820,11 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
+ 	case PR_SET_VMA:
+ 		error = prctl_set_vma(arg2, arg3, arg4, arg5);
+ 		break;
++	case PR_SET_MEM_MODEL:
++		if (arg3 || arg4 || arg5)
++			return -EINVAL;
++		error = arch_set_mem_model(me, arg2);
++		break;
+ 	case PR_GET_AUXV:
+ 		if (arg4 || arg5)
+ 			return -EINVAL;
