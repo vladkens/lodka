@@ -145,6 +145,7 @@ pub fn serve() -> io::Result<()> {
   })?;
   watch_signals(signals, ctl, m.stopper())?;
 
+  // The disk is closed when run returns: its flock is gone before the VM's lock, dropped last.
   let stop = m.run()?;
   dirs::clear_state();
 

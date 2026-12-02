@@ -7,6 +7,7 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::hv;
@@ -269,6 +270,8 @@ impl Irq {
 pub struct Wake {
   r: OwnedFd,
   w: OwnedFd,
+  /// Set by `stop`: the worker waiting on it ends.
+  stopped: AtomicBool,
 }
 
 impl Wake {
@@ -286,8 +289,15 @@ impl Wake {
       }
 
       use std::os::fd::FromRawFd;
-      Ok(Wake { r: OwnedFd::from_raw_fd(fds[0]), w: OwnedFd::from_raw_fd(fds[1]) })
+      let (r, w) = (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]));
+      Ok(Wake { r, w, stopped: AtomicBool::new(false) })
     }
+  }
+
+  /// Ends the `worker` waiting on it, after what it serves now: its thread's handle joins then.
+  pub fn stop(&self) {
+    self.stopped.store(true, Ordering::Release);
+    self.wake();
   }
 
   pub fn wake(&self) {
@@ -316,18 +326,23 @@ impl Wake {
   }
 }
 
-/// Runs `serve` on a thread of its own each time `wake` fires, for as long as the process runs.
+/// Runs `serve` on a thread of its own each time `wake` fires, until `wake` is stopped; the
+/// thread's handle joins it then, and the device lets it run as long as the process otherwise.
 /// An error is logged and the thread waits for the next wake.
 pub fn worker(
   name: &str,
   wake: Arc<Wake>,
   mut serve: impl FnMut() -> io::Result<()> + Send + 'static,
-) -> io::Result<()> {
+) -> io::Result<JoinHandle<()>> {
   let label = name.to_string();
   let run = move || {
     let mut errors = 0u64;
     loop {
       wake.wait(None);
+      if wake.stopped.load(Ordering::Acquire) {
+        return;
+      }
+
       // A queue the guest broke fails on each notify: the log gets the 1st, 2nd, 4th error...
       if let Err(e) = serve() {
         errors += 1;
@@ -338,8 +353,7 @@ pub fn worker(
     }
   };
 
-  std::thread::Builder::new().name(name.into()).spawn(run)?;
-  Ok(())
+  std::thread::Builder::new().name(name.into()).spawn(run)
 }
 
 // MARK: Transport

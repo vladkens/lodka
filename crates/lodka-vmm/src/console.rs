@@ -63,7 +63,8 @@ impl Device for Console {
       }
 
       Ok(())
-    })
+    })?;
+    Ok(())
   }
 
   fn notify(&mut self, queue: u16) {
@@ -105,7 +106,8 @@ impl Device for Rng {
       }
 
       Ok(())
-    })
+    })?;
+    Ok(())
   }
 
   fn notify(&mut self, _queue: u16) {

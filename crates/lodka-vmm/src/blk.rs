@@ -10,6 +10,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use crate::mem::Mem;
 use crate::virtio::{Chain, Device, Irq, Queue, Wake, worker};
@@ -45,6 +46,8 @@ pub struct Blk {
   disk: Arc<Disk>,
   /// One per queue.
   wakes: Vec<Arc<Wake>>,
+  /// The queues' threads, once the driver started them.
+  threads: Vec<JoinHandle<()>>,
 }
 
 /// What every queue's thread serves.
@@ -61,7 +64,22 @@ impl Blk {
     let size = file.metadata()?.len() / SECTOR * SECTOR;
     let disk = Arc::new(Disk { file, ro, size, id: id.to_string() });
     let wakes = (0..queues.max(1)).map(|_| Wake::new().map(Arc::new)).collect::<io::Result<_>>()?;
-    Ok(Blk { disk, wakes })
+    Ok(Blk { disk, wakes, threads: Vec::new() })
+  }
+}
+
+/// A machine that stopped drops its devices: the queues' threads end, and the disk's file closes
+/// with the last of them. Only then is the disk free for the next VM: a flock lasts as long as
+/// the file is open.
+impl Drop for Blk {
+  fn drop(&mut self) {
+    for x in &self.wakes {
+      x.stop();
+    }
+
+    for x in self.threads.drain(..) {
+      let _ = x.join();
+    }
   }
 }
 
@@ -98,7 +116,7 @@ impl Device for Blk {
   fn activate(&mut self, mem: Arc<Mem>, queues: Vec<Queue>, irq: Irq) -> io::Result<()> {
     for (i, mut q) in queues.into_iter().enumerate() {
       let (mem, irq, disk) = (mem.clone(), irq.clone(), self.disk.clone());
-      worker(&format!("blk-{}-{i}", disk.id), self.wakes[i].clone(), move || {
+      let t = worker(&format!("blk-{}-{i}", disk.id), self.wakes[i].clone(), move || {
         let used = drain(&mut q, &mem, &disk)?;
         if used && q.wants_irq(&mem) {
           irq.used();
@@ -106,6 +124,7 @@ impl Device for Blk {
 
         Ok(())
       })?;
+      self.threads.push(t);
     }
 
     Ok(())
@@ -348,5 +367,26 @@ mod tests {
     zero(&file, 1024, 1024, true).unwrap();
 
     assert!(zeroed(&bytes(&file), 1024, 2048));
+  }
+
+  #[test]
+  fn a_dropped_device_frees_its_disk() {
+    let path = std::env::temp_dir().join(format!("lodka-blk-lock-{}", std::process::id()));
+    let open = || File::options().read(true).write(true).create(true).truncate(false).open(&path);
+    // SAFETY: flock on an open file.
+    let lock = |f: &File| unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    let file = open().unwrap();
+    file.set_len(1 << 20).unwrap();
+    assert!(lock(&file));
+
+    let mut blk = Blk::new(file, false, "lock", 2).unwrap();
+    let mem = Arc::new(Mem::new(0x4000_0000, 0x10000).unwrap());
+    let irq = Irq::new(0, Arc::new(|| {}));
+    blk.activate(mem, vec![Queue::default(); 2], irq).unwrap();
+    assert!(!lock(&open().unwrap()));
+
+    drop(blk);
+    assert!(lock(&open().unwrap()));
+    std::fs::remove_file(&path).unwrap();
   }
 }

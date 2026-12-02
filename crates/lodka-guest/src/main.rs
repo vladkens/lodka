@@ -26,6 +26,8 @@ const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 pub static STOPPING: AtomicBool = AtomicBool::new(false);
 /// How long containers get to stop when the VM powers off; lodka waits a bit longer.
 const STOP_WAIT: Duration = Duration::from_secs(12);
+/// How long the processes killed then get to end and close their files.
+const KILL_WAIT: Duration = Duration::from_secs(2);
 
 macro_rules! log {
   ($($arg:tt)*) => { eprintln!("lodka-guest: {}", format!($($arg)*)) };
@@ -376,10 +378,43 @@ pub fn shutdown(restart: bool) -> ! {
 
   // SAFETY: as above.
   unsafe { libc::kill(-1, libc::SIGKILL) };
-  thread::sleep(Duration::from_millis(50));
-  if let Err(e) = sys::umount("/var/lib") {
-    log!("{e}");
+  let t1 = Instant::now();
+  while t1.elapsed() < KILL_WAIT && !sys::others().is_empty() {
+    thread::sleep(Duration::from_millis(10));
   }
 
+  unmount_data();
   sys::poweroff(restart)
+}
+
+/// Closes the data disk's journal, so the next boot replays none: unmounts the disk's other
+/// mounts (Docker's root, bound onto itself, and /root) and what is below them, makes it
+/// read-only, which closes the journal even if a mount stays, then unmounts /var/lib.
+fn unmount_data() {
+  let dev = match fs::metadata("/var/lib") {
+    Ok(x) => format!("{}:{}", libc::major(x.dev()), libc::minor(x.dev())),
+    Err(e) => {
+      log!("/var/lib: {e}");
+      return;
+    }
+  };
+
+  // Rounds until one unmounts nothing: a mount on top of another hides the ones below it.
+  let info = fs::read("/proc/self/mountinfo").unwrap_or_default();
+  let mut left = sys::mounts_of(&String::from_utf8_lossy(&info), &dev, "/var/lib");
+  while !left.is_empty() {
+    let mut errors = Vec::new();
+    let before = left.len();
+    left.retain(|x| sys::umount(x).map_err(|e| errors.push(e)).is_err());
+    if left.len() == before {
+      errors.iter().for_each(|e| log!("{e}"));
+      break;
+    }
+  }
+
+  for x in [sys::remount_ro("/var/lib"), sys::umount("/var/lib")] {
+    if let Err(e) = x {
+      log!("{e}");
+    }
+  }
 }
