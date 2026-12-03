@@ -385,10 +385,13 @@ impl Server {
   /// Serves `root`, of which `rules` tell what the guest may see and change.
   pub fn new(root: &Path, rules: Rules) -> io::Result<Server> {
     // Opened with no symlink on the way, as every node is.
-    let root = CString::new(root.canonicalize()?.into_os_string().into_vec())?;
+    let path = CString::new(root.canonicalize()?.into_os_string().into_vec())?;
     // `open` gives Linux's errno, for the guest; errno is still macOS's.
     let fd =
-      open(&root, libc::O_RDONLY | libc::O_DIRECTORY).map_err(|_| io::Error::last_os_error())?;
+      open(&path, libc::O_RDONLY | libc::O_DIRECTORY).map_err(|_| io::Error::last_os_error())?;
+    // As the Mac spells it for a descriptor or an inode, as their paths are matched to it byte
+    // for byte: `canonicalize` keeps `/System/Volumes/Data` where those give `/private/tmp`.
+    let root = mac::fd_path(fd.as_raw_fd()).unwrap_or(path);
     let st = mac::fstat(fd.as_raw_fd())?;
     let place = rules.root();
     let (dev, ino) = (st.dev, st.ino);
@@ -4426,6 +4429,36 @@ mod tests {
       assert_eq!(t.call(abi::WRITE, f, &args, 16).0, -EROFS, "{removed}");
       assert_eq!(std::fs::read(t.dir.join("ro/f")).unwrap(), b"secret");
     }
+  }
+
+  /// A share given by another path to it than the Mac gives its files (`/System/Volumes/Data`
+  /// before `/private/var`): a file the guest has open, moved where it is read-only, is so.
+  #[test]
+  fn shares_are_spelled_as_the_mac_spells_their_files() {
+    let data = Path::new("/System/Volumes/Data");
+    let tmp = std::env::temp_dir().canonicalize().unwrap();
+    let base = data.join(tmp.strip_prefix("/").unwrap());
+    if !base.is_dir() {
+      return; // not on the system's volume
+    }
+
+    let mut rules = Rules::new(false);
+    rules.add(Path::new("ro"), true);
+    let mut t = T::on(&base, "spelled-root", &["ro/", "rw/f"], rules);
+    assert!(t.s.root().to_bytes().starts_with(tmp.as_os_str().as_bytes()));
+    t.s.watched();
+    t.s.found_by_path();
+    let rw = t.lookup(abi::ROOT_ID, "rw").unwrap().nodeid;
+    let f = t.lookup(rw, "f").unwrap().nodeid;
+    let fh = t.open(f, 2).unwrap();
+
+    std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
+    let root = t.s.root().to_bytes().to_vec();
+    t.s.changed(&[&root[..], b"/rw/f"].concat(), 0x800);
+    t.s.changed(&[&root[..], b"/ro/f"].concat(), 0x800);
+    let w = abi::WriteIn { fh, size: 1, ..Default::default() };
+    assert_eq!(t.call(abi::WRITE, f, &cat(&[abi::bytes(&w), b"x"]), 16).0, -EROFS);
+    assert_eq!(std::fs::read(t.dir.join("ro/f")).unwrap(), b"secret");
   }
 
   /// On a volume found by path, the Mac moves a file the guest has open where it is read-only, or
