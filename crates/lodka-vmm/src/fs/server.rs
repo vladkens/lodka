@@ -1713,12 +1713,14 @@ impl Server {
     self.handles.lock().unwrap().get(&fh).cloned().ok_or(EINVAL)
   }
 
-  /// A file the guest has open for the node, if any: one open for writing, with `write`.
+  /// The file the guest opened last for the node, if any: one open for writing, with `write`.
+  /// On a volume found by path the node's open files may be several.
   fn handle_of(&self, id: u64, write: bool) -> Option<Arc<Handle>> {
     // SAFETY: fcntl on an open file.
     let writes = |x: &Handle| unsafe { libc::fcntl(x.fd.as_raw_fd(), libc::F_GETFL) } & 3 != 0;
     let handles = self.handles.lock().unwrap();
-    handles.values().find(|x| x.node == id && (!write || writes(x))).cloned()
+    let open = handles.iter().filter(|(_, x)| x.node == id && (!write || writes(x)));
+    open.max_by_key(|(fh, _)| **fh).map(|(_, x)| x.clone())
   }
 
   /// The open flags for the guest's file: FOPEN_KEEP_CACHE when it is as the guest last saw it,
