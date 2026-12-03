@@ -1416,12 +1416,15 @@ impl Server {
   fn lookup(&self, parent: u64, name: &CStr) -> Res {
     let dir = self.dir(parent)?;
     match self.entry_at(parent, &dir, name, false) {
-      // No such name, cached as long as a name: FSEvents tells the guest when it appears.
-      Err(ENOENT) if self.watched.load(Ordering::Relaxed) => reply(&abi::EntryOut {
-        entry_valid: self.ttl().as_secs(),
-        entry_valid_nsec: self.ttl().subsec_nanos(),
-        ..Default::default()
-      }),
+      // No such name, cached as long as a name: FSEvents tells the guest when it appears, in the
+      // spellings it notes, so not one mixed (`é` and `o` with U+0308).
+      Err(ENOENT) if self.watched.load(Ordering::Relaxed) && noted(name.to_bytes()) => {
+        reply(&abi::EntryOut {
+          entry_valid: self.ttl().as_secs(),
+          entry_valid_nsec: self.ttl().subsec_nanos(),
+          ..Default::default()
+        })
+      }
       x => x,
     }
   }
@@ -1446,6 +1449,10 @@ impl Server {
 
     // A node's path as the volume spells it, which any spelling of the guest's finds the same.
     let mut e = self.entry(&st, parent, &p, &stored, place)?;
+    // Asked again each time in neither normalization: the Mac's notes of a removal miss it.
+    if !noted(name.to_bytes()) {
+      (e.entry_valid, e.entry_valid_nsec) = (0, 0);
+    }
 
     if made {
       self.told(e.nodeid);
@@ -2400,6 +2407,12 @@ fn same_name(a: &[u8], b: &[u8]) -> bool {
   a == b || mac::decomposed(a) == mac::decomposed(b)
 }
 
+/// Whether the Mac's change of a name reaches the guest's spelling `name` (`spellings`): in
+/// either normalization.
+fn noted(name: &[u8]) -> bool {
+  name.is_ascii() || mac::composed(name) == name || mac::decomposed(name) == name
+}
+
 /// `name` and its other normalizations, by each of which the guest finds the file.
 fn spellings(name: &[u8]) -> Vec<Vec<u8>> {
   let mut out = vec![name.to_vec()];
@@ -3193,6 +3206,24 @@ mod tests {
     let n = t.s.changed(&path("f"), 0x200);
     assert_eq!(code(&n[0]).unwrap().0, abi::NOTIFY_DELETE);
     assert_eq!(code(&t.s.changed(&path("f"), 0x1)[0]).unwrap(), (abi::NOTIFY_INC_EPOCH, 16, 0));
+  }
+
+  /// A name, there or missing, is cached only in a spelling the Mac's notes of it reach, either
+  /// normalization: one mixed (`é` and `o` with U+0308) would stay as it was once the Mac made or
+  /// removed it.
+  #[test]
+  fn names_are_cached_as_the_mac_notes_them() {
+    let mut t = T::new("noted-spelling");
+    t.s.watched();
+    for x in ["a", "\u{e9}-\u{f6}", "e\u{301}-o\u{308}"] {
+      let e = t.lookup(abi::ROOT_ID, x).map(|x| (x.nodeid, x.entry_valid > 0));
+      assert_eq!(e, Ok((0, true)), "{x}");
+    }
+
+    assert_eq!(t.lookup(abi::ROOT_ID, "\u{e9}-o\u{308}").map(|x| x.nodeid), Err(ENOENT));
+    std::fs::write(t.dir.join("\u{e9}-\u{f6}"), b"").unwrap();
+    assert!(t.lookup(abi::ROOT_ID, "\u{e9}-\u{f6}").unwrap().entry_valid > 0);
+    assert_eq!(t.lookup(abi::ROOT_ID, "\u{e9}-o\u{308}").unwrap().entry_valid, 0);
   }
 
   /// The guest finds a name in either normalization: the Mac's change of it reaches both, as
