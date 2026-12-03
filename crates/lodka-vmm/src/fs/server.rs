@@ -1573,9 +1573,9 @@ impl Server {
     }
   }
 
-  /// The class of the guest's open file `h`: its node's, or on a volume found by path its own
-  /// file's where its descriptor is now (`F_GETPATH`), as the node's path may hold another file.
-  /// Found again as `opened_node` is; out of the share it stays as it was.
+  /// The class of the guest's open file `h`: its node's, or on a volume found by path where its
+  /// descriptor is now (`F_GETPATH`), found again as `opened_node` is. Removed or out of the share
+  /// it stays as it was; found nowhere, read-only at least: no failure gives the guest more.
   fn opened_class(&self, h: &Handle) -> Result<Class, i32> {
     let n = self.node(h.node)?;
     if !n.by_path || n.kind == S_IFDIR {
@@ -1589,12 +1589,17 @@ impl Server {
     }
 
     let fd = h.fd.as_raw_fd();
-    if let (Ok(path), Ok(st)) = (mac::fd_path(fd), mac::fstat(fd))
-      && st.nlink == 1
-      && let Some(rel) = self.rel(path.as_bytes())
-    {
-      x.0 = self.rules.path(rel).class;
-    }
+    x.0 = match (mac::fstat(fd), mac::fd_path(fd)) {
+      // Removed, as on APFS by inode: no name of it left to protect.
+      (Ok(st), _) if st.nlink == 0 => x.0,
+      (Ok(st), Ok(path)) => match self.rel(path.as_bytes()) {
+        None => x.0,
+        Some(rel) if st.nlink == 1 => self.rules.path(rel).class,
+        // One of a hard link's names: the strictest found.
+        Some(rel) => self.rules.path(rel).class.max(x.0),
+      },
+      _ => x.0.max(Class::Ro),
+    };
 
     x.1 = moves;
     Ok(x.0)
@@ -4394,6 +4399,33 @@ mod tests {
     assert_eq!(t.call(abi::WRITE, f, &args, 16).0, -EROFS);
     assert_eq!(std::fs::read(&out).unwrap(), b"secret");
     std::fs::remove_file(&out).unwrap();
+  }
+
+  /// On a volume found by path, a file with two names the guest has open, moved on the Mac where
+  /// it is read-only: one of its names, the strictest found holds. Its other name removed too,
+  /// APFS finds no path for it at once (ENOENT), and a file found nowhere is read-only at least.
+  #[test]
+  fn files_open_by_path_found_nowhere_are_read_only() {
+    for removed in [false, true] {
+      let mut rules = Rules::new(false);
+      rules.add(Path::new("ro"), true);
+      let mut t = T::with(&format!("by-path-nowhere-{removed}"), &["ro/", "rw/f"], rules);
+      t.s.found_by_path();
+      std::fs::hard_link(t.dir.join("rw/f"), t.dir.join("rw/g")).unwrap();
+      let rw = t.lookup(abi::ROOT_ID, "rw").unwrap().nodeid;
+      let f = t.lookup(rw, "f").unwrap().nodeid;
+      let fh = t.open(f, 2).unwrap();
+
+      std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
+      if removed {
+        std::fs::remove_file(t.dir.join("rw/g")).unwrap();
+      }
+
+      let w = abi::WriteIn { fh, size: 1, ..Default::default() };
+      let args = cat(&[abi::bytes(&w), b"x"]);
+      assert_eq!(t.call(abi::WRITE, f, &args, 16).0, -EROFS, "{removed}");
+      assert_eq!(std::fs::read(t.dir.join("ro/f")).unwrap(), b"secret");
+    }
   }
 
   /// On a volume found by path, the Mac moves a file the guest has open where it is read-only, or
