@@ -3,9 +3,10 @@
 //! `getattrlist`, a directory's entries with theirs from `getattrlistbulk`, a file's path from
 //! its inode, and Linux's numbers for macOS's errors and flags.
 
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, c_void};
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::ptr::{null, null_mut};
 
 pub const S_IFMT: u32 = 0o170000;
 pub const S_IFDIR: u32 = 0o040000;
@@ -71,12 +72,17 @@ pub fn fstat(fd: RawFd) -> io::Result<Stat> {
   Ok(Stat::from(&st))
 }
 
-/// The attributes of a symlink itself, not of what it points to.
+/// The attributes of a symlink itself, not of what it points to; ELOOP for a symlink on the way
+/// to it, which may have been put where a folder was since the path was found.
 pub fn lstat(path: &CStr) -> io::Result<Stat> {
+  // sys/fcntl.h, which libc lacks.
+  const AT_SYMLINK_NOFOLLOW_ANY: i32 = 0x0800;
+
   // SAFETY: as in `fstat`.
   let mut st: libc::stat = unsafe { std::mem::zeroed() };
-  // SAFETY: lstat fills one stat from a NUL-terminated path.
-  if unsafe { libc::lstat(path.as_ptr(), &mut st) } != 0 {
+  // SAFETY: fstatat fills one stat from a NUL-terminated path.
+  let r = unsafe { libc::fstatat(libc::AT_FDCWD, path.as_ptr(), &mut st, AT_SYMLINK_NOFOLLOW_ANY) };
+  if r != 0 {
     return Err(io::Error::last_os_error());
   }
 
@@ -153,6 +159,51 @@ pub fn stat_at(dir: RawFd, name: &CStr) -> io::Result<Entry> {
   parse(bytes)
 }
 
+/// Whether the volume of the open file `fd` exchanges two names (RENAME_SWAP). FAT says it
+/// doesn't, yet takes the flag and renames one over the other.
+pub fn swaps(fd: RawFd) -> io::Result<bool> {
+  #[repr(C)]
+  struct Caps {
+    len: u32,
+    caps: libc::vol_capabilities_attr_t,
+  }
+
+  // SAFETY: plain C structs, valid zeroed.
+  let (mut s, mut b): (libc::statfs, Caps) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+  // SAFETY: fstatfs fills one statfs.
+  if unsafe { libc::fstatfs(fd, &mut s) } != 0 {
+    return Err(io::Error::last_os_error());
+  }
+
+  // Volume attributes come only for the volume's root.
+  let al = libc::attrlist {
+    bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+    reserved: 0,
+    commonattr: 0,
+    volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_CAPABILITIES,
+    dirattr: 0,
+    fileattr: 0,
+    forkattr: 0,
+  };
+  // SAFETY: getattrlist writes at most the buffer's size; the mount point is NUL-terminated.
+  let r = unsafe {
+    libc::getattrlist(
+      s.f_mntonname.as_ptr(),
+      (&al as *const libc::attrlist).cast_mut().cast(),
+      (&mut b as *mut Caps).cast(),
+      size_of::<Caps>(),
+      0,
+    )
+  };
+  if r != 0 {
+    return Err(io::Error::last_os_error());
+  }
+
+  let i = libc::VOL_CAPABILITIES_INTERFACES;
+  let (caps, valid) = (b.caps.capabilities[i], b.caps.valid[i]);
+  Ok(caps & valid & libc::VOL_CAP_INT_RENAME_SWAP != 0)
+}
+
 /// The directory open as `fd` listed again from its start: getattrlistbulk starts again only
 /// from 0.
 pub fn rewind(fd: RawFd) -> io::Result<()> {
@@ -204,6 +255,34 @@ pub fn list(fd: RawFd, out: &mut Vec<Entry>) -> io::Result<bool> {
   }
 
   Ok(n > 0)
+}
+
+/// The name the directory `dir` lists for `name`, the same but for the normalization: exFAT and
+/// FAT give `getattrlist` a name as the first lookup since the mount spelled it, in any case
+/// (`DOCS` for `Docs`), and list it as stored (M2).
+pub fn listed(dir: RawFd, name: &[u8]) -> Option<Vec<u8>> {
+  // SAFETY: "." opened in an open directory, for a listing of its own from the start.
+  let fd = unsafe {
+    libc::openat(dir, c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+  };
+  if fd < 0 {
+    return None;
+  }
+
+  // SAFETY: a descriptor just opened, owned here alone.
+  let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+  let nfd = decomposed(name);
+  let same = |x: &[u8]| x == name || x == nfd || !x.is_ascii() && decomposed(x) == nfd;
+  let mut out = Vec::new();
+  while list(fd.as_raw_fd(), &mut out).ok()? {
+    if let Some(x) = out.iter().find(|x| same(&x.0)) {
+      return Some(x.0.clone());
+    }
+
+    out.clear();
+  }
+
+  None
 }
 
 /// Reads a record's fields in the order of their bits, each present only when the returned
@@ -361,6 +440,114 @@ impl Reader<'_> {
 
 // MARK: Paths
 
+#[repr(C)]
+struct CfRange {
+  location: isize,
+  length: isize,
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+  fn CFStringCreateWithBytes(
+    alloc: *const c_void,
+    b: *const u8,
+    len: isize,
+    enc: u32,
+    ext: u8,
+  ) -> *const c_void;
+  fn CFStringCreateMutableCopy(alloc: *const c_void, max: isize, s: *const c_void) -> *mut c_void;
+  fn CFStringFold(s: *mut c_void, flags: usize, locale: *const c_void);
+  fn CFStringNormalize(s: *mut c_void, form: isize);
+  fn CFStringGetLength(s: *const c_void) -> isize;
+  fn CFStringGetBytes(
+    s: *const c_void,
+    range: CfRange,
+    enc: u32,
+    loss: u8,
+    ext: u8,
+    buf: *mut u8,
+    max: isize,
+    used: *mut isize,
+  ) -> isize;
+  fn CFRelease(x: *const c_void);
+}
+
+/// `path` as a volume that ignores case and normalization compares names: case-folded, as APFS
+/// does, and decomposed (NFD). exFAT folds most scripts' case, FAT only Latin's (M2), so two
+/// names folded alike may be two files there. Not UTF-8, it is folded in ASCII alone.
+pub fn fold(path: &[u8]) -> Vec<u8> {
+  unicode(path, true, NFD)
+}
+
+/// `name` decomposed (NFD), as HFS+, exFAT and FAT keep a name whatever spelling it was made by.
+pub fn decomposed(name: &[u8]) -> Vec<u8> {
+  unicode(name, false, NFD)
+}
+
+/// `name` composed (NFC), as Linux spells names.
+pub fn composed(name: &[u8]) -> Vec<u8> {
+  unicode(name, false, NFC)
+}
+
+/// kCFStringNormalizationFormD and FormC.
+const NFD: isize = 0;
+const NFC: isize = 2;
+
+/// `s` normalized to `form`, and case-folded with `fold`.
+fn unicode(s: &[u8], fold: bool, form: isize) -> Vec<u8> {
+  // kCFStringEncodingUTF8; kCFCompareCaseInsensitive below.
+  const UTF8: u32 = 0x0800_0100;
+
+  let ascii = || if fold { s.to_ascii_lowercase() } else { s.to_vec() };
+  if s.is_ascii() {
+    return ascii();
+  }
+
+  // SAFETY: CoreFoundation calls on a string made, read and released here.
+  unsafe {
+    let x = CFStringCreateWithBytes(null(), s.as_ptr(), s.len() as isize, UTF8, 0);
+    // Not UTF-8: each name of a path by itself, so a folder's path folds as the start of those
+    // under it.
+    if x.is_null() && s.contains(&b'/') {
+      let names: Vec<Vec<u8>> = s.split(|&x| x == b'/').map(|x| unicode(x, fold, form)).collect();
+      return names.join(&b'/');
+    }
+
+    if x.is_null() {
+      return ascii();
+    }
+
+    let m = CFStringCreateMutableCopy(null(), 0, x);
+    CFRelease(x);
+    if fold {
+      CFStringFold(m, 1, null());
+    }
+
+    CFStringNormalize(m, form);
+    let range = || CfRange { location: 0, length: CFStringGetLength(m) };
+    let mut used = 0;
+    CFStringGetBytes(m, range(), UTF8, 0, 0, null_mut(), 0, &mut used);
+    let mut out = vec![0u8; used.max(0) as usize];
+    CFStringGetBytes(m, range(), UTF8, 0, 0, out.as_mut_ptr(), used, &mut used);
+    CFRelease(m);
+    out
+  }
+}
+
+/// The path of the open file `fd` now: the kernel keeps it as the file is renamed, on every
+/// volume; of a file removed, maybe its last.
+pub fn fd_path(fd: RawFd) -> io::Result<CString> {
+  let mut buf = vec![0u8; libc::PATH_MAX as usize];
+  // SAFETY: F_GETPATH writes at most PATH_MAX bytes, with the trailing NUL.
+  if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+    return Err(io::Error::last_os_error());
+  }
+
+  let n = buf.iter().position(|&x| x == 0).unwrap_or(buf.len());
+  buf.truncate(n);
+  CString::new(buf).map_err(io::Error::other)
+}
+
 unsafe extern "C" {
   /// sys/fsgetpath.h: a path of the file with inode `obj_id` on the volume `fsid`.
   fn fsgetpath(buf: *mut libc::c_char, size: usize, fsid: *mut [i32; 2], obj_id: u64) -> isize;
@@ -493,6 +680,23 @@ mod tests {
     }
   }
 
+  /// A name as the folder lists it: the same but for the normalization, never another case.
+  #[test]
+  fn names_listed_as_stored() {
+    let d = std::env::temp_dir().join(format!("lodka-mac-listed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("Docs")).unwrap();
+    std::fs::write(d.join("e\u{301}"), b"").unwrap();
+    let dir = std::fs::File::open(&d).unwrap();
+    assert_eq!(listed(dir.as_raw_fd(), b"Docs").as_deref(), Some(&b"Docs"[..]));
+    assert_eq!(
+      listed(dir.as_raw_fd(), "\u{e9}".as_bytes()).as_deref(),
+      Some("e\u{301}".as_bytes())
+    );
+    assert_eq!(listed(dir.as_raw_fd(), b"docs"), None);
+    std::fs::remove_dir_all(&d).unwrap();
+  }
+
   #[test]
   fn attributes_match_lstat() {
     let d = tmp();
@@ -527,6 +731,42 @@ mod tests {
 
     let p = path(metadata(&d).dev, metadata(&d.join("File.txt")).ino).unwrap();
     assert!(p.to_bytes().ends_with(b"/File.txt"));
+    assert!(swaps(dir.as_raw_fd()).unwrap(), "APFS exchanges names");
+    let _ = std::fs::remove_dir_all(&d);
+  }
+
+  #[test]
+  fn paths_found_again() {
+    assert_eq!(fold(b"/Code/README.md"), b"/code/readme.md");
+    assert_eq!(fold("/Ä/É".as_bytes()), fold("/ä/e\u{301}".as_bytes()), "case and NFD");
+    assert_eq!(fold("/Σ/Ж".as_bytes()), fold("/σ/ж".as_bytes()));
+    assert_ne!(fold("/é".as_bytes()), fold(b"/e"));
+    assert_eq!(decomposed("É".as_bytes()), "E\u{301}".as_bytes(), "no case folded");
+    assert_eq!(fold(b"/\xff/A"), b"/\xff/a", "not UTF-8");
+    let dir = [&fold("/\u{c9}".as_bytes())[..], b"/"].concat();
+    assert!(
+      fold(b"/\xc3\x89/\xff").starts_with(&dir),
+      "a folder's path the start of those under it"
+    );
+
+    // A symlink on the way is ELOOP, the symlink itself its own attributes.
+    let d = std::env::temp_dir()
+      .canonicalize()
+      .unwrap()
+      .join(format!("lodka-mac-paths-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("dir")).unwrap();
+    std::fs::write(d.join("dir/f"), b"").unwrap();
+    std::os::unix::fs::symlink("dir", d.join("ln")).unwrap();
+    let c = |x: &str| CString::new(d.join(x).into_os_string().into_encoded_bytes()).unwrap();
+    assert!(lstat(&c("dir/f")).is_ok());
+    assert_eq!(lstat(&c("ln/f")).unwrap_err().raw_os_error(), Some(libc::ELOOP));
+    assert_eq!(lstat(&c("ln")).unwrap().kind(), S_IFLNK);
+
+    // An open file's path follows its renames.
+    let f = std::fs::File::open(d.join("dir/f")).unwrap();
+    std::fs::rename(d.join("dir"), d.join("Moved")).unwrap();
+    assert_eq!(fd_path(f.as_raw_fd()).unwrap(), c("Moved/f"));
     let _ = std::fs::remove_dir_all(&d);
   }
 

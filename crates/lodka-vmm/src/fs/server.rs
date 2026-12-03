@@ -2,10 +2,12 @@
 //! The FUSE server behind the virtio file system: the guest kernel's requests, answered from
 //! the Mac folder it shares. A node is a file's `(dev, ino)` with the guest's lookup count,
 //! reached again through its path from `fsgetpath` and checked to be the same file; only open
-//! files and directories hold descriptors. Each node has a class from the share's rules
-//! (`rules`): what the guest may neither see nor change is refused here, whatever it asks.
+//! files and directories hold descriptors. A volume that finds no path by inode (exFAT, FAT)
+//! keeps each node's path instead, the one the guest found it by and moved it to. Each node has a
+//! class from the share's rules (`rules`): what the guest may neither see nor change is refused
+//! here, whatever it asks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -27,10 +29,12 @@ const EPERM: i32 = 1;
 const ENOENT: i32 = 2;
 const EIO: i32 = 5;
 const E2BIG: i32 = 7;
+const EAGAIN: i32 = 11;
 const ENOMEM: i32 = 12;
 const EACCES: i32 = 13;
 const EBUSY: i32 = 16;
 const EEXIST: i32 = 17;
+const ENOTDIR: i32 = 20;
 const EINVAL: i32 = 22;
 const ENFILE: i32 = 23;
 const ENOTTY: i32 = 25;
@@ -113,14 +117,207 @@ struct Node {
   place: Place,
   /// `moves` when its class was last found from its path.
   placed: u64,
+  /// Its volume finds no path by inode: the node keeps its own (`Nodes::paths`).
+  by_path: bool,
+  /// `Nodes::finds` when the guest last found it by its path.
+  found: u64,
 }
 
 struct Nodes {
   ids: HashMap<u64, Node>,
+  /// The nodes by their files. On a volume found by path, by the number each had when last seen,
+  /// which may have passed to another file since.
   keys: HashMap<(i32, u64), u64>,
+  /// On volumes found by path, each node's path, and the nodes at a path by its spelling folded
+  /// (`mac::fold`), as exFAT and FAT find names and FSEvents spells them in any case; several for
+  /// names a volume keeps apart (ß and ss). A node without a path is gone, as a file removed.
+  paths: HashMap<u64, Arc<[u8]>>,
+  at: BTreeSet<(Vec<u8>, u64)>,
+  /// Counts the moves of paths: a path found before one may lead nowhere.
+  moved: u64,
+  /// Counts the nodes found by their paths.
+  finds: u64,
+  /// Each volume the guest reached, by `dev`: whether it finds no path by inode.
+  vols: HashMap<i32, bool>,
   next: u64,
   /// Files without a node the guest was told were made, by `(dev, ino)`: at most TOLD.
   told: HashSet<(i32, u64)>,
+}
+
+/// A node found by its file, and on a volume found by path the node's path, which must still
+/// hold that file (`Server::checked`).
+type Found = Option<(u64, Option<Arc<[u8]>>)>;
+
+/// The path a node keeps on a volume found by path, with `Nodes::moved` from before it was found.
+type Kept = Option<(Arc<[u8]>, u64)>;
+
+impl Nodes {
+  /// The node of `st`, found at `path`: on a volume found by path, by the path while it holds a
+  /// file of the node's kind, else by the file. Spelled otherwise, as in another case, which FAT
+  /// may keep apart (Ж and ж, and ß and ss on each), only while its own path holds that file.
+  fn find(&self, path: &[u8], st: &Stat) -> Found {
+    if self.vols.get(&st.dev) == Some(&true)
+      && let Some(id) = self.found_at(path, st)
+    {
+      let other = self.paths.get(&id).filter(|x| !same_name(x, path));
+      return Some((id, other.cloned()));
+    }
+
+    self.numbered_as(st)
+  }
+
+  /// The node of `st` by its number. On a volume found by path, only while the file at the node's
+  /// path has it: a number there passes to another file once its own is written again.
+  fn numbered_as(&self, st: &Stat) -> Found {
+    let id = self.keys.get(&(st.dev, st.ino)).copied()?;
+    match self.vols.get(&st.dev) {
+      Some(true) => Some((id, Some(self.paths.get(&id)?.clone()))),
+      _ => Some((id, None)),
+    }
+  }
+
+  /// The node at `path` in any spelling, if `st` is of its kind: the file there now is the
+  /// node's. Of names folded alike, the one spelled so, else the one numbered so.
+  fn found_at(&self, path: &[u8], st: &Stat) -> Option<u64> {
+    let kind = |id: &u64| self.ids.get(id).is_some_and(|x| (x.dev, x.kind) == (st.dev, st.kind()));
+    let found: Vec<u64> = self.at(&mac::fold(path)).into_iter().filter(kind).collect();
+    if found.len() < 2 {
+      return found.first().copied();
+    }
+
+    let spelled = |id: &&u64| self.paths.get(id).is_some_and(|x| same_name(x, path));
+    let numbered = |id: &&u64| self.ids.get(id).is_some_and(|x| x.ino == st.ino);
+    found.iter().find(spelled).or_else(|| found.iter().find(numbered)).or(found.first()).copied()
+  }
+
+  /// The nodes at a path folded to `key`.
+  fn at(&self, key: &[u8]) -> Vec<u64> {
+    let range = (key.to_vec(), 0)..=(key.to_vec(), u64::MAX);
+    self.at.range(range).map(|x| x.1).collect()
+  }
+
+  /// Gives a node its path, or takes it with None; a node at the same name loses it, but a name a
+  /// volume may keep apart, in another case.
+  fn set_path(&mut self, id: u64, path: Option<Arc<[u8]>>) {
+    if let Some(old) = self.paths.remove(&id) {
+      self.at.remove(&(mac::fold(&old), id));
+    }
+
+    let Some(path) = path else { return };
+    let key = mac::fold(&path);
+    for other in self.at(&key) {
+      if self.paths.get(&other).is_some_and(|x| same_name(x, &path)) {
+        self.paths.remove(&other);
+        self.at.remove(&(key.clone(), other));
+      }
+    }
+
+    self.at.insert((key, id));
+    self.paths.insert(id, path);
+  }
+
+  /// The node's file has the number of `st` now.
+  fn numbered(&mut self, id: u64, st: &Stat) {
+    let Some(x) = self.ids.get_mut(&id) else { return };
+    let old = (x.dev, x.ino);
+    (x.dev, x.ino) = (st.dev, st.ino);
+    if self.keys.get(&old) == Some(&id) {
+      self.keys.remove(&old);
+    }
+
+    self.keys.insert((st.dev, st.ino), id);
+  }
+
+  /// The guest's `move_paths`, for paths found at `moved`: false, with nothing moved, after
+  /// another move since, as a guest rename of a folder on the way may run meanwhile.
+  fn move_paths_at(&mut self, moved: u64, moves: &[(&[u8], Option<&[u8]>)]) -> bool {
+    if self.moved != moved {
+      return false;
+    }
+
+    self.move_paths(moves, None);
+    true
+  }
+
+  /// The paths of the nodes at `path` in any spelling.
+  fn paths_at(&self, path: &[u8]) -> Vec<Arc<[u8]>> {
+    let at = if self.at.is_empty() { Vec::new() } else { self.at(&mac::fold(path)) };
+    at.iter().filter_map(|x| self.paths.get(x).cloned()).collect()
+  }
+
+  /// The node at `path` in any spelling and those under it lose their paths, but for those found
+  /// since `since` and those at the `alive` paths; the path the node had, as spelled.
+  fn gone(&mut self, path: &[u8], since: u64, alive: &[Arc<[u8]>]) -> Option<Arc<[u8]>> {
+    let at: Vec<_> = self.paths_at(path).into_iter().filter(|x| !alive.contains(x)).collect();
+    let kept = at.iter().find(|x| same_name(x, path)).or(at.first()).cloned();
+    self.move_paths(&[(path, None)], Some((since, alive)));
+    kept
+  }
+
+  /// The nodes at `from` but for the normalization (FAT keeps Ж and ж apart), and under it, move
+  /// to its `to`; with None they lose their paths. A removal FSEvents `told` of takes them in any
+  /// spelling, as the Mac's call did, but those found since and those under the `alive` paths.
+  fn move_paths(&mut self, moves: &[(&[u8], Option<&[u8]>)], told: Option<(u64, &[Arc<[u8]>])>) {
+    // None kept, as on APFS.
+    if self.at.is_empty() {
+      return;
+    }
+
+    let mut moved = Vec::new();
+    for &(from, to) in moves {
+      let key = mac::fold(from);
+      let under = [&key[..], b"/"].concat();
+      let below = self.at.range((under.clone(), 0)..).take_while(|x| x.0.starts_with(&under));
+      let found: Vec<u64> = self.at(&key).into_iter().chain(below.map(|x| x.1)).collect();
+      // The rest of a path after as many names as `from` has: spelled otherwise, those may be of
+      // another length.
+      let names = from.iter().filter(|&&x| x == b'/').count();
+      for id in found {
+        let (Some(p), Some(x)) = (self.paths.get(&id), self.ids.get(&id)) else { continue };
+        let cut = p.iter().enumerate().filter(|x| *x.1 == b'/').nth(names).map_or(p.len(), |x| x.0);
+        let take = match told {
+          Some((since, alive)) => x.found <= since && !alive.iter().any(|x| x[..] == p[..cut]),
+          None => same_name(&p[..cut], from),
+        };
+
+        if take {
+          moved.push((id, to.map(|to| Arc::from([to, &p[cut..]].concat()))));
+        }
+      }
+    }
+
+    self.moved += 1;
+    // All moved off first: an exchange puts each where the other was.
+    for (id, _) in &moved {
+      self.set_path(*id, None);
+    }
+
+    // Found at their new paths now, as by a lookup: a removal FSEvents told of before keeps them.
+    self.finds += 1;
+    for (id, path) in moved {
+      if path.is_some() {
+        self.set_path(id, path);
+        if let Some(x) = self.ids.get_mut(&id) {
+          x.found = self.finds;
+        }
+      }
+    }
+  }
+}
+
+/// A descriptor of a node's file: the guest's open file, or one opened for a request alone.
+enum Fd {
+  Open(Arc<Handle>),
+  Own(OwnedFd),
+}
+
+impl AsRawFd for Fd {
+  fn as_raw_fd(&self) -> RawFd {
+    match self {
+      Fd::Open(x) => x.fd.as_raw_fd(),
+      Fd::Own(x) => x.as_raw_fd(),
+    }
+  }
 }
 
 struct Handle {
@@ -128,6 +325,9 @@ struct Handle {
   /// The node it is open for, whose class counts as it is now: stricter as the guest finds the
   /// file by a read-only name too.
   node: u64,
+  /// On a volume found by path, the class of its own file and `moves` when found: the node's
+  /// path may hold another file by now. Out of the share, as it was at the open.
+  place: Mutex<(Class, u64)>,
 }
 
 /// A directory node's listing the guest reads, by a descriptor opened for it at offset 0: the
@@ -199,20 +399,35 @@ impl Server {
   /// Serves `root`, of which `rules` tell what the guest may see and change.
   pub fn new(root: &Path, rules: Rules) -> io::Result<Server> {
     // Opened with no symlink on the way, as every node is.
-    let root = CString::new(root.canonicalize()?.into_os_string().into_vec())?;
+    let path = CString::new(root.canonicalize()?.into_os_string().into_vec())?;
     // `open` gives Linux's errno, for the guest; errno is still macOS's.
     let fd =
-      open(&root, libc::O_RDONLY | libc::O_DIRECTORY).map_err(|_| io::Error::last_os_error())?;
+      open(&path, libc::O_RDONLY | libc::O_DIRECTORY).map_err(|_| io::Error::last_os_error())?;
+    // As the Mac spells it for a descriptor or an inode, as their paths are matched to it byte
+    // for byte: `canonicalize` keeps `/System/Volumes/Data` where those give `/private/tmp`.
+    let root = mac::fd_path(fd.as_raw_fd()).unwrap_or(path);
     let st = mac::fstat(fd.as_raw_fd())?;
     let place = rules.root();
     let (dev, ino) = (st.dev, st.ino);
-    let node = Node { dev, ino, kind: S_IFDIR, refs: 1, seen: None, told: true, place, placed: 0 };
-    let nodes = Nodes {
+    let probed = finds_no_path(&st, root.as_bytes());
+    let by_path = probed == Some(true);
+    let (refs, seen, told, placed, found) = (1, None, true, 0, 0);
+    let node = Node { dev, ino, kind: S_IFDIR, refs, seen, told, place, placed, by_path, found };
+    let mut nodes = Nodes {
       ids: HashMap::from([(abi::ROOT_ID, node)]),
-      keys: HashMap::from([((st.dev, st.ino), abi::ROOT_ID)]),
+      keys: HashMap::from([((dev, ino), abi::ROOT_ID)]),
+      paths: HashMap::new(),
+      at: BTreeSet::new(),
+      moved: 0,
+      finds: 0,
+      vols: probed.map(|x| (dev, x)).into_iter().collect(),
       next: abi::ROOT_ID + 1,
       told: HashSet::new(),
     };
+
+    if by_path {
+      nodes.set_path(abi::ROOT_ID, Some(Arc::from(root.as_bytes())));
+    }
 
     // SAFETY: a plain C struct, valid zeroed.
     let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
@@ -308,23 +523,44 @@ impl Server {
       Some(rel) if rel.starts_with(b"/") && self.rules.path(rel).class != Class::Hidden => {}
       Some(rel) if rel.starts_with(b"/") && flags & MOVED != 0 => {
         let st = lstat(path).filter(|x| x.is_dir());
-        return st.and_then(|x| self.known(&x)).map(|x| inval_inode(x, 0)).into_iter().collect();
+        let known = st.and_then(|x| self.known(path, &x));
+        return known.map(|x| inval_inode(x, 0)).into_iter().collect();
       }
       _ => return Vec::new(),
     }
 
     // For inotify's IN_ISDIR: the guest has no inode for a name made or removed.
     let is_dir = if flags & IS_DIR != 0 { abi::INVAL_DIR } else { 0 };
-    let parent = lstat(dir).and_then(|st| self.known(&st));
+    let parent = lstat(dir).and_then(|st| self.known(dir, &st));
+    let since = self.nodes.lock().unwrap().finds;
     let Some(st) = lstat(path) else {
+      // On a volume found by path, a node whose name is gone is gone too: a file made there later
+      // is another. One under a folder moved away leads nowhere, or to another file.
+      // One folded alike whose own path still holds a file stays, as FAT's `Ж` beside `ж` (M2).
+      let at = self.nodes.lock().unwrap().paths_at(path);
+      let alive: Vec<_> = at.into_iter().filter(|x| lstat(x).is_some()).collect();
+      let kept = self.nodes.lock().unwrap().gone(path, since, &alive);
       let Some(parent) = parent else { return Vec::new() };
-      let namelen = name.len() as u32;
-      let x = abi::NotifyDeleteOut { parent, child: 0, namelen, padding: is_dir };
-      return vec![note(abi::NOTIFY_DELETE, &[abi::bytes(&x), name, &[0]])];
+
+      // By the name as the guest knows it too, which FSEvents spells as the call did.
+      let mut names = spellings(name);
+      for x in kept.as_ref().and_then(|x| split(x)).map(|x| spellings(x.1)).unwrap_or_default() {
+        if !names.contains(&x) {
+          names.push(x);
+        }
+      }
+
+      let deleted = |name: &[u8]| {
+        let namelen = name.len() as u32;
+        let x = abi::NotifyDeleteOut { parent, child: 0, namelen, padding: is_dir };
+        note(abi::NOTIFY_DELETE, &[abi::bytes(&x), name, &[0]])
+      };
+
+      return names.iter().map(|x| deleted(x)).collect();
     };
 
     let mut out = Vec::new();
-    let known = self.known(&st);
+    let known = self.known(path, &st);
     if let Some(ino) = known {
       // Contents dropped too, or only the attributes. A folder's contents are its listing, which
       // the guest keeps across opens: dropped when it moved or its mode changed, as each may
@@ -339,15 +575,18 @@ impl Server {
     }
 
     let Some(parent) = parent else { return out };
+    let names = spellings(name);
     let mut entry = |flags| {
-      let x = abi::NotifyInvalEntryOut { parent, namelen: name.len() as u32, flags };
-      out.push(note(abi::NOTIFY_INVAL_ENTRY, &[abi::bytes(&x), name, &[0]]));
+      for name in &names {
+        let x = abi::NotifyInvalEntryOut { parent, namelen: name.len() as u32, flags };
+        out.push(note(abi::NOTIFY_INVAL_ENTRY, &[abi::bytes(&x), name, &[0]]));
+      }
     };
 
     // FSEvents keeps a file's Created flag on its later events: a name is news once, as the
     // guest may have looked it up first, unless it was moved or is a hard link's.
     if flags & MOVED != 0
-      || (flags & CREATED != 0 && (self.untold(&st) || (!st.is_dir() && st.nlink > 1)))
+      || (flags & CREATED != 0 && (self.untold(path, &st) || (!st.is_dir() && st.nlink > 1)))
     {
       entry(is_dir);
     }
@@ -460,7 +699,7 @@ impl Server {
           0 => self.stat(id)?,
           _ => {
             let h = self.handle_fd(x.fh)?;
-            self.open_for_reading(h.node)?;
+            self.open_for_reading(&h)?;
             mac::fstat(h.fd.as_raw_fd()).map_err(err)?
           }
         };
@@ -535,12 +774,13 @@ impl Server {
         let (name, _) = name(r.args, 0)?;
         let flag = if r.h.opcode == abi::RMDIR { libc::AT_REMOVEDIR } else { 0 };
         let dir = self.dir(id)?;
-        self.may_remove(id, &dir, name)?;
+        let name = self.may_remove(id, &dir, name)?;
         // SAFETY: as for MKDIR.
         if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flag) } != 0 {
           return Err(os());
         }
 
+        self.removed(id, &name);
         Ok(Out::Bytes(Vec::new()))
       }
       abi::RENAME => {
@@ -700,6 +940,7 @@ impl Server {
         let done = |r: i32| if r == 0 { Ok(Out::Bytes(Vec::new())) } else { Err(os()) };
         self.on_file(
           id,
+          true,
           // SAFETY: NUL-terminated strings.
           |fd| done(unsafe { libc::fremovexattr(fd, name.as_ptr(), 0) }),
           // SAFETY: as for a descriptor.
@@ -726,7 +967,7 @@ impl Server {
         };
 
         let h = self.handle_fd(x.fh)?;
-        self.open_for_reading(h.node)?;
+        self.open_for_reading(&h)?;
         // SAFETY: lseek on an open file.
         let at = unsafe { libc::lseek(h.fd.as_raw_fd(), x.offset as i64, whence) };
         if at < 0 {
@@ -798,27 +1039,76 @@ impl Server {
     self.nodes.lock().unwrap().ids.get(&id).copied().ok_or(ESTALE)
   }
 
-  /// `st` if it is the node's file: a path can lead elsewhere once renamed.
+  /// `st` if it is the node's file: a path can lead elsewhere once renamed. On a volume found by
+  /// path, the file at the node's path of its kind: exFAT and FAT number a file by its first
+  /// cluster, anew once emptied or rewritten, so no number tells a file saved over from one edited.
   fn same(&self, id: u64, st: Stat) -> Result<Stat, i32> {
     let n = self.node(id)?;
-    match (st.dev, st.ino) == (n.dev, n.ino) {
-      true => Ok(st),
-      false => Err(ESTALE),
+    if (st.dev, st.ino) == (n.dev, n.ino) {
+      return Ok(st);
     }
+
+    if !n.by_path || (st.dev, st.kind()) != (n.dev, n.kind) {
+      return Err(ESTALE);
+    }
+
+    self.nodes.lock().unwrap().numbered(id, &st);
+    Ok(st)
   }
 
-  /// The guest looked `st` up once more, at `place`: its node, made on the first lookup. A file
-  /// found by two paths, as a hard link, keeps the stricter class of the two.
-  fn add(&self, st: &Stat, place: Place) -> Result<u64, i32> {
+  /// The guest looked `st` up once more, at `place`, and on a volume found by path at the path
+  /// with `Nodes::moved` as it was found: its node, made on the first lookup. A file found by two
+  /// paths, as a hard link, keeps the stricter class of the two. EAGAIN for a path moved since.
+  fn add(&self, st: &Stat, place: Place, path: Kept) -> Result<u64, i32> {
+    // A node at the name in another case, numbered so, is the file's only where its own path
+    // holds no other: FAT keeps Ж and ж apart, and a cluster freed by one may number the other.
+    let other = path.as_ref().and_then(|(p, _)| {
+      let n = self.nodes.lock().unwrap();
+      n.paths.get(&n.found_at(p, st)?).filter(|x| !same_name(x, p)).cloned()
+    });
+    let apart =
+      other.is_some_and(|x| lstat(&x).is_some_and(|x| (x.dev, x.ino) != (st.dev, st.ino)));
+
     let mut n = self.nodes.lock().unwrap();
-    if let Some(&id) = n.keys.get(&(st.dev, st.ino))
+    if path.as_ref().is_some_and(|x| x.1 != n.moved) {
+      return Err(EAGAIN);
+    }
+
+    let path = path.map(|x| x.0);
+    let found = match &path {
+      // In another case, which the volume may tell from this one (FAT folds only Latin's), the
+      // same file only by its number. Each of the Mac's volumes takes either normalization.
+      Some(p) => n.found_at(p, st).filter(|id| {
+        let x = n.paths.get(id).is_some_and(|x| same_name(x, p));
+        x || !apart && n.ids.get(id).is_some_and(|x| (x.dev, x.ino) == (st.dev, st.ino))
+      }),
+      None => n.keys.get(&(st.dev, st.ino)).copied(),
+    };
+
+    let finds = n.finds + path.is_some() as u64;
+    n.finds = finds;
+    if let Some(id) = found
       && let Some(x) = n.ids.get_mut(&id)
     {
+      let renumbered = (x.dev, x.ino) != (st.dev, st.ino);
       x.refs += 1;
       x.kind = st.kind();
       x.seen = Some((st.mtime, st.size));
+      x.found = finds;
       if place.class > x.place.class {
         x.place = place;
+      }
+
+      if renumbered {
+        n.numbered(id, st);
+      }
+
+      // In another spelling, as the Mac renamed it in another case: it and what is under it take
+      // the one the volume keeps now.
+      if let Some(p) = path
+        && let Some(old) = n.paths.get(&id).filter(|x| x[..] != p[..]).cloned()
+      {
+        n.move_paths(&[(&old, Some(&p))], None);
       }
 
       return Ok(id);
@@ -833,9 +1123,12 @@ impl Server {
     let seen = Some((st.mtime, st.size));
     let told = n.told.remove(&(st.dev, st.ino));
     // Found again before the first change through a file it opens: a move may come between.
-    let (dev, ino, kind) = (st.dev, st.ino, st.kind());
-    let node = Node { dev, ino, kind, refs: 1, seen, told, place, placed: 0 };
+    let (dev, ino, kind, by_path) = (st.dev, st.ino, st.kind(), path.is_some());
+    let node =
+      Node { dev, ino, kind, refs: 1, seen, told, place, placed: 0, by_path, found: finds };
     n.ids.insert(id, node);
+    // A file of another kind at a node's path, as a folder made where a file was, takes the path.
+    n.set_path(id, path);
     n.keys.insert((st.dev, st.ino), id);
     Ok(id)
   }
@@ -854,6 +1147,7 @@ impl Server {
 
     let key = (x.dev, x.ino);
     n.ids.remove(&id);
+    n.set_path(id, None);
     if n.keys.get(&key) == Some(&id) {
       n.keys.remove(&key);
     }
@@ -876,16 +1170,19 @@ impl Server {
     }
 
     let n = self.node(id)?;
-    let path = mac::path(n.dev, n.ino).map_err(|e| match err(e) {
-      ENOENT => ESTALE,
-      x => x,
-    })?;
-    // Moved out of the share on the Mac, it is no longer the guest's.
-    let root = self.root.as_bytes();
-    let rel = match path.as_bytes().strip_prefix(root) {
-      Some(rest) if rest.is_empty() || rest[0] == b'/' || root == b"/" => rest,
-      _ => return Err(ESTALE),
+    let path = match n.by_path {
+      // Where the guest found it and moved it: a file the Mac moved or removed is gone.
+      true => {
+        let path = self.nodes.lock().unwrap().paths.get(&id).cloned().ok_or(ESTALE)?;
+        CString::new(path.to_vec()).map_err(|_| EINVAL)?
+      }
+      false => mac::path(n.dev, n.ino).map_err(|e| match err(e) {
+        ENOENT => ESTALE,
+        x => x,
+      })?,
     };
+    // Moved out of the share on the Mac, it is no longer the guest's.
+    let rel = self.rel(path.as_bytes()).ok_or(ESTALE)?;
 
     // A directory has one path, which gives its class: moved on the Mac to a hidden name, it is
     // gone too. A file's path is one of its names, maybe a hard link's the guest may not see.
@@ -894,6 +1191,15 @@ impl Server {
     }
 
     Ok((path, moves))
+  }
+
+  /// `path` under the share, if it is there.
+  fn rel<'a>(&self, path: &'a [u8]) -> Option<&'a [u8]> {
+    let root = self.root.as_bytes();
+    match path.strip_prefix(root) {
+      Some(rest) if rest.is_empty() || rest[0] == b'/' || root == b"/" => Some(rest),
+      _ => None,
+    }
   }
 
   /// The node takes the class of `rel`, its path under the share at `moves`; ESTALE where
@@ -940,7 +1246,7 @@ impl Server {
     let nonblock = if flags & libc::O_DIRECTORY == 0 { libc::O_NONBLOCK } else { 0 };
     // Truncated once known to be the node's file: a rename may have put another in its place.
     let (path, moves) = self.located(id)?;
-    let fd = open(&path, (flags & !libc::O_TRUNC) | nonblock)?;
+    let fd = open(&path, (flags & !libc::O_TRUNC) | nonblock).map_err(gone)?;
     let st = self.check(id, fd.as_raw_fd())?;
     self.place_file(id, &path, &st, moves)?;
     let write = flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0;
@@ -1010,8 +1316,8 @@ impl Server {
     let parent = CString::new(parent).map_err(|_| EINVAL)?;
     let name = CString::new(name).map_err(|_| EINVAL)?;
     // For lookups only: a directory the user may search but not read works too.
-    let dir = open(&parent, libc::O_SEARCH)?;
-    let (_, st) = mac::stat_at(dir.as_raw_fd(), &name).map_err(err)?;
+    let dir = open(&parent, libc::O_SEARCH).map_err(gone)?;
+    let (_, st) = mac::stat_at(dir.as_raw_fd(), &name).map_err(|e| gone(err(e)))?;
     let st = self.same(id, st)?;
     // Moved on the Mac to a hidden name, a symlink is gone too.
     self.place_file(id, &path, &st, moves)?;
@@ -1034,23 +1340,46 @@ impl Server {
     r
   }
 
-  /// `fd` on a descriptor of the node's file, as a name may lead to another file by the time it
-  /// is used: the guest's open file, or one opened for this alone. `name` on its name in its
-  /// directory where none opens (`open_any`).
+  /// `fd` on a descriptor of the node's file, for a change with `write`, as a name may lead to
+  /// another file by the time it is used: the guest's open file, or one opened for this alone.
+  /// `name` on its name in its directory where none opens (`open_any`).
   fn on_file<T>(
     &self,
     id: u64,
+    write: bool,
     fd: impl FnOnce(RawFd) -> Result<T, i32>,
     name: impl FnOnce(&CStr) -> Result<T, i32>,
   ) -> Result<T, i32> {
-    if let Some(h) = self.handle_of(id, false) {
-      self.open_for_reading(id)?;
-      return fd(h.fd.as_raw_fd());
-    }
-
-    match self.open_any(id, self.node(id)?.kind)? {
+    match self.file_fd(id, self.node(id)?.kind, write)? {
       Some(x) => fd(x.as_raw_fd()),
       None => self.in_dir(id, name),
+    }
+  }
+
+  /// A descriptor of the node's file, for a change with `write`: the guest's open file, else one
+  /// opened for this alone; None where none opens. On a volume found by path, the file at the
+  /// node's path first: the guest's open one may be one the Mac has saved over since, and is taken
+  /// once the path is gone.
+  fn file_fd(&self, id: u64, kind: u32, write: bool) -> Result<Option<Fd>, i32> {
+    let by_path = self.node(id)?.by_path;
+    // By its own class: on a volume found by path another file's than the node's path.
+    let open = || {
+      let h = self.handle_of(id, false).ok_or(ESTALE)?;
+      match write {
+        true => self.open_for_writing(&h)?,
+        false => self.open_for_reading(&h)?,
+      }
+
+      Ok(Some(Fd::Open(h)))
+    };
+
+    if !by_path && self.handle_of(id, false).is_some() {
+      return open();
+    }
+
+    match self.open_any(id, kind) {
+      Err(ESTALE) if by_path => open(),
+      x => Ok(x?.map(Fd::Own)),
     }
   }
 
@@ -1064,14 +1393,14 @@ impl Server {
 
     // Moved on the Mac to a hidden name, it is gone too.
     let st = self.located(id).and_then(|(path, moves)| {
-      let st = self.same(id, mac::lstat(&path).map_err(err)?)?;
+      let st = self.same(id, mac::lstat(&path).map_err(|e| gone(err(e)))?)?;
       self.place_file(id, &path, &st, moves)?;
       Ok(st)
     });
     match st {
       Err(ESTALE | ENOENT) => {
         let h = self.handle_of(id, false).ok_or(ESTALE)?;
-        self.open_for_reading(id)?;
+        self.open_for_reading(&h)?;
         mac::fstat(h.fd.as_raw_fd()).map_err(err)
       }
       x => x,
@@ -1081,12 +1410,15 @@ impl Server {
   fn lookup(&self, parent: u64, name: &CStr) -> Res {
     let dir = self.dir(parent)?;
     match self.entry_at(parent, &dir, name, false) {
-      // No such name, cached as long as a name: FSEvents tells the guest when it appears.
-      Err(ENOENT) if self.watched.load(Ordering::Relaxed) => reply(&abi::EntryOut {
-        entry_valid: self.ttl().as_secs(),
-        entry_valid_nsec: self.ttl().subsec_nanos(),
-        ..Default::default()
-      }),
+      // No such name, cached as long as a name: FSEvents tells the guest when it appears, in the
+      // spellings it notes, so not one mixed (`é` and `o` with U+0308).
+      Err(ENOENT) if self.watched.load(Ordering::Relaxed) && noted(name.to_bytes()) => {
+        reply(&abi::EntryOut {
+          entry_valid: self.ttl().as_secs(),
+          entry_valid_nsec: self.ttl().subsec_nanos(),
+          ..Default::default()
+        })
+      }
       x => x,
     }
   }
@@ -1102,14 +1434,21 @@ impl Server {
       return Err(ENOENT);
     }
 
-    let (stored, st) = mac::stat_at(dir.as_raw_fd(), name).map_err(err)?;
-    // Byte for byte: on a case- or normalization-insensitive volume another spelling finds the
-    // file too, and the guest would see one inode under two names.
-    if stored != name.to_bytes() {
+    let (stored, st) = self.stat_at(dir.as_raw_fd(), name).map_err(err)?;
+    // As spelled: on a case-insensitive volume another case finds the file too, and the guest
+    // would see one inode under two names.
+    if !self.spelled(p.place, &stored, name.to_bytes()) {
       return Err(ENOENT);
     }
 
-    let mut e = self.entry(&st, p.dev, place)?;
+    // A node's path as the volume spells it, which any spelling of the guest's finds the same.
+    let mut e = self.entry(&st, parent, &p, &stored, place)?;
+    // Asked again each time in neither normalization, where the Mac's notes of a removal miss it;
+    // as stored, they go by it on exFAT and FAT, and APFS keeps a name mixed only if made so.
+    if name.to_bytes() != stored && !noted(name.to_bytes()) {
+      (e.entry_valid, e.entry_valid_nsec) = (0, 0);
+    }
+
     if made {
       self.told(e.nodeid);
     }
@@ -1123,10 +1462,48 @@ impl Server {
     reply(&e)
   }
 
-  fn entry(&self, st: &Stat, parent_dev: i32, place: Place) -> Result<abi::EntryOut, i32> {
-    let nodeid = self.add(st, place)?;
+  /// `mac::stat_at`, with the name as the folder lists it where the volume gives another case:
+  /// exFAT and FAT give the first lookup's since the mount (M2: `DOCS` for `Docs`), and the
+  /// guest's may be the one stored. One the guest's lookup spelled first stays its own.
+  fn stat_at(&self, dir: RawFd, name: &CStr) -> io::Result<mac::Entry> {
+    let (stored, st) = mac::stat_at(dir, name)?;
+    if same_name(&stored, name.to_bytes())
+      || self.nodes.lock().unwrap().vols.get(&st.dev) != Some(&true)
+    {
+      return Ok((stored, st));
+    }
+
+    Ok((mac::listed(dir, name.to_bytes()).unwrap_or(stored), st))
+  }
+
+  /// Whether the guest's `name` in a folder at `parent` is the `stored` one: byte for byte, or but
+  /// for the normalization, which HFS+, exFAT and FAT decompose whatever Linux sent, where the
+  /// rules tell the two apart in nothing.
+  fn spelled(&self, parent: Place, stored: &[u8], name: &[u8]) -> bool {
+    stored == name
+      || (mac::decomposed(stored) == mac::decomposed(name)
+        && self.rules.child(parent, stored) == self.rules.child(parent, name))
+  }
+
+  /// The entry for `st`, named `name` in the directory node `parent`, `p`.
+  fn entry(
+    &self,
+    st: &Stat,
+    parent: u64,
+    p: &Node,
+    name: &[u8],
+    place: Place,
+  ) -> Result<abi::EntryOut, i32> {
+    // A path found before a rename the guest made meanwhile is found again.
+    let nodeid = loop {
+      match self.add(st, place, self.path_for(st, parent, p, name)?) {
+        Err(EAGAIN) => continue,
+        x => break x?,
+      }
+    };
+
     let mut attr = attr(st);
-    if st.is_dir() && st.dev != parent_dev {
+    if st.is_dir() && st.dev != p.dev {
       attr.flags |= abi::ATTR_SUBMOUNT;
     }
 
@@ -1139,6 +1516,35 @@ impl Server {
       attr_valid_nsec: self.ttl().subsec_nanos(),
       attr,
     })
+  }
+
+  /// The path a node for `st`, named `name` in the directory node `parent`, keeps, with
+  /// `Nodes::moved` from before it was found: on a volume that finds no path by inode; None on
+  /// the others.
+  fn path_for(&self, st: &Stat, parent: u64, p: &Node, name: &[u8]) -> Result<Kept, i32> {
+    if st.dev == p.dev && !p.by_path {
+      return Ok(None);
+    }
+
+    let moved = self.nodes.lock().unwrap().moved;
+    let path: Arc<[u8]> = [self.path(parent)?.as_bytes(), b"/", name].concat().into();
+    let by_path = st.dev == p.dev || self.probe(st, &path);
+    Ok(by_path.then_some((path, moved)))
+  }
+
+  /// Whether the volume of `st`, found at `path`, finds no path by inode: asked at each lookup of
+  /// a volume's root, as another may have been mounted with its number since. What tells nothing
+  /// keeps the last answer.
+  fn probe(&self, st: &Stat, path: &[u8]) -> bool {
+    let x = finds_no_path(st, path);
+    let mut n = self.nodes.lock().unwrap();
+    match x {
+      Some(x) => {
+        n.vols.insert(st.dev, x);
+        x
+      }
+      None => n.vols.get(&st.dev).copied().unwrap_or(false),
+    }
   }
 
   fn attr_out(&self, id: u64, st: &Stat) -> Res {
@@ -1154,9 +1560,10 @@ impl Server {
     })
   }
 
-  /// The node of a file the guest knows.
-  fn known(&self, st: &Stat) -> Option<u64> {
-    self.nodes.lock().unwrap().keys.get(&(st.dev, st.ino)).copied()
+  /// The node of a file the guest knows, `st` at `path`.
+  fn known(&self, path: &[u8], st: &Stat) -> Option<u64> {
+    let found = self.nodes.lock().unwrap().find(path, st);
+    checked(found, st)
   }
 
   /// The guest made the node's file: it knows the name was made.
@@ -1166,12 +1573,13 @@ impl Server {
     }
   }
 
-  /// Whether the guest is yet to hear that `st`'s name was made, which it then has. Told again
-  /// while it has no node, as before.
-  fn untold(&self, st: &Stat) -> bool {
+  /// Whether the guest is yet to hear that the name of `st`, at `path`, was made, which it then
+  /// has. Told again while it has no node, as before.
+  fn untold(&self, path: &[u8], st: &Stat) -> bool {
+    let known = self.known(path, st);
     let mut n = self.nodes.lock().unwrap();
     let key = (st.dev, st.ino);
-    if let Some(&id) = n.keys.get(&key) {
+    if let Some(id) = known {
       return n.ids.get_mut(&id).is_none_or(|x| !std::mem::replace(&mut x.told, true));
     }
 
@@ -1187,9 +1595,10 @@ impl Server {
 
   /// The guest knows the file, and as read-only: by another name, as a hard link.
   fn known_read_only(&self, st: &Stat) -> bool {
-    let n = self.nodes.lock().unwrap();
-    let node = n.keys.get(&(st.dev, st.ino)).and_then(|x| n.ids.get(x));
-    node.is_some_and(|x| x.place.class != Class::Rw)
+    let found = self.nodes.lock().unwrap().numbered_as(st);
+    let Some(id) = checked(found, st) else { return false };
+    let node = self.node(id);
+    node.is_ok_and(|x| x.place.class != Class::Rw)
   }
 
   /// The node, if the guest may change it where it is now: EROFS where it is read-only.
@@ -1198,18 +1607,53 @@ impl Server {
     read_write(self.node(id)?)
   }
 
-  /// The node, if the guest may change it by a file it opened: EROFS where read-only.
-  fn open_for_writing(&self, id: u64) -> Result<Node, i32> {
-    read_write(self.opened_node(id)?)
+  /// Whether the guest may change a file by its open file `h`: EROFS where read-only.
+  fn open_for_writing(&self, h: &Handle) -> Result<(), i32> {
+    match self.opened_class(h)? {
+      Class::Rw => Ok(()),
+      _ => Err(EROFS),
+    }
   }
 
-  /// Whether the guest may still read the node by a file it opened: ESTALE once moved on the Mac
+  /// Whether the guest may still read a file by its open file `h`: ESTALE once moved on the Mac
   /// to a hidden name, where what is written since is no longer the guest's.
-  fn open_for_reading(&self, id: u64) -> Result<(), i32> {
-    match self.opened_node(id)?.place.class {
+  fn open_for_reading(&self, h: &Handle) -> Result<(), i32> {
+    match self.opened_class(h)? {
       Class::Hidden => Err(ESTALE),
       _ => Ok(()),
     }
+  }
+
+  /// The class of the guest's open file `h`: its node's, or on a volume found by path where its
+  /// descriptor is now (`F_GETPATH`), found again as `opened_node` is. Removed or out of the share
+  /// it stays as it was; found nowhere, read-only at least: no failure gives the guest more.
+  fn opened_class(&self, h: &Handle) -> Result<Class, i32> {
+    let n = self.node(h.node)?;
+    if !n.by_path || n.kind == S_IFDIR {
+      return Ok(self.opened_node(h.node)?.place.class);
+    }
+
+    let moves = self.moves.load(Ordering::SeqCst);
+    let mut x = h.place.lock().unwrap();
+    if x.1 == moves && self.watched.load(Ordering::Relaxed) {
+      return Ok(x.0);
+    }
+
+    let fd = h.fd.as_raw_fd();
+    x.0 = match (mac::fstat(fd), mac::fd_path(fd)) {
+      // Removed, as on APFS by inode: no name of it left to protect.
+      (Ok(st), _) if st.nlink == 0 => x.0,
+      (Ok(st), Ok(path)) => match self.rel(path.as_bytes()) {
+        None => x.0,
+        Some(rel) if st.nlink == 1 => self.rules.path(rel).class,
+        // One of a hard link's names: the strictest found.
+        Some(rel) => self.rules.path(rel).class.max(x.0),
+      },
+      _ => x.0.max(Class::Ro),
+    };
+
+    x.1 = moves;
+    Ok(x.0)
   }
 
   /// The node of a file the guest opened, by its class as last found: found again only after a
@@ -1229,7 +1673,8 @@ impl Server {
   fn place(&self, id: u64) -> Result<(), i32> {
     let moves = self.moves.load(Ordering::SeqCst);
     let kind = self.node(id)?.kind;
-    // A directory takes its class in `located`.
+    // A directory takes its class in `located`. On a volume found by path the guest's open files
+    // take theirs by themselves (`opened_class`): the node's path may hold another file.
     match self.located(id) {
       Err(ESTALE) if kind != S_IFDIR => {}
       Err(e) => return Err(e),
@@ -1268,9 +1713,9 @@ impl Server {
   }
 
   /// Whether the guest may remove or move `name` from the directory node `parent`, open as
-  /// `dir`: ENOENT for a name it can't see, EROFS for what is read-only, EBUSY for a name a rule
-  /// holds.
-  fn may_remove(&self, parent: u64, dir: &OwnedFd, name: &CStr) -> Result<(), i32> {
+  /// `dir`, and the name to do it by: ENOENT for a name it can't see, EROFS for what is
+  /// read-only, EBUSY for a name a rule holds.
+  fn may_remove(&self, parent: u64, dir: &OwnedFd, name: &CStr) -> Result<CString, i32> {
     let p = self.writable(parent)?.place;
     let place = self.rules.child(p, name.to_bytes());
     match place.class {
@@ -1280,10 +1725,18 @@ impl Server {
       Class::Rw => {}
     }
 
-    // Byte for byte, as a lookup: another spelling may find a file its own name hides.
-    match other_spelling(dir.as_raw_fd(), name) {
-      Some(_) => Err(ENOENT),
-      None => Ok(()),
+    self.stored(p, dir, name).ok_or(ENOENT)
+  }
+
+  /// The name the volume keeps for the guest's `name` in `dir`, a folder at `parent`: `name`
+  /// where there's no file; None for another case, as a lookup finds none. Another
+  /// normalization is the volume's own (`spelled`), which exFAT removes by alone.
+  fn stored(&self, parent: Place, dir: &OwnedFd, name: &CStr) -> Option<CString> {
+    match self.stat_at(dir.as_raw_fd(), name) {
+      Ok((x, _)) if x == name.to_bytes() => Some(name.to_owned()),
+      Ok((x, _)) if self.spelled(parent, &x, name.to_bytes()) => CString::new(x).ok(),
+      Ok(_) => None,
+      Err(_) => Some(name.to_owned()),
     }
   }
 
@@ -1292,13 +1745,15 @@ impl Server {
   /// The guest's file opened as `fd` for `node`, at `place`; past `max_handles` ENFILE, as from
   /// a system with no more.
   fn add_handle(&self, node: u64, fd: OwnedFd) -> Result<u64, i32> {
+    // Found by its descriptor at its first use: the node's class may be another file's.
+    let class = self.node(node).map_or(Class::Hidden, |x| x.place.class);
     let mut handles = self.handles.lock().unwrap();
     if handles.len() >= self.max_handles {
       return Err(ENFILE);
     }
 
     let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-    handles.insert(fh, Arc::new(Handle { fd, node }));
+    handles.insert(fh, Arc::new(Handle { fd, node, place: Mutex::new((class, u64::MAX)) }));
     Ok(fh)
   }
 
@@ -1306,12 +1761,14 @@ impl Server {
     self.handles.lock().unwrap().get(&fh).cloned().ok_or(EINVAL)
   }
 
-  /// A file the guest has open for the node, if any: one open for writing, with `write`.
+  /// The file the guest opened last for the node, if any: one open for writing, with `write`.
+  /// On a volume found by path the node's open files may be several.
   fn handle_of(&self, id: u64, write: bool) -> Option<Arc<Handle>> {
     // SAFETY: fcntl on an open file.
     let writes = |x: &Handle| unsafe { libc::fcntl(x.fd.as_raw_fd(), libc::F_GETFL) } & 3 != 0;
     let handles = self.handles.lock().unwrap();
-    handles.values().find(|x| x.node == id && (!write || writes(x))).cloned()
+    let open = handles.iter().filter(|(_, x)| x.node == id && (!write || writes(x)));
+    open.max_by_key(|(fh, _)| **fh).map(|(_, x)| x.clone())
   }
 
   /// The open flags for the guest's file: FOPEN_KEEP_CACHE when it is as the guest last saw it,
@@ -1349,13 +1806,14 @@ impl Server {
     let (name, _) = name(r.args, size_of::<abi::CreateIn>())?;
     let place = self.may_make(r.h.nodeid, name, false)?;
     let dir = self.dir(r.h.nodeid)?;
-    let made = match mac::stat_at(dir.as_raw_fd(), name) {
+    let parent = self.node(r.h.nodeid)?.place;
+    let (made, stored) = match self.stat_at(dir.as_raw_fd(), name) {
       // Another spelling of the name would be opened, and maybe truncated, in its place.
-      Ok((stored, _)) if stored != name.to_bytes() => return Err(EEXIST),
+      Ok((stored, _)) if !self.spelled(parent, &stored, name.to_bytes()) => return Err(EEXIST),
       // A file the guest knows as read-only by another of its names.
       Ok((_, st)) if self.known_read_only(&st) => return Err(EROFS),
-      Ok(_) => false,
-      Err(_) => true,
+      Ok((stored, _)) => (false, stored),
+      Err(_) => (true, name.to_bytes().to_vec()),
     };
 
     let changes = self.mac_changes.load(Ordering::SeqCst);
@@ -1379,8 +1837,8 @@ impl Server {
 
     let st = mac::fstat(fd.as_raw_fd()).map_err(err)?;
     let fd = plain(fd, &st, flags)?;
-    let pdev = self.node(r.h.nodeid)?.dev;
-    let mut entry = self.entry(&st, pdev, place)?;
+    let p = self.node(r.h.nodeid)?;
+    let mut entry = self.entry(&st, r.h.nodeid, &p, &stored, place)?;
     self.told(entry.nodeid);
     // As in `entry_at`.
     if self.mac_changes.load(Ordering::SeqCst) != changes {
@@ -1399,7 +1857,7 @@ impl Server {
   fn read(&self, r: &Req) -> Res {
     let x: abi::ReadIn = arg(r.args, 0)?;
     let h = self.handle_fd(x.fh)?;
-    self.open_for_reading(h.node)?;
+    self.open_for_reading(&h)?;
     let at = size_of::<abi::OutHeader>();
     let len = (x.size.min(MAX_IO) as usize).min(r.chain.write_len().saturating_sub(at));
     let mut done = 0;
@@ -1428,7 +1886,7 @@ impl Server {
   fn write(&self, r: &Req) -> Res {
     let x: abi::WriteIn = arg(r.args, 0)?;
     let h = self.handle_fd(x.fh)?;
-    self.open_for_writing(h.node)?;
+    self.open_for_writing(&h)?;
 
     if x.write_flags & abi::WRITE_KILL_SUIDGID != 0 {
       kill_suidgid(h.fd.as_raw_fd());
@@ -1463,8 +1921,8 @@ impl Server {
   /// macOS clones only whole files into new ones, so this copies.
   fn copy(&self, x: &abi::CopyFileRangeIn) -> Result<u64, i32> {
     let (from, to) = (self.handle_fd(x.fh_in)?, self.handle_fd(x.fh_out)?);
-    self.open_for_reading(from.node)?;
-    self.open_for_writing(to.node)?;
+    self.open_for_reading(&from)?;
+    self.open_for_writing(&to)?;
 
     // To the source's end as it is now, which a copy into the same file would chase.
     let size = mac::fstat(from.fd.as_raw_fd()).map_err(err)?.size;
@@ -1513,11 +1971,11 @@ impl Server {
     // By a descriptor, as a name may lead to another file by the time it is used: the guest's
     // open file, one opened to truncate, which needs write permission anyway, or one opened for
     // this alone. By the name only where none opens.
-    let (handle, file);
+    let (handle, file, any);
     let fd = if v & abi::FATTR_FH != 0 {
       handle = self.handle_fd(x.fh)?;
-      // Its own node's class, not the one the request names.
-      self.open_for_writing(handle.node)?;
+      // Its own class, not the node's the request names.
+      self.open_for_writing(&handle)?;
 
       handle.fd.as_raw_fd()
     } else if v & abi::FATTR_SIZE != 0 && node.kind == S_IFREG {
@@ -1526,6 +1984,7 @@ impl Server {
       match self.open_node(id, libc::O_WRONLY | libc::O_NONBLOCK) {
         Err(ESTALE) => {
           handle = self.handle_of(id, true).ok_or(ESTALE)?;
+          self.open_for_writing(&handle)?;
           handle.fd.as_raw_fd()
         }
         x => {
@@ -1533,12 +1992,9 @@ impl Server {
           file.as_raw_fd()
         }
       }
-    } else if let Some(h) = self.handle_of(id, false) {
-      handle = h;
-      handle.fd.as_raw_fd()
-    } else if let Some(x) = self.open_any(id, node.kind)? {
-      file = x;
-      file.as_raw_fd()
+    } else if let Some(x) = self.file_fd(id, node.kind, true)? {
+      any = x;
+      any.as_raw_fd()
     } else {
       return self.setattr_at(id, node.kind, &x);
     };
@@ -1636,21 +2092,34 @@ impl Server {
     let bits = [(1, libc::RENAME_EXCL), (2, libc::RENAME_SWAP)];
     let f = bits.into_iter().filter(|&(l, _)| flags & l != 0).fold(0, |f, (_, m)| f | m);
     let (a, b) = (self.dir(from)?, self.dir(to)?);
-    self.may_remove(from, &a, old)?;
+    // As Linux's file systems without it: FAT takes the flag, and renames one over the other.
+    if flags & 2 != 0 && !mac::swaps(a.as_raw_fd()).map_err(err)? {
+      return Err(EINVAL);
+    }
+
+    let old = self.may_remove(from, &a, old)?;
     self.may_make(to, new, true)?;
     // An exchange moves the new name's file too.
     if flags & 2 != 0 {
       self.may_remove(to, &b, new)?;
-      self.may_make(from, old, true)?;
+      self.may_make(from, &old, true)?;
     }
 
-    // Another spelling of the new name would be replaced, unless it is the file renamed: a
-    // change of case.
-    if let Some(st) = other_spelling(b.as_raw_fd(), new)
-      && mac::stat_at(a.as_raw_fd(), old).map_or(true, |(_, x)| (x.dev, x.ino) != (st.dev, st.ino))
-    {
-      return Err(EEXIST);
-    }
+    // The new name in another normalization is the volume's name for it. In another case it
+    // would replace another file, unless it is the file renamed: a change of case.
+    let place = self.node(to)?.place;
+    let new = match self.stat_at(b.as_raw_fd(), new) {
+      Ok((x, _)) if self.spelled(place, &x, new.to_bytes()) => {
+        CString::new(x).map_err(|_| EINVAL)?
+      }
+      Ok((_, st))
+        if mac::stat_at(a.as_raw_fd(), &old)
+          .map_or(true, |(_, x)| (x.dev, x.ino) != (st.dev, st.ino)) =>
+      {
+        return Err(EEXIST);
+      }
+      _ => new.to_owned(),
+    };
 
     // SAFETY: NUL-terminated names in open directories.
     if unsafe { libc::renameatx_np(a.as_raw_fd(), old.as_ptr(), b.as_raw_fd(), new.as_ptr(), f) }
@@ -1659,7 +2128,44 @@ impl Server {
       return Err(os());
     }
 
+    self.renamed((from, &old), (to, &new), flags & 2 != 0);
     Ok(Out::Bytes(Vec::new()))
+  }
+
+  /// The guest removed `name` from the directory node `dir`: on a volume found by path, its node
+  /// is gone.
+  fn removed(&self, dir: u64, name: &CStr) {
+    // Paths found before another rename moved them are found again, as in `add`.
+    loop {
+      let moved = self.nodes.lock().unwrap().moved;
+      let Some(x) = self.child_of(dir, name) else { return };
+      if self.nodes.lock().unwrap().move_paths_at(moved, &[(&x, None)]) {
+        return;
+      }
+    }
+  }
+
+  /// The guest renamed `old` in the directory node `from` to `new` in `to`, or exchanged the two:
+  /// on a volume found by path, the nodes there move with their names, and one renamed over is
+  /// gone.
+  fn renamed(&self, (from, old): (u64, &CStr), (to, new): (u64, &CStr), exchange: bool) {
+    loop {
+      let moved = self.nodes.lock().unwrap().moved;
+      let (Some(a), Some(b)) = (self.child_of(from, old), self.child_of(to, new)) else { return };
+      let back = exchange.then_some(&a[..]);
+      if self.nodes.lock().unwrap().move_paths_at(moved, &[(&b, back), (&a, Some(&b))]) {
+        return;
+      }
+    }
+  }
+
+  /// The path of `name` in the directory node `dir`, on a volume found by path.
+  fn child_of(&self, dir: u64, name: &CStr) -> Option<Vec<u8>> {
+    if !self.node(dir).is_ok_and(|x| x.by_path) {
+      return None;
+    }
+
+    Some([self.path(dir).ok()?.as_bytes(), b"/", name.to_bytes()].concat())
   }
 
   /// The directory node's listing to read on at `offset`, the index of the next entry with `.`
@@ -1702,10 +2208,10 @@ impl Server {
     let x: abi::ReadIn = arg(r.args, 0)?;
     let id = r.h.nodeid;
     let listed = self.listing(id, x.offset)?;
-    let place = self.node(id)?.place;
+    let p = self.node(id)?;
     let fd = listed.fd.as_raw_fd();
     let changes = self.changes.load(Ordering::SeqCst);
-    let keep = |name: &[u8]| self.rules.child(place, name).class != Class::Hidden;
+    let keep = |name: &[u8]| self.rules.child(p.place, name).class != Class::Hidden;
     let mut list = listed.list.lock().unwrap();
     // A listing keeps only what the guest is about to read: from before that, as when another
     // reader took it meanwhile, it is listed again.
@@ -1769,7 +2275,7 @@ impl Server {
         // would keep; one counted once the node is made reaches its inode.
         let mut e = abi::EntryOut::default();
         if fresh {
-          e = self.entry(st, me.dev, self.rules.child(place, name)).unwrap_or_default();
+          e = self.entry(st, id, &p, name, self.rules.child(p.place, name)).unwrap_or_default();
           if e.nodeid != 0 && self.changes.load(Ordering::SeqCst) != changes {
             self.forget(e.nodeid, 1);
             e = abi::EntryOut::default();
@@ -1817,6 +2323,7 @@ impl Server {
     };
     let n = self.on_file(
       id,
+      false,
       // SAFETY: the calls write at most the buffer's size; the strings are NUL-terminated.
       |fd| unsafe {
         done(match name {
@@ -1867,6 +2374,7 @@ impl Server {
     let done = |r: i32| if r == 0 { Ok(Out::Bytes(Vec::new())) } else { Err(os()) };
     self.on_file(
       r.h.nodeid,
+      true,
       // SAFETY: NUL-terminated strings and a value of its length.
       |fd| done(unsafe { libc::fsetxattr(fd, name.as_ptr(), v, len, 0, opts) }),
       // SAFETY: as for a descriptor.
@@ -1903,13 +2411,49 @@ fn inval_inode(ino: u64, off: i64) -> Vec<u8> {
   note(abi::NOTIFY_INVAL_INODE, &[abi::bytes(&x)])
 }
 
-/// The file `name` finds in `dir` when it is stored under another spelling: a case- or
-/// normalization-insensitive volume would open or replace it for `name`.
-fn other_spelling(dir: RawFd, name: &CStr) -> Option<Stat> {
-  match mac::stat_at(dir, name) {
-    Ok((stored, st)) if stored != name.to_bytes() => Some(st),
+/// Whether two paths are one name on every volume: alike but for the normalization.
+fn same_name(a: &[u8], b: &[u8]) -> bool {
+  a == b || mac::decomposed(a) == mac::decomposed(b)
+}
+
+/// Whether the Mac's change of a name reaches the guest's spelling `name` (`spellings`): in
+/// either normalization.
+fn noted(name: &[u8]) -> bool {
+  name.is_ascii() || mac::composed(name) == name || mac::decomposed(name) == name
+}
+
+/// `name` and its other normalizations, by each of which the guest finds the file.
+fn spellings(name: &[u8]) -> Vec<Vec<u8>> {
+  let mut out = vec![name.to_vec()];
+  if !name.is_ascii() {
+    for x in [mac::composed(name), mac::decomposed(name)] {
+      if !out.contains(&x) {
+        out.push(x);
+      }
+    }
+  }
+
+  out
+}
+
+/// Whether the volume of `st`, found at `path`, finds no path by inode: `fsgetpath` can't there
+/// (ENOTSUP on exFAT and FAT). None for what tells nothing: a file renamed or removed meanwhile,
+/// or an error that may pass.
+fn finds_no_path(st: &Stat, path: &[u8]) -> Option<bool> {
+  match mac::path(st.dev, st.ino) {
+    Ok(x) if x.as_bytes() == path => Some(false),
+    Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP)) => Some(true),
     _ => None,
   }
+}
+
+/// The node of `found` if it is the file of `st`: on a volume found by path, while the node's
+/// path holds that file, looked at outside the nodes' lock, as a slow volume would hold up every
+/// request.
+fn checked(found: Found, st: &Stat) -> Option<u64> {
+  let (id, path) = found?;
+  let same = |x: Stat| (x.dev, x.ino) == (st.dev, st.ino);
+  path.is_none_or(|x| lstat(&x).is_some_and(same)).then_some(id)
 }
 
 /// A path's directory and name: `/a/b` is `/a` and `b`, `/a` is `/` and `a`.
@@ -1988,6 +2532,15 @@ fn read_write(n: Node) -> Result<Node, i32> {
   match n.place.class {
     Class::Rw => Ok(n),
     _ => Err(EROFS),
+  }
+}
+
+/// ESTALE for a node's path that leads nowhere: its file is gone, removed or moved away, or a
+/// symlink stands where a folder on the way was.
+fn gone(e: i32) -> i32 {
+  match e {
+    ENOENT | ENOTDIR | ELOOP => ESTALE,
+    x => x,
   }
 }
 
@@ -2194,7 +2747,12 @@ mod tests {
 
     /// A server on a folder with `files` in it (a name ending in `/` a folder), and `rules`.
     fn with(name: &str, files: &[&str], rules: Rules) -> T {
-      let dir = std::env::temp_dir().join(format!("lodka-fs-{name}-{}", std::process::id()));
+      T::on(&std::env::temp_dir(), name, files, rules)
+    }
+
+    /// As `with`, in `base`, maybe on another volume.
+    fn on(base: &Path, name: &str, files: &[&str], rules: Rules) -> T {
+      let dir = base.join(format!("lodka-fs-{name}-{}", std::process::id()));
       let _ = std::fs::remove_dir_all(&dir);
       std::fs::create_dir_all(&dir).unwrap();
       for x in files {
@@ -2657,6 +3215,43 @@ mod tests {
     let n = t.s.changed(&path("f"), 0x200);
     assert_eq!(code(&n[0]).unwrap().0, abi::NOTIFY_DELETE);
     assert_eq!(code(&t.s.changed(&path("f"), 0x1)[0]).unwrap(), (abi::NOTIFY_INC_EPOCH, 16, 0));
+  }
+
+  /// A name, there or missing, is cached only in a spelling the Mac's notes of it reach, either
+  /// normalization: one mixed (`é` and `o` with U+0308) would stay as it was once the Mac made or
+  /// removed it.
+  #[test]
+  fn names_are_cached_as_the_mac_notes_them() {
+    let mut t = T::new("noted-spelling");
+    t.s.watched();
+    for x in ["a", "\u{e9}-\u{f6}", "e\u{301}-o\u{308}"] {
+      let e = t.lookup(abi::ROOT_ID, x).map(|x| (x.nodeid, x.entry_valid > 0));
+      assert_eq!(e, Ok((0, true)), "{x}");
+    }
+
+    assert_eq!(t.lookup(abi::ROOT_ID, "\u{e9}-o\u{308}").map(|x| x.nodeid), Err(ENOENT));
+    std::fs::write(t.dir.join("\u{e9}-\u{f6}"), b"").unwrap();
+    assert!(t.lookup(abi::ROOT_ID, "\u{e9}-\u{f6}").unwrap().entry_valid > 0);
+    assert_eq!(t.lookup(abi::ROOT_ID, "\u{e9}-o\u{308}").unwrap().entry_valid, 0);
+  }
+
+  /// The guest finds a name in either normalization: the Mac's change of it reaches both, as
+  /// the guest may have looked it up, or found it missing, by either.
+  #[test]
+  fn mac_changes_reach_names_in_any_normalization() {
+    let t = T::new("changed-spelling");
+    let path = t.mac_path("e\u{301}");
+    let names = |n: &[Vec<u8>], code: i32, at: usize| -> Vec<String> {
+      let n = n.iter().filter(|x| abi::read::<abi::OutHeader>(x).unwrap().error == code);
+      n.map(|x| String::from_utf8(x[at..x.len() - 1].to_vec()).unwrap()).collect()
+    };
+
+    std::fs::write(t.dir.join("e\u{301}"), b"").unwrap();
+    let n = t.s.changed(&path, 0x100);
+    assert_eq!(names(&n, abi::NOTIFY_INVAL_ENTRY, 32), ["e\u{301}", "\u{e9}"]);
+    std::fs::remove_file(t.dir.join("e\u{301}")).unwrap();
+    let n = t.s.changed(&path, 0x200);
+    assert_eq!(names(&n, abi::NOTIFY_DELETE, 40), ["e\u{301}", "\u{e9}"]);
   }
 
   #[test]
@@ -3678,10 +4273,25 @@ mod tests {
   /// its folder: nothing changes it through that file.
   #[test]
   fn open_files_moved_under_read_only_rules_are_read_only() {
+    open_files_moved_under_read_only_rules(false);
+  }
+
+  #[test]
+  fn open_files_moved_under_read_only_rules_by_path_are_read_only() {
+    open_files_moved_under_read_only_rules(true);
+  }
+
+  /// On a volume found by path (`by_path`) too, where the Mac's move takes the node's path.
+  fn open_files_moved_under_read_only_rules(by_path: bool) {
     let mut rules = Rules::new(false);
     rules.add(Path::new("ro"), true);
-    let mut t = T::with("ro-move-open", &["ro/", "rw/f", "rw/d/g", "rw/src"], rules);
+    let name = format!("ro-move-open-{by_path}");
+    let mut t = T::with(&name, &["ro/", "rw/f", "rw/d/g", "rw/src"], rules);
     t.s.watched();
+    if by_path {
+      t.s.found_by_path();
+    }
+
     let rw = t.lookup(abi::ROOT_ID, "rw").unwrap().nodeid;
     let src = t.lookup(rw, "src").unwrap().nodeid;
     let from = t.open(src, 0).unwrap();
@@ -3744,10 +4354,25 @@ mod tests {
   /// is not the guest's to read.
   #[test]
   fn open_files_moved_to_hidden_names_are_not_read() {
+    open_files_moved_to_hidden_names(false);
+  }
+
+  #[test]
+  fn open_files_moved_to_hidden_names_by_path_are_not_read() {
+    open_files_moved_to_hidden_names(true);
+  }
+
+  /// On a volume found by path (`by_path`) too, where the Mac's move takes the node's path.
+  fn open_files_moved_to_hidden_names(by_path: bool) {
     let mut rules = Rules::new(false);
     rules.home(Path::new(""));
-    let mut t = T::with("hidden-move-read", &["visible/f", "visible/g"], rules);
+    let name = format!("hidden-move-read-{by_path}");
+    let mut t = T::with(&name, &["visible/f", "visible/g"], rules);
     t.s.watched();
+    if by_path {
+      t.s.found_by_path();
+    }
+
     let d = t.lookup(abi::ROOT_ID, "visible").unwrap().nodeid;
     let f = t.lookup(d, "f").unwrap().nodeid;
     let g = t.lookup(d, "g").unwrap().nodeid;
@@ -3772,6 +4397,211 @@ mod tests {
     let gx = abi::GetxattrIn { size: 64, padding: 0 };
     let args = cat(&[abi::bytes(&gx), &z("user.k")]);
     assert_eq!(t.call(abi::GETXATTR, f, &args, 64).0, -ESTALE);
+  }
+
+  /// On a volume found by path, the guest opens a file again before the Mac's move of it is
+  /// told, and gets the one made in its place: each file it has open takes the class of where it
+  /// is, the moved one read-only, the new one not.
+  #[test]
+  fn files_open_twice_by_path_take_each_its_place() {
+    let mut rules = Rules::new(false);
+    rules.add(Path::new("ro"), true);
+    let mut t = T::with("by-path-open-twice", &["ro/", "rw/f"], rules);
+    t.s.watched();
+    t.s.found_by_path();
+    let rw = t.lookup(abi::ROOT_ID, "rw").unwrap().nodeid;
+    let f = t.lookup(rw, "f").unwrap().nodeid;
+    let moved = t.open(f, 2).unwrap();
+
+    std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
+    std::fs::write(t.dir.join("rw/f"), b"new").unwrap();
+    let again = t.open(f, 2).unwrap();
+    t.s.changed(&t.mac_path("rw/f"), 0x800);
+    t.s.changed(&t.mac_path("ro/f"), 0x800);
+
+    for (fh, want) in [(moved, -EROFS), (again, 0)] {
+      let w = abi::WriteIn { fh, size: 1, ..Default::default() };
+      assert_eq!(t.call(abi::WRITE, f, &cat(&[abi::bytes(&w), b"x"]), 16).0, want);
+    }
+
+    assert_eq!(std::fs::read(t.dir.join("ro/f")).unwrap(), b"secret");
+    assert_eq!(std::fs::read(t.dir.join("rw/f")).unwrap(), b"xew");
+  }
+
+  /// On a volume found by path, the guest's open of a file ends after a stat found the file made
+  /// in its place on the Mac, and its move told: the open file takes the class of where it is.
+  #[test]
+  fn files_opened_by_path_during_a_stat_take_their_place() {
+    let mut rules = Rules::new(false);
+    rules.add(Path::new("ro"), true);
+    let mut t = T::with("by-path-open-stat", &["ro/", "rw/f"], rules);
+    t.s.watched();
+    t.s.found_by_path();
+    let rw = t.lookup(abi::ROOT_ID, "rw").unwrap().nodeid;
+    let f = t.lookup(rw, "f").unwrap().nodeid;
+    let fd = t.s.open_node(f, libc::O_RDWR).unwrap();
+
+    std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
+    std::fs::write(t.dir.join("rw/f"), b"new").unwrap();
+    t.s.changed(&t.mac_path("rw/f"), 0x800);
+    t.s.changed(&t.mac_path("ro/f"), 0x800);
+    assert!(getattr(&mut t, f).is_ok());
+    let fh = t.s.add_handle(f, fd).unwrap();
+
+    let w = abi::WriteIn { fh, size: 1, ..Default::default() };
+    assert_eq!(t.call(abi::WRITE, f, &cat(&[abi::bytes(&w), b"x"]), 16).0, -EROFS);
+    assert_eq!(std::fs::read(t.dir.join("ro/f")).unwrap(), b"secret");
+  }
+
+  /// On a volume found by path, a file the guest has open, moved on the Mac where it is
+  /// read-only, another made at its path, then moved out of the share: it stays read-only.
+  #[test]
+  fn files_moved_by_path_out_of_the_share_stay_as_they_were() {
+    let mut rules = Rules::new(false);
+    rules.add(Path::new("ro"), true);
+    let mut t = T::with("by-path-moved-out", &["ro/", "rw/f"], rules);
+    t.s.watched();
+    t.s.found_by_path();
+    let rw = t.lookup(abi::ROOT_ID, "rw").unwrap().nodeid;
+    let f = t.lookup(rw, "f").unwrap().nodeid;
+    let fh = t.open(f, 2).unwrap();
+    let w = abi::WriteIn { fh, size: 1, ..Default::default() };
+    let args = cat(&[abi::bytes(&w), b"x"]);
+
+    std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
+    std::fs::write(t.dir.join("rw/f"), b"new").unwrap();
+    t.s.changed(&t.mac_path("rw/f"), 0x800);
+    t.s.changed(&t.mac_path("ro/f"), 0x800);
+    assert_eq!(t.call(abi::WRITE, f, &args, 16).0, -EROFS);
+
+    let out = t.dir.with_extension("out");
+    std::fs::rename(t.dir.join("ro/f"), &out).unwrap();
+    t.s.changed(&t.mac_path("ro/f"), 0x800);
+    assert!(getattr(&mut t, f).is_ok());
+    assert_eq!(t.call(abi::WRITE, f, &args, 16).0, -EROFS);
+    assert_eq!(std::fs::read(&out).unwrap(), b"secret");
+    std::fs::remove_file(&out).unwrap();
+  }
+
+  /// On a volume found by path, a file with two names the guest has open, moved on the Mac where
+  /// it is read-only: one of its names, the strictest found holds. Its other name removed too,
+  /// APFS finds no path for it at once (ENOENT), and a file found nowhere is read-only at least.
+  #[test]
+  fn files_open_by_path_found_nowhere_are_read_only() {
+    for removed in [false, true] {
+      let mut rules = Rules::new(false);
+      rules.add(Path::new("ro"), true);
+      let mut t = T::with(&format!("by-path-nowhere-{removed}"), &["ro/", "rw/f"], rules);
+      t.s.found_by_path();
+      std::fs::hard_link(t.dir.join("rw/f"), t.dir.join("rw/g")).unwrap();
+      let rw = t.lookup(abi::ROOT_ID, "rw").unwrap().nodeid;
+      let f = t.lookup(rw, "f").unwrap().nodeid;
+      let fh = t.open(f, 2).unwrap();
+
+      std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
+      if removed {
+        std::fs::remove_file(t.dir.join("rw/g")).unwrap();
+      }
+
+      let w = abi::WriteIn { fh, size: 1, ..Default::default() };
+      let args = cat(&[abi::bytes(&w), b"x"]);
+      assert_eq!(t.call(abi::WRITE, f, &args, 16).0, -EROFS, "{removed}");
+      assert_eq!(std::fs::read(t.dir.join("ro/f")).unwrap(), b"secret");
+    }
+  }
+
+  /// A share given by another path to it than the Mac gives its files (`/System/Volumes/Data`
+  /// before `/private/var`): a file the guest has open, moved where it is read-only, is so.
+  #[test]
+  fn shares_are_spelled_as_the_mac_spells_their_files() {
+    let data = Path::new("/System/Volumes/Data");
+    let tmp = std::env::temp_dir().canonicalize().unwrap();
+    let base = data.join(tmp.strip_prefix("/").unwrap());
+    if !base.is_dir() {
+      return; // not on the system's volume
+    }
+
+    let mut rules = Rules::new(false);
+    rules.add(Path::new("ro"), true);
+    let mut t = T::on(&base, "spelled-root", &["ro/", "rw/f"], rules);
+    assert!(t.s.root().to_bytes().starts_with(tmp.as_os_str().as_bytes()));
+    t.s.watched();
+    t.s.found_by_path();
+    let rw = t.lookup(abi::ROOT_ID, "rw").unwrap().nodeid;
+    let f = t.lookup(rw, "f").unwrap().nodeid;
+    let fh = t.open(f, 2).unwrap();
+
+    std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
+    let root = t.s.root().to_bytes().to_vec();
+    t.s.changed(&[&root[..], b"/rw/f"].concat(), 0x800);
+    t.s.changed(&[&root[..], b"/ro/f"].concat(), 0x800);
+    let w = abi::WriteIn { fh, size: 1, ..Default::default() };
+    assert_eq!(t.call(abi::WRITE, f, &cat(&[abi::bytes(&w), b"x"]), 16).0, -EROFS);
+    assert_eq!(std::fs::read(t.dir.join("ro/f")).unwrap(), b"secret");
+  }
+
+  /// On a volume found by path, the Mac moves a file the guest has open where it is read-only, or
+  /// to a hidden name, and makes another at its path: a stat or an open by the node, which finds
+  /// that one, leaves the moved file as strict.
+  #[test]
+  fn files_moved_by_path_stay_strict_after_a_stat_or_an_open() {
+    for (to, how) in [("ro/f", "getattr"), ("ro/f", "open"), (".f", "getattr"), (".f", "open")] {
+      let mut rules = Rules::new(false);
+      rules.home(Path::new(""));
+      rules.add(Path::new("ro"), true);
+      let name = format!("by-path-strict-{}-{how}", to.len());
+      let mut t = T::with(&name, &["ro/", "rw/f"], rules);
+      t.s.watched();
+      t.s.found_by_path();
+      let rw = t.lookup(abi::ROOT_ID, "rw").unwrap().nodeid;
+      let f = t.lookup(rw, "f").unwrap().nodeid;
+      let fh = t.open(f, 2).unwrap();
+
+      std::fs::rename(t.dir.join("rw/f"), t.dir.join(to)).unwrap();
+      std::fs::write(t.dir.join("rw/f"), b"new").unwrap();
+      t.s.changed(&t.mac_path("rw/f"), 0x800);
+      t.s.changed(&t.mac_path(to), 0x800);
+      match how {
+        "getattr" => drop(getattr(&mut t, f)),
+        _ => drop(t.open(f, 0)),
+      }
+
+      let w = abi::WriteIn { fh, size: 1, ..Default::default() };
+      let wrote = t.call(abi::WRITE, f, &cat(&[abi::bytes(&w), b"x"]), 16).0;
+      let rd = abi::ReadIn { fh, size: 64, ..Default::default() };
+      let read = t.call(abi::READ, f, abi::bytes(&rd), 64).0;
+      match to {
+        "ro/f" => assert_eq!(wrote, -EROFS, "{to} {how}"),
+        _ => assert_eq!(read, -ESTALE, "{to} {how}"),
+      }
+
+      assert_eq!(std::fs::read(t.dir.join(to)).unwrap(), b"secret", "{to} {how}");
+    }
+  }
+
+  /// On a volume found by path, a file the Mac saved over is the one at the path: a change by
+  /// the name reaches it, not the old one the guest still has open.
+  #[test]
+  fn files_saved_over_by_path_change_at_the_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut t = T::with("by-path-saved-over", &["f"], Rules::new(false));
+    t.s.watched();
+    t.s.found_by_path();
+    let f = t.lookup(abi::ROOT_ID, "f").unwrap().nodeid;
+    let fh = t.open(f, 0).unwrap();
+
+    std::fs::write(t.dir.join("f.tmp"), b"new").unwrap();
+    std::fs::rename(t.dir.join("f.tmp"), t.dir.join("f")).unwrap();
+    t.s.changed(&t.mac_path("f.tmp"), 0x800);
+    t.s.changed(&t.mac_path("f"), 0x800);
+
+    let sa = abi::SetattrIn { valid: abi::FATTR_MODE, mode: 0o600, ..Default::default() };
+    assert_eq!(t.call(abi::SETATTR, f, abi::bytes(&sa), 256).0, 0);
+    let mode = std::fs::metadata(t.dir.join("f")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let rd = abi::ReadIn { fh, size: 64, ..Default::default() };
+    assert_eq!(t.call(abi::READ, f, abi::bytes(&rd), 64), (0, b"secret".to_vec()));
   }
 
   /// A folder the guest has open, moved on the Mac to a hidden name: nothing changes it.
@@ -3827,5 +4657,531 @@ mod tests {
     let op = abi::OpenIn { flags: 0, open_flags: abi::OPEN_KILL_SUIDGID };
     assert_eq!(t.call(abi::OPEN, f, abi::bytes(&op), 64).0, 0);
     assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o7777, 0o6755);
+  }
+
+  impl Server {
+    /// Keeps the nodes' paths as on a volume that finds none by inode, as exFAT: here, on APFS.
+    fn found_by_path(&self) {
+      let mut n = self.nodes.lock().unwrap();
+      let root = n.ids.get_mut(&abi::ROOT_ID).unwrap();
+      root.by_path = true;
+      let dev = root.dev;
+      n.vols.insert(dev, true);
+      n.set_path(abi::ROOT_ID, Some(Arc::from(self.root.as_bytes())));
+    }
+  }
+
+  fn getattr(t: &mut T, node: u64) -> Result<abi::Attr, i32> {
+    match t.call(abi::GETATTR, node, abi::bytes(&abi::GetattrIn::default()), 256) {
+      (0, b) => Ok(abi::read::<abi::AttrOut>(&b).unwrap().attr),
+      (e, _) => Err(-e),
+    }
+  }
+
+  /// The node's file as the guest reads it: opened, read, closed.
+  fn read(t: &mut T, node: u64) -> Result<Vec<u8>, i32> {
+    let fh = open_fh(t, abi::OPEN, node, 0)?;
+    let rd = abi::ReadIn { fh, offset: 0, size: 4096, ..Default::default() };
+    let (e, b) = t.call(abi::READ, node, abi::bytes(&rd), 4096);
+    t.call(abi::RELEASE, node, abi::bytes(&abi::ReleaseIn { fh, ..Default::default() }), 0);
+    if e != 0 {
+      return Err(-e);
+    }
+
+    Ok(b)
+  }
+
+  /// Makes `name` in `parent` holding `data`, as the guest's `echo > name`: its node.
+  fn create(t: &mut T, parent: u64, name: &str, data: &[u8]) -> u64 {
+    let c = abi::CreateIn { flags: 0o1102, mode: 0o100644, ..Default::default() }; // O_TRUNC
+    let (e, b) = t.call(abi::CREATE, parent, &cat(&[abi::bytes(&c), &z(name)]), 256);
+    assert_eq!(e, 0, "create {name}");
+    let entry: abi::EntryOut = abi::read(&b).unwrap();
+    let fh = abi::read::<abi::OpenOut>(&b[size_of::<abi::EntryOut>()..]).unwrap().fh;
+    let w = abi::WriteIn { fh, size: data.len() as u32, ..Default::default() };
+    let (e, _) = t.call(abi::WRITE, entry.nodeid, &cat(&[abi::bytes(&w), data]), 16);
+    assert_eq!(e, 0, "write {name}");
+    t.call(abi::RELEASE, entry.nodeid, abi::bytes(&abi::ReleaseIn { fh, ..Default::default() }), 0);
+    entry.nodeid
+  }
+
+  /// The nodes whose attributes and pages a change drops.
+  fn dropped(notes: &[Vec<u8>]) -> Vec<u64> {
+    let x = notes
+      .iter()
+      .filter(|x| abi::read::<abi::OutHeader>(x).unwrap().error == abi::NOTIFY_INVAL_INODE);
+    x.map(|x| abi::read::<abi::NotifyInvalInodeOut>(&x[16..]).unwrap().ino).collect()
+  }
+
+  /// What a container does in a shared folder (compat.py's F17): lists, reads, writes, makes,
+  /// renames and removes, and sees the Mac's edits.
+  fn works(t: &mut T) {
+    std::fs::write(t.dir.join("a.txt"), b"hello").unwrap();
+    std::fs::create_dir(t.dir.join("sub")).unwrap();
+    std::fs::write(t.dir.join("sub/b"), b"").unwrap();
+    assert_eq!(t.list(abi::ROOT_ID), ["a.txt", "sub"]);
+    let a = t.lookup(abi::ROOT_ID, "a.txt").unwrap();
+    assert_eq!(a.attr.size, 5);
+    assert_eq!(read(t, a.nodeid).unwrap(), b"hello");
+    let sub = t.lookup(abi::ROOT_ID, "sub").unwrap().nodeid;
+    assert_eq!(t.list(sub), ["b"]);
+
+    // Listed with attributes, each file a node of its own, reached again.
+    let rd = abi::ReadIn { size: 4096, ..Default::default() };
+    let (e, b) = t.call(abi::READDIRPLUS, abi::ROOT_ID, abi::bytes(&rd), 4096);
+    assert_eq!(e, 0);
+    let mut at = 0;
+    let mut listed = Vec::new();
+    while at < b.len() {
+      let entry: abi::EntryOut = abi::read(&b[at..]).unwrap();
+      let d: abi::Dirent = abi::read(&b[at + size_of::<abi::EntryOut>()..]).unwrap();
+      if entry.nodeid != 0 {
+        listed.push((entry.nodeid, entry.attr.size));
+      }
+
+      at += abi::direntplus_size(d.namelen as usize);
+    }
+
+    listed.sort();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.contains(&(a.nodeid, 5)) && listed.iter().any(|x| x.0 == sub));
+    for (node, _) in listed {
+      assert!(getattr(t, node).is_ok());
+    }
+
+    let new = create(t, abi::ROOT_ID, "new.txt", b"hi");
+    let m = abi::MkdirIn { mode: 0o755, umask: 0 };
+    let (e, b) = t.call(abi::MKDIR, abi::ROOT_ID, &cat(&[abi::bytes(&m), &z("made")]), 256);
+    assert_eq!(e, 0);
+    let made = abi::read::<abi::EntryOut>(&b).unwrap().nodeid;
+    let f = create(t, made, "f", b"");
+    let now = abi::FATTR_MTIME | abi::FATTR_MTIME_NOW | abi::FATTR_ATIME | abi::FATTR_ATIME_NOW;
+    let sa = abi::SetattrIn { valid: now, ..Default::default() };
+    assert_eq!(t.call(abi::SETATTR, f, abi::bytes(&sa), 256).0, 0, "touch");
+
+    // Moved into a folder, then the folder renamed: the same nodes, reached where they are.
+    assert_eq!(t.rename(abi::ROOT_ID, "new.txt", made, "moved.txt"), 0);
+    assert_eq!(t.lookup(made, "moved.txt").unwrap().nodeid, new);
+    assert_eq!(t.rename(abi::ROOT_ID, "made", abi::ROOT_ID, "made2"), 0);
+    assert_eq!(t.lookup(abi::ROOT_ID, "made2").unwrap().nodeid, made);
+    assert_eq!(t.lookup(abi::ROOT_ID, "made").unwrap_err(), ENOENT);
+    assert_eq!(read(t, new).unwrap(), b"hi");
+    assert_eq!(getattr(t, f).unwrap().size, 0);
+    assert_eq!(t.list(made), ["f", "moved.txt"]);
+
+    // The Mac's edit drops what the guest cached of the file.
+    std::fs::write(t.dir.join("a.txt"), b"hello again").unwrap();
+    assert_eq!(dropped(&t.s.changed(&t.mac_path("a.txt"), 0x1000)), [a.nodeid]);
+    assert_eq!(read(t, a.nodeid).unwrap(), b"hello again");
+
+    for name in ["moved.txt", "f"] {
+      assert_eq!(t.call(abi::UNLINK, made, &z(name), 0).0, 0, "{name}");
+    }
+
+    assert_eq!(t.call(abi::RMDIR, abi::ROOT_ID, &z("made2"), 0).0, 0);
+    assert_eq!(t.list(abi::ROOT_ID), ["a.txt", "sub"]);
+    assert_eq!(getattr(t, new).unwrap_err(), ESTALE);
+
+    // Two names exchanged, or EINVAL where the volume can't: never one renamed over the other.
+    std::fs::write(t.dir.join("sub/c"), b"c").unwrap();
+    let rn = abi::Rename2In { newdir: sub, flags: 2, padding: 0 };
+    let (e, _) = t.call(abi::RENAME2, sub, &cat(&[abi::bytes(&rn), &z("b"), &z("c")]), 0);
+    let want: [&[u8]; 2] = if e == 0 { [b"c", b""] } else { [b"", b"c"] };
+    assert!(e == 0 || e == -EINVAL, "{e}");
+    assert_eq!(["b", "c"].map(|x| std::fs::read(t.dir.join("sub").join(x)).unwrap()), want);
+
+    // Linux spells names composed, HFS+, exFAT and FAT keep them decomposed: the guest's
+    // spelling finds what it made, and what the Mac made.
+    std::fs::create_dir(t.dir.join("e\u{301}")).unwrap();
+    std::fs::write(t.dir.join("e\u{301}/e\u{301}.txt"), b"mac").unwrap();
+    let e = t.lookup(abi::ROOT_ID, "\u{e9}").unwrap().nodeid;
+    assert_eq!(t.lookup(abi::ROOT_ID, "e\u{301}").unwrap().nodeid, e);
+    let m = abi::MkdirIn { mode: 0o755, umask: 0 };
+    assert_eq!(t.call(abi::MKDIR, e, &cat(&[abi::bytes(&m), &z("\u{e9}")]), 256).0, 0);
+    assert!(t.lookup(e, "\u{e9}").is_ok());
+    let txt = create(t, e, "\u{e9}.txt", b"new");
+    assert_eq!(t.lookup(e, "e\u{301}.txt").unwrap().nodeid, txt);
+    assert_eq!(read(t, txt).unwrap(), b"new");
+
+    // Saved over, then removed, by the guest's spelling.
+    let saved = create(t, e, "tmp", b"saved");
+    assert_eq!(t.rename(e, "tmp", e, "\u{e9}.txt"), 0);
+    assert_eq!(t.lookup(e, "\u{e9}.txt").unwrap().nodeid, saved);
+    assert_eq!(std::fs::read(t.dir.join("e\u{301}/e\u{301}.txt")).unwrap(), b"saved");
+    assert_eq!(t.list(e).len(), 2);
+    assert_eq!(t.call(abi::UNLINK, e, &z("\u{e9}.txt"), 0).0, 0);
+    assert_eq!(t.call(abi::RMDIR, e, &z("\u{e9}"), 0).0, 0);
+    assert_eq!(t.call(abi::RMDIR, abi::ROOT_ID, &z("\u{e9}"), 0).0, 0);
+    assert_eq!(t.list(abi::ROOT_ID), ["a.txt", "sub"]);
+  }
+
+  /// On APFS each node is found by its inode, as fast as before: no paths kept.
+  #[test]
+  fn folders_work() {
+    let mut t = T::new("works");
+    works(&mut t);
+    let n = t.s.nodes.lock().unwrap();
+    assert!(!n.ids[&abi::ROOT_ID].by_path);
+    assert!(n.paths.is_empty() && n.at.is_empty() && n.keys.len() > 1);
+    drop(n);
+
+    let st = mac::lstat(&CString::new(t.mac_path("a.txt")).unwrap()).unwrap();
+    assert_eq!(finds_no_path(&st, t.mac_path("a.txt").as_slice()), Some(false));
+    // Only a volume that can't find paths is found by path: a file renamed or removed meanwhile,
+    // or an error that may pass, tells nothing.
+    assert_eq!(finds_no_path(&st, b"/elsewhere"), None, "renamed");
+    let gone = Stat { ino: u64::MAX >> 1, ..st };
+    assert_eq!(finds_no_path(&gone, b"/elsewhere"), None, "removed");
+  }
+
+  #[test]
+  fn folders_work_where_no_inode_finds_a_path() {
+    let mut t = T::new("works-by-path");
+    t.s.found_by_path();
+    works(&mut t);
+    let n = t.s.nodes.lock().unwrap();
+    assert!(n.ids.values().all(|x| x.by_path));
+    assert_eq!(n.at.len(), n.paths.len());
+  }
+
+  /// On a volume that finds no path by inode (exFAT, FAT), a node keeps the path the guest found
+  /// it by and moved it to, and is the file there of its kind. A file the Mac moves or removes is
+  /// gone, as one removed is, and its name finds the file there now.
+  #[test]
+  fn nodes_keep_their_paths_where_no_inode_finds_one() {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut t = T::with("by-path", &["x", "y", "p", "q/r", "m", "c"], Rules::new(false));
+    t.s.found_by_path();
+    let [x, y, p, q, m, c] = ["x", "y", "p", "q", "m", "c"].map(|n| t.lookup(abi::ROOT_ID, n));
+    let [x, y, p, q, m, c] = [x, y, p, q, m, c].map(|e| e.unwrap().nodeid);
+    let r = t.lookup(q, "r").unwrap().nodeid;
+
+    // Moved over another: that one is gone, but for what the guest has open of it.
+    let fh = open_fh(&mut t, abi::OPEN, y, 0).unwrap();
+    assert_eq!(t.rename(abi::ROOT_ID, "x", abi::ROOT_ID, "y"), 0);
+    assert_eq!(t.lookup(abi::ROOT_ID, "y").unwrap().nodeid, x);
+    assert_eq!(getattr(&mut t, y).unwrap().nlink, 0);
+    let rd = abi::ReadIn { fh, size: 64, ..Default::default() };
+    assert_eq!(t.call(abi::READ, y, abi::bytes(&rd), 64), (0, b"secret".to_vec()));
+    t.call(abi::RELEASE, y, abi::bytes(&abi::ReleaseIn { fh, ..Default::default() }), 0);
+    assert_eq!(getattr(&mut t, y).unwrap_err(), ESTALE);
+
+    // Exchanged, a folder with what is in it.
+    let rn = abi::Rename2In { newdir: abi::ROOT_ID, flags: 2, padding: 0 };
+    let (e, _) = t.call(abi::RENAME2, abi::ROOT_ID, &cat(&[abi::bytes(&rn), &z("p"), &z("q")]), 0);
+    assert_eq!(e, 0);
+    assert_eq!(getattr(&mut t, q).unwrap().mode & S_IFMT, S_IFDIR);
+    assert_eq!(t.lookup(abi::ROOT_ID, "p").unwrap().nodeid, q);
+    assert_eq!(t.lookup(abi::ROOT_ID, "q").unwrap().nodeid, p);
+    assert_eq!(read(&mut t, r).unwrap(), b"secret");
+
+    // Removed, then made again: another node.
+    assert_eq!(t.call(abi::UNLINK, abi::ROOT_ID, &z("y"), 0).0, 0);
+    std::fs::write(t.dir.join("y"), b"new").unwrap();
+    assert_eq!(getattr(&mut t, x).unwrap_err(), ESTALE);
+    assert_ne!(t.lookup(abi::ROOT_ID, "y").unwrap().nodeid, x);
+
+    // Moved on the Mac: gone, and found again by the name.
+    std::fs::rename(t.dir.join("m"), t.dir.join("m2")).unwrap();
+    assert_eq!(read(&mut t, m).unwrap_err(), ESTALE);
+    let m2 = t.lookup(abi::ROOT_ID, "m2").unwrap().nodeid;
+    assert_ne!(m2, m);
+
+    // FSEvents may spell the name otherwise than it is stored.
+    std::fs::write(t.dir.join("m2"), b"edited").unwrap();
+    assert_eq!(dropped(&t.s.changed(&t.mac_path("M2"), 0x1000)), [m2]);
+
+    // Saved over on the Mac, as an editor does, or written again, which numbers it anew on
+    // exFAT: the same node, its cache dropped. A folder there now is another node.
+    let old = std::fs::metadata(t.dir.join("c")).map(|x| x.ino()).unwrap();
+    std::fs::write(t.dir.join("c.tmp"), b"v2").unwrap();
+    std::fs::rename(t.dir.join("c.tmp"), t.dir.join("c")).unwrap();
+    assert_eq!(dropped(&t.s.changed(&t.mac_path("c"), 0x800)), [c]);
+    assert_eq!(read(&mut t, c).unwrap(), b"v2");
+    assert_eq!(t.lookup(abi::ROOT_ID, "c").unwrap().nodeid, c);
+    let ino = std::fs::metadata(t.dir.join("c")).map(|x| x.ino()).unwrap();
+    assert_eq!(getattr(&mut t, c).unwrap().ino, ino);
+
+    let n = t.s.nodes.lock().unwrap();
+    let dev = n.ids[&c].dev;
+    assert_eq!(n.ids[&c].ino, ino, "numbered anew");
+    assert!(n.keys.get(&(dev, ino)) == Some(&c) && !n.keys.contains_key(&(dev, old)));
+    drop(n);
+
+    // Its old number passes to a file the Mac makes: that one is neither the node's file nor
+    // read-only as the node is.
+    std::fs::write(t.dir.join("n"), b"").unwrap();
+    let st = mac::lstat(&CString::new(t.mac_path("n")).unwrap()).unwrap();
+    let mut n = t.s.nodes.lock().unwrap();
+    n.keys.insert((st.dev, st.ino), c);
+    n.ids.get_mut(&c).unwrap().place.class = Class::Ro;
+    drop(n);
+    assert!(dropped(&t.s.changed(&t.mac_path("n"), 0x1000)).is_empty());
+    assert!(!t.s.known_read_only(&st));
+    std::fs::remove_file(t.dir.join("c")).unwrap();
+    std::fs::create_dir(t.dir.join("c")).unwrap();
+    assert_eq!(getattr(&mut t, c).unwrap_err(), ESTALE);
+    assert_ne!(t.lookup(abi::ROOT_ID, "c").unwrap().nodeid, c);
+
+    // Removed on the Mac: the node's path goes as FSEvents tells, so a file made there later is
+    // another node. The guest hears of it by its own spelling too, as `rm M2` is told as `M2`.
+    std::fs::remove_file(t.dir.join("m2")).unwrap();
+    let n = t.s.changed(&t.mac_path("M2"), 0x200);
+    assert_eq!(n.iter().map(|x| &x[40..x.len() - 1]).collect::<Vec<_>>(), [b"M2", b"m2"]);
+    assert!(!t.s.nodes.lock().unwrap().paths.contains_key(&m2));
+    std::fs::write(t.dir.join("m2"), b"").unwrap();
+    assert_ne!(t.lookup(abi::ROOT_ID, "m2").unwrap().nodeid, m2);
+
+    // A path found before the guest's rename is found again: it may lead nowhere now.
+    std::fs::write(t.dir.join("late"), b"").unwrap();
+    let st = mac::lstat(&CString::new(t.mac_path("late")).unwrap()).unwrap();
+    let root = t.s.node(abi::ROOT_ID).unwrap();
+    let kept = t.s.path_for(&st, abi::ROOT_ID, &root, b"late").unwrap();
+    assert_eq!(t.rename(abi::ROOT_ID, "m2", abi::ROOT_ID, "m3"), 0);
+    assert_eq!(t.s.add(&st, root.place, kept), Err(EAGAIN));
+
+    // A removal FSEvents tells after the guest found the name again, made anew, keeps its node.
+    let since = t.s.nodes.lock().unwrap().finds;
+    let late = t.lookup(abi::ROOT_ID, "late").unwrap().nodeid;
+    t.s.nodes.lock().unwrap().move_paths(&[(&t.mac_path("late"), None)], Some((since, &[])));
+    assert!(t.s.nodes.lock().unwrap().paths.contains_key(&late));
+
+    // So does a node the guest renamed there.
+    let since = t.s.nodes.lock().unwrap().finds;
+    assert_eq!(t.rename(abi::ROOT_ID, "late", abi::ROOT_ID, "later"), 0);
+    t.s.nodes.lock().unwrap().move_paths(&[(&t.mac_path("later"), None)], Some((since, &[])));
+    assert!(t.s.nodes.lock().unwrap().paths.contains_key(&late));
+
+    // The guest's rename in a folder it renames meanwhile: paths found before are found again.
+    let moved = t.s.nodes.lock().unwrap().moved;
+    let (a, b) = (t.mac_path("later"), t.mac_path("latest"));
+    assert_eq!(t.rename(abi::ROOT_ID, "later", abi::ROOT_ID, "late"), 0);
+    assert!(!t.s.nodes.lock().unwrap().move_paths_at(moved, &[(&a, Some(&b))]));
+    assert_eq!(t.s.nodes.lock().unwrap().paths[&late][..], t.mac_path("late"));
+
+    // FAT tells Ж from ж, which fold the same: a move of one takes nothing of the other's.
+    {
+      let mut n = t.s.nodes.lock().unwrap();
+      let node = n.ids[&r];
+      for (id, path) in [(1001, "\u{416}/f"), (1002, "\u{436}")] {
+        n.ids.insert(id, node);
+        n.set_path(id, Some(Arc::from(t.mac_path(path))));
+      }
+
+      n.move_paths(&[(&t.mac_path("\u{436}"), Some(&t.mac_path("new")))], None);
+      assert_eq!(n.paths[&1001][..], t.mac_path("\u{416}/f"));
+      assert_eq!(n.paths[&1002][..], t.mac_path("new"));
+      for id in [1001, 1002] {
+        n.set_path(id, None);
+        n.ids.remove(&id);
+      }
+    }
+
+    // Forgotten, its path goes too.
+    t.call(abi::FORGET, r, abi::bytes(&abi::ForgetIn { nlookup: 1 }), 0);
+    let n = t.s.nodes.lock().unwrap();
+    assert!(!n.paths.contains_key(&r) && n.at.iter().all(|x| x.1 != r));
+    assert_eq!(n.at.len(), n.paths.len());
+  }
+
+  /// Files whose names fold alike but a volume keeps apart, ß and ss on each and Ж and ж on FAT,
+  /// keep a node and a path each: the Mac's change of one reaches its own node.
+  #[test]
+  fn nodes_folded_alike_keep_their_own_paths() {
+    let mut t = T::with("by-path-twins", &["ss"], Rules::new(false));
+    t.s.found_by_path();
+    let ss = t.lookup(abi::ROOT_ID, "ss").unwrap().nodeid;
+    let st = mac::lstat(&CString::new(t.mac_path("ss")).unwrap()).unwrap();
+    let other = Stat { ino: st.ino + 1, ..st };
+
+    let mut n = t.s.nodes.lock().unwrap();
+    // As the guest's lookup of ß on FAT makes it: another file, another number.
+    let node = Node { ino: other.ino, ..n.ids[&ss] };
+    n.ids.insert(1001, node);
+    n.keys.insert((other.dev, other.ino), 1001);
+    n.set_path(1001, Some(Arc::from(t.mac_path("\u{df}"))));
+
+    assert_eq!(n.paths[&ss][..], t.mac_path("ss"));
+    assert_eq!(n.find(&t.mac_path("ss"), &st).map(|x| x.0), Some(ss));
+    assert_eq!(n.find(&t.mac_path("\u{df}"), &other).map(|x| x.0), Some(1001));
+    assert_eq!(n.find(&t.mac_path("SS"), &st).map(|x| x.0), Some(ss));
+
+    // The same name, but for the normalization, is one file on every volume: it takes the path.
+    n.set_path(1001, Some(Arc::from(t.mac_path("ss"))));
+    assert!(!n.paths.contains_key(&ss));
+    assert_eq!(n.at.len(), n.paths.len());
+  }
+
+  /// Names folded alike that FAT keeps apart, ß and ss here: the Mac's change of one finds the
+  /// other's node only while its path holds that file, a lookup takes it by its number only
+  /// where its path holds no other, and the guest's removal or rename over one keeps the other.
+  #[test]
+  fn names_folded_alike_stay_apart_by_spelling() {
+    let mut t = T::with("by-path-apart", &["ss/x", "other"], Rules::new(false));
+    t.s.found_by_path();
+    let ss = t.lookup(abi::ROOT_ID, "ss").unwrap().nodeid;
+    let x = t.lookup(ss, "x").unwrap().nodeid;
+    let stat = |t: &T, x: &str| mac::lstat(&CString::new(t.mac_path(x)).unwrap()).unwrap();
+    let (st, other) = (stat(&t, "ss"), stat(&t, "other"));
+    let other = Stat { mode: st.mode, ..other };
+    assert_eq!(t.s.known(&t.mac_path("SS"), &st), Some(ss));
+    assert_eq!(t.s.known(&t.mac_path("\u{df}"), &other), None);
+
+    // The guest removes ß, or renames a file over it, which has no node yet.
+    t.s.nodes.lock().unwrap().move_paths(&[(&t.mac_path("\u{df}"), None)], None);
+    let n = t.s.nodes.lock().unwrap();
+    assert_eq!(n.paths[&x][..], t.mac_path("ss/x"));
+    drop(n);
+
+    // ß took the cluster ss had, by which the node knew it.
+    let stale = Stat { ino: st.ino + 1000, ..st };
+    t.s.nodes.lock().unwrap().numbered(ss, &stale);
+    let moved = t.s.nodes.lock().unwrap().moved;
+    let kept = Some((Arc::from(t.mac_path("\u{df}")), moved));
+    let place = t.s.node(abi::ROOT_ID).unwrap().place;
+    assert_ne!(t.s.add(&stale, place, kept), Ok(ss));
+    assert_eq!(t.s.nodes.lock().unwrap().paths[&ss][..], t.mac_path("ss"));
+
+    // FSEvents spells a removal as the Mac's call did: in another case where none is so.
+    t.s.nodes.lock().unwrap().move_paths(&[(&t.mac_path("SS"), None)], Some((u64::MAX, &[])));
+    assert!(!t.s.nodes.lock().unwrap().paths.contains_key(&x));
+  }
+
+  /// A removal FSEvents tells of, spelled as the Mac's call did and its folders as their first
+  /// lookups did (`DOCS` for `Docs`), takes the nodes at it in any spelling but those whose own
+  /// path still holds a file, as FAT's `Ж` beside `ж`, and those found since.
+  #[test]
+  fn removals_told_keep_the_names_still_there() {
+    let t = T::new("told-removal");
+    let mut n = t.s.nodes.lock().unwrap();
+    let node = n.ids[&abi::ROOT_ID];
+    let upper = t.mac_path("Docs/\u{416}");
+    let lower = t.mac_path("Docs/\u{436}");
+    for (id, path) in [(1001, &upper), (1002, &lower), (1003, &t.mac_path("Docs/\u{416}/f"))] {
+      n.ids.insert(id, node);
+      n.set_path(id, Some(Arc::from(&path[..])));
+    }
+
+    let alive = [Arc::from(&upper[..])];
+    let removed = t.mac_path("DOCS/\u{436}");
+    assert_eq!(n.gone(&removed, u64::MAX, &alive).as_deref(), Some(&lower[..]));
+    assert!(n.paths.contains_key(&1001) && n.paths.contains_key(&1003));
+    assert!(!n.paths.contains_key(&1002));
+
+    // Found again since the removal: `ж` keeps its path, and `Ж` its own.
+    n.set_path(1002, Some(Arc::from(&lower[..])));
+    n.ids.get_mut(&1002).unwrap().found = 2;
+    n.gone(&removed, 1, &alive);
+    assert!(n.paths.contains_key(&1001) && n.paths.contains_key(&1002));
+  }
+
+  /// On a volume found by path no node reaches a file out of the share: the guest's rename moves
+  /// the paths under a folder it forgot, and a symlink put where a folder on a node's path was
+  /// leads nowhere.
+  #[test]
+  fn nodes_by_path_stay_in_the_share() {
+    stay_in_the_share(&std::env::temp_dir());
+  }
+
+  /// As `nodes_by_path_stay_in_the_share`, in `base`.
+  fn stay_in_the_share(base: &Path) {
+    let mut t = T::on(base, "by-path-out", &["d/secret"], Rules::new(false));
+    let out = t.dir.with_extension("out");
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("secret"), b"outside!").unwrap();
+    let out = out.canonicalize().unwrap();
+
+    // The guest renames a folder it forgot, and makes a symlink by its old name.
+    t.s.found_by_path();
+    let d = t.lookup(abi::ROOT_ID, "d").unwrap().nodeid;
+    let f = t.lookup(d, "secret").unwrap().nodeid;
+    t.call(abi::FORGET, d, abi::bytes(&abi::ForgetIn { nlookup: 1 }), 0);
+    assert_eq!(t.rename(abi::ROOT_ID, "d", abi::ROOT_ID, "e"), 0);
+    let ln = cat(&[&z("d"), &z(out.to_str().unwrap())]);
+    assert_eq!(t.call(abi::SYMLINK, abi::ROOT_ID, &ln, 256).0, 0);
+    assert_eq!(getattr(&mut t, f).unwrap().size, 6);
+    assert_eq!(read(&mut t, f).unwrap(), b"secret");
+
+    // Moved on the Mac, with a symlink in its place, before FSEvents tells.
+    std::fs::rename(t.dir.join("e"), t.dir.join("e2")).unwrap();
+    std::os::unix::fs::symlink(&out, t.dir.join("e")).unwrap();
+    assert_eq!(getattr(&mut t, f).unwrap_err(), ESTALE);
+    assert_eq!(read(&mut t, f).unwrap_err(), ESTALE);
+    let _ = std::fs::remove_dir_all(&out);
+  }
+
+  /// On a volume found by path, a node's path matches in any spelling the volume finds its name
+  /// by: FSEvents spells a removal as the call did, and a folder the Mac renames in another case
+  /// keeps its nodes, now by the new name.
+  #[test]
+  fn nodes_by_path_match_names_in_any_spelling() {
+    names_in_any_spelling(&std::env::temp_dir());
+  }
+
+  /// As `nodes_by_path_match_names_in_any_spelling`, in `base`.
+  fn names_in_any_spelling(base: &Path) {
+    let mut t = T::on(base, "by-path-spelling", &["m2", "d/x"], Rules::new(false));
+    if !t.dir.join("M2").exists() {
+      return; // a case-sensitive volume
+    }
+
+    t.s.found_by_path();
+    let has_path = |t: &T, id| t.s.nodes.lock().unwrap().paths.contains_key(&id);
+    let m2 = t.lookup(abi::ROOT_ID, "m2").unwrap().nodeid;
+    std::fs::remove_file(t.dir.join("M2")).unwrap();
+    t.s.changed(&t.mac_path("M2"), 0x200);
+    assert!(!has_path(&t, m2));
+
+    // Kept decomposed, removed by the composed name, as FAT and APFS take it (exFAT finds the
+    // file by it, but won't remove it).
+    std::fs::write(t.dir.join("e\u{301}"), b"").unwrap();
+    let e = t.lookup(abi::ROOT_ID, "e\u{301}").unwrap().nodeid;
+    std::fs::remove_file(t.dir.join("e\u{301}")).unwrap();
+    t.s.changed(&t.mac_path("\u{e9}"), 0x200);
+    assert!(!has_path(&t, e));
+
+    let d = t.lookup(abi::ROOT_ID, "d").unwrap().nodeid;
+    let x = t.lookup(d, "x").unwrap().nodeid;
+    std::fs::rename(t.dir.join("d"), t.dir.join("D")).unwrap();
+    t.s.changed(&t.mac_path("d"), 0x800 | 0x20000);
+    t.s.changed(&t.mac_path("D"), 0x800 | 0x20000);
+    assert_eq!(t.lookup(abi::ROOT_ID, "d").unwrap_err(), ENOENT);
+    assert_eq!(t.lookup(abi::ROOT_ID, "D").unwrap().nodeid, d);
+    assert_eq!(t.lookup(d, "x").unwrap().nodeid, x);
+    assert_eq!(t.s.nodes.lock().unwrap().paths[&x][..], t.mac_path("D/x"));
+    assert_eq!(t.call(abi::UNLINK, d, &z("x"), 0).0, 0);
+    std::fs::write(t.dir.join("D/x"), b"new").unwrap();
+    assert_eq!(getattr(&mut t, x).unwrap_err(), ESTALE);
+  }
+
+  /// On a volume found by path, a file the Mac spells anew in another normalization, then saves
+  /// over, is still the node's, with new contents: exFAT numbers a file anew at each write.
+  #[test]
+  fn nodes_by_path_take_saves_in_any_normalization() {
+    let mut t = T::with("by-path-nfd-save", &["\u{e9}"], Rules::new(false));
+    t.s.found_by_path();
+    let e = t.lookup(abi::ROOT_ID, "\u{e9}").unwrap().nodeid;
+    std::fs::rename(t.dir.join("\u{e9}"), t.dir.join("e\u{301}")).unwrap();
+    std::fs::write(t.dir.join("tmp"), b"saved").unwrap();
+    std::fs::rename(t.dir.join("tmp"), t.dir.join("e\u{301}")).unwrap();
+    assert_eq!(t.lookup(abi::ROOT_ID, "\u{e9}").unwrap().nodeid, e);
+    assert_eq!(read(&mut t, e).unwrap(), b"saved");
+  }
+
+  /// The tests above on each folder in `LODKA_TEST_VOLUMES` (`:`-separated), as on exFAT, FAT or
+  /// HFS+ disk images mounted on the test Mac; nothing without it.
+  #[test]
+  fn folders_work_on_other_volumes() {
+    let Ok(dirs) = std::env::var("LODKA_TEST_VOLUMES") else { return };
+    for dir in dirs.split(':').filter(|x| !x.is_empty()) {
+      let mut t = T::on(Path::new(dir), "volume", &[], Rules::new(false));
+      let by_path = t.s.node(abi::ROOT_ID).unwrap().by_path;
+      eprintln!("{dir}: nodes found by {}", if by_path { "path" } else { "inode" });
+      works(&mut t);
+      stay_in_the_share(Path::new(dir));
+      names_in_any_spelling(Path::new(dir));
+    }
   }
 }
