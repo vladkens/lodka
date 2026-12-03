@@ -595,7 +595,7 @@ def p10(t: Lab):
     r = t.docker("run", "-d", "--name", "lc-p10", "-p", "20000-20999:20000-20999", ALPINE, "sleep",
                  "600", timeout=300)  # fmt: skip
     took = time.monotonic() - t0
-    proxies = t.guest("pgrep -c docker-proxy").stdout.strip()
+    proxies = t.guest("pgrep docker-proxy | wc -l").stdout.strip()  # busybox's pgrep has no -c
     if r.returncode != 0:
         return False, f"docker run → exit {r.returncode}, {proxies} docker-proxy in the guest"
 

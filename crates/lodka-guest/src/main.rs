@@ -59,8 +59,8 @@ fn main() {
     sys::poweroff(false);
   }
 
-  for &(name, cmd, files) in SERVICES {
-    start(name, cmd, files);
+  for &(name, cmd, files, oom) in SERVICES {
+    start(name, cmd, files, oom);
   }
 
   agent::start();
@@ -302,24 +302,35 @@ const SYSCTLS: &[(&str, &str)] = &[
 /// The services running now: pid and name.
 static RUNNING: Mutex<Vec<(u32, &str)>> = Mutex::new(Vec::new());
 
-/// Name, command line, and the open files it may have when more than the kernel's default.
-const SERVICES: &[(&str, &[&str], Option<u64>)] = &[
+/// Name, command line, the open files it may have when more than the kernel's default, and its
+/// oom_score_adj, which its children keep: the lower, the later the kernel kills it when memory
+/// runs out; a container's is 0.
+const SERVICES: &[(&str, &[&str], Option<u64>, i32)] = &[
+  // Never: a new udhcpc starts by taking eth0's address away.
   (
     "udhcpc",
     &["udhcpc", "-f", "-i", "eth0", "-s", "/usr/lib/lodka/udhcpc.sh", "-x", "hostname:lodka"],
     None,
+    -1000,
   ),
-  ("sshd", &["/usr/sbin/sshd", "-D", "-e"], None),
-  ("dockerd", &["dockerd", "--log-level", "warn"], Some(1 << 20)),
+  // sshd lowers itself to -1000 and gives its sessions back their 0.
+  ("sshd", &["/usr/sbin/sshd", "-D", "-e"], None, 0),
+  // As Docker's systemd unit, and so its containerd, shims and docker-proxy; containers get 0
+  // from dockerd.
+  ("dockerd", &["dockerd", "--log-level", "warn"], Some(1 << 20), -500),
 ];
 
-fn start(name: &'static str, cmd: &[&str], files: Option<u64>) {
+fn start(name: &'static str, cmd: &[&str], files: Option<u64>, oom: i32) {
   let files = files.map(|n| libc::rlimit { rlim_cur: n, rlim_max: n });
   let files = files.or(FIRST_FILES.get().copied());
   let mut c = Command::new(cmd[0]);
   c.args(&cmd[1..]).stdin(Stdio::null());
-  // SAFETY: between fork and exec, calls that touch only the child: it gets no signals blocked
-  // (PID 1 blocks those it waits for, and a child keeps the mask) and its open files' limit.
+
+  let score = format!("{oom}\n");
+  let unset = format!("lodka-guest: {name}: oom_score_adj {oom} not set\n");
+  // SAFETY: between fork and exec, calls that touch only the child and allocate nothing: it gets
+  // no signals blocked (PID 1 blocks those it waits for, and a child keeps the mask), its open
+  // files' limit and its OOM score, from strings made before the fork, or a line on the console.
   unsafe {
     c.pre_exec(move || {
       let mut set: libc::sigset_t = std::mem::zeroed();
@@ -327,6 +338,15 @@ fn start(name: &'static str, cmd: &[&str], files: Option<u64>) {
       libc::pthread_sigmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
       if let Some(x) = files {
         libc::setrlimit(libc::RLIMIT_NOFILE, &x);
+      }
+
+      let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+      if fd < 0 || libc::write(fd, score.as_ptr().cast(), score.len()) < 0 {
+        libc::write(libc::STDERR_FILENO, unset.as_ptr().cast(), unset.len());
+      }
+
+      if fd >= 0 {
+        libc::close(fd);
       }
 
       Ok(())
@@ -353,8 +373,8 @@ fn start(name: &'static str, cmd: &[&str], files: Option<u64>) {
 fn again(name: &'static str) {
   thread::spawn(move || {
     thread::sleep(Duration::from_secs(1));
-    if let Some(&(_, cmd, files)) = SERVICES.iter().find(|x| x.0 == name) {
-      start(name, cmd, files);
+    if let Some(&(_, cmd, files, oom)) = SERVICES.iter().find(|x| x.0 == name) {
+      start(name, cmd, files, oom);
     }
   });
 }
