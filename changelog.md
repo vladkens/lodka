@@ -1,3 +1,28 @@
+## v0.2.0 – 2026-12-03
+
+### Features
+
+- Added amd64 images through the Mac's Rosetta: `docker run --platform linux/amd64` and multi-platform builds work, and `rosetta = false` in `lodka.conf` turns it off (#26)
+
+### Improvements
+
+- A new VM gets 2 CPUs and 4 GiB by default instead of all the Mac's CPUs and half its memory; a VM made before keeps its sizes (#20)
+- `lodka help` is shorter: the commands a line each and the readme's link (#21)
+
+### Fixes
+
+- Fixed ports below 1024, such as `-p 80:80`, not reaching the Mac's localhost; they stay closed to the network (#25)
+- Fixed forwarded ports dropping connections under load, such as 200 at once, and with `share = none` (#28, #30)
+- Fixed shared folders on exFAT and FAT32 volumes, such as USB sticks, failing with "Not supported", and names with accents (`é`) made in a container on HFS+ (#29)
+- Fixed a container running the VM out of memory or processes killing dockerd, and the other containers with it (#31)
+- Fixed `lodka stop && lodka start` failing now and then with "another VM uses it", and the disk's journal replayed at each start (#24)
+- Fixed `lodka start` failing after 64 starts within an hour (#32)
+- Fixed amd64 emulators registered by `tonistiigi/binfmt` going away as soon as its container exits (#26)
+
+**Full Changelog**: https://github.com/vladkens/lodka/compare/v0.1.1...v0.2.0
+
+---
+
 ## v0.1.1 – 2026-11-30
 
 ### Improvements
