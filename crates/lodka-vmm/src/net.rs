@@ -4,11 +4,15 @@
 //! com.apple.security.virtualization may start one without root. Packets move between vmnet
 //! and guest memory with no copy in between. The guest's MTU is the Mac's route's: vmnet's NAT
 //! sends the guest's packets on as they are, and a bigger one than the route takes is lost.
+//! The interface stops with the VM: vmnet keeps the subnet of one whose process ended without
+//! stopping it for an hour, and gives a network one of 64, so the 65th start within the hour
+//! failed.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -57,8 +61,18 @@ unsafe extern "C" {
     queue: Handle,
     callback: &block2::Block<dyn Fn(u32, Handle)>,
   ) -> u32;
+  fn vmnet_stop_interface(
+    iface: Handle,
+    queue: Handle,
+    handler: &block2::Block<dyn Fn(u32)>,
+  ) -> u32;
   fn vmnet_read(iface: Handle, packets: *mut PktDesc, count: *mut i32) -> u32;
   fn vmnet_write(iface: Handle, packets: *mut PktDesc, count: *mut i32) -> u32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+  fn CFRelease(x: *const c_void);
 }
 
 unsafe extern "C" {
@@ -68,13 +82,44 @@ unsafe extern "C" {
   fn xpc_dictionary_get_uint64(dict: Handle, key: *const c_char) -> u64;
 }
 
-/// The vmnet interface; used only from the net thread once started.
-struct Iface(Handle);
-// SAFETY: vmnet_read and vmnet_write may be called from any thread.
+/// The vmnet interface and its network; used only from the net thread once started. Dropped,
+/// the interface stops and the network goes.
+struct Iface {
+  iface: Handle,
+  queue: Handle,
+  network: Handle,
+}
+
+// SAFETY: vmnet_read, vmnet_write and vmnet_stop_interface may be called from any thread.
 unsafe impl Send for Iface {}
+
+impl Drop for Iface {
+  fn drop(&mut self) {
+    let (tx, rx) = mpsc::channel();
+    let done = RcBlock::new(move |_status: u32| {
+      let _ = tx.send(());
+    });
+
+    // SAFETY: the interface is started and stopped once, here; the handler runs on `queue`.
+    // The network is released once, after its interface.
+    unsafe {
+      if vmnet_stop_interface(self.iface, self.queue, &done) == VMNET_SUCCESS
+        && rx.recv_timeout(Duration::from_secs(2)).is_err()
+      {
+        eprintln!(
+          "lodka: vmnet: the interface didn't stop in 2s: its subnet may stay taken an hour"
+        );
+      }
+
+      CFRelease(self.network.cast_const());
+    }
+  }
+}
 
 pub struct Net {
   iface: Option<Iface>,
+  /// The net thread, which holds the interface once started.
+  thread: Option<JoinHandle<()>>,
   pub mac: [u8; 6],
   /// The guest's MTU, fixed at its start: Linux takes no change of it from the device.
   pub mtu: u16,
@@ -119,17 +164,27 @@ impl Net {
         let _ = tx.send((status, mac, mtu));
       });
 
-      let iface = vmnet_interface_start_with_network(network, desc, queue, &done);
+      // Owned once made, so a start that fails below stops it again.
+      let made = vmnet_interface_start_with_network(network, desc, queue, &done);
+      let iface = match made.is_null() {
+        true => {
+          CFRelease(network.cast_const());
+          None
+        }
+        false => Some(Iface { iface: made, queue, network }),
+      };
+
       let (status, mac, vmnet_mtu) = rx
         .recv_timeout(Duration::from_secs(10))
         .map_err(|_| io::Error::other("vmnet interface did not start"))?;
-      if iface.is_null() || status != VMNET_SUCCESS {
+      let Some(iface) = iface.filter(|_| status == VMNET_SUCCESS) else {
         return Err(io::Error::other(format!("vmnet interface: status {status}")));
-      }
+      };
 
       let waker = wake.clone();
       let event = RcBlock::new(move |_event: u32, _info: Handle| waker.wake());
-      let status = vmnet_interface_set_event_callback(iface, PACKETS_AVAILABLE, queue, &event);
+      let status =
+        vmnet_interface_set_event_callback(iface.iface, PACKETS_AVAILABLE, queue, &event);
       if status != VMNET_SUCCESS {
         return Err(io::Error::other(format!("vmnet events: status {status}")));
       }
@@ -143,7 +198,7 @@ impl Net {
       .and_then(parse_mac)
       .ok_or_else(|| io::Error::other("vmnet gave no MAC address"))?;
     let mtu = guest_mtu(route_mtu(), vmnet_mtu);
-    Ok(Net { iface: Some(Iface(iface)), mac, mtu, wake })
+    Ok(Net { iface: Some(iface), thread: None, mac, mtu, wake })
   }
 }
 
@@ -221,6 +276,16 @@ fn route_mtu() -> Option<u32> {
   }
 }
 
+/// Ends the net thread, which stops the interface it holds, before the VM goes.
+impl Drop for Net {
+  fn drop(&mut self) {
+    self.wake.stop();
+    if let Some(x) = self.thread.take() {
+      let _ = x.join();
+    }
+  }
+}
+
 impl Device for Net {
   fn kind(&self) -> u32 {
     1
@@ -247,7 +312,7 @@ impl Device for Net {
     let iface = self.iface.take().ok_or_else(|| io::Error::other("net started twice"))?;
     let (mut rxq, mut txq) = (queues[0].clone(), queues[1].clone());
     let mut spare: Vec<Chain> = Vec::new();
-    worker("net", self.wake.clone(), move || {
+    let thread = worker("net", self.wake.clone(), move || {
       let sent = transmit(&iface, &mem, &mut txq)?;
       let got = receive(&iface, &mem, &mut rxq, &mut spare)?;
       if sent && txq.wants_irq(&mem) || got && rxq.wants_irq(&mem) {
@@ -256,6 +321,7 @@ impl Device for Net {
 
       Ok(())
     })?;
+    self.thread = Some(thread);
     Ok(())
   }
 
@@ -278,7 +344,7 @@ fn transmit(iface: &Iface, mem: &Mem, txq: &mut Queue) -> io::Result<bool> {
         PktDesc { size: len, iov: iov.as_mut_ptr(), iovcnt: iov.len() as u32, flags: 0 };
       let mut count = 1;
       // SAFETY: one packet whose iovecs point into guest memory checked by `iovecs`.
-      let status = unsafe { vmnet_write(iface.0, &mut pkt, &mut count) };
+      let status = unsafe { vmnet_write(iface.iface, &mut pkt, &mut count) };
       if status != VMNET_SUCCESS {
         eprintln!("lodka: net: vmnet_write: status {status}");
       }
@@ -325,7 +391,7 @@ fn receive(iface: &Iface, mem: &Mem, rxq: &mut Queue, spare: &mut Vec<Chain>) ->
 
     let mut count = pkts.len() as i32;
     // SAFETY: each packet's iovecs point into guest memory checked by `iovecs`.
-    let status = unsafe { vmnet_read(iface.0, pkts.as_mut_ptr(), &mut count) };
+    let status = unsafe { vmnet_read(iface.iface, pkts.as_mut_ptr(), &mut count) };
     if status != VMNET_SUCCESS {
       return Err(io::Error::other(format!("vmnet_read: status {status}")));
     }
@@ -376,8 +442,13 @@ mod tests {
 
   #[test]
   fn config() {
-    let net =
-      Net { iface: None, mac: [2, 0, 0, 0, 0, 1], mtu: 1400, wake: Arc::new(Wake::new().unwrap()) };
+    let net = Net {
+      iface: None,
+      thread: None,
+      mac: [2, 0, 0, 0, 0, 1],
+      mtu: 1400,
+      wake: Arc::new(Wake::new().unwrap()),
+    };
     assert_ne!(net.features() & F_MTU, 0);
     let c = net.config();
     assert_eq!(c.len(), 12);
