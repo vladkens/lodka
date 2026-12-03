@@ -311,6 +311,9 @@ struct Handle {
   /// The node it is open for, whose class counts as it is now: stricter as the guest finds the
   /// file by a read-only name too.
   node: u64,
+  /// On a volume found by path, the class of its own file and `moves` when found: the node's
+  /// path may hold another file by now. Out of the share, as it was at the open.
+  place: Mutex<(Class, u64)>,
 }
 
 /// A directory node's listing the guest reads, by a descriptor opened for it at offset 0: the
@@ -676,7 +679,7 @@ impl Server {
           0 => self.stat(id)?,
           _ => {
             let h = self.handle_fd(x.fh)?;
-            self.open_for_reading(h.node)?;
+            self.open_for_reading(&h)?;
             mac::fstat(h.fd.as_raw_fd()).map_err(err)?
           }
         };
@@ -917,6 +920,7 @@ impl Server {
         let done = |r: i32| if r == 0 { Ok(Out::Bytes(Vec::new())) } else { Err(os()) };
         self.on_file(
           id,
+          true,
           // SAFETY: NUL-terminated strings.
           |fd| done(unsafe { libc::fremovexattr(fd, name.as_ptr(), 0) }),
           // SAFETY: as for a descriptor.
@@ -943,7 +947,7 @@ impl Server {
         };
 
         let h = self.handle_fd(x.fh)?;
-        self.open_for_reading(h.node)?;
+        self.open_for_reading(&h)?;
         // SAFETY: lseek on an open file.
         let at = unsafe { libc::lseek(h.fd.as_raw_fd(), x.offset as i64, whence) };
         if at < 0 {
@@ -1195,12 +1199,6 @@ impl Server {
       return Ok(());
     }
 
-    // On a volume found by path the files the guest has open may be others than the one at the
-    // path, which alone would undo the strictest place of theirs.
-    if self.node(id)?.by_path && !self.handles_of(id).is_empty() {
-      return self.place(id);
-    }
-
     let root = self.root.as_bytes();
     match path.to_bytes().strip_prefix(root) {
       Some(rel) => self.place_at(id, rel, moves),
@@ -1314,29 +1312,36 @@ impl Server {
     r
   }
 
-  /// `fd` on a descriptor of the node's file, as a name may lead to another file by the time it
-  /// is used: the guest's open file, or one opened for this alone. `name` on its name in its
-  /// directory where none opens (`open_any`).
+  /// `fd` on a descriptor of the node's file, for a change with `write`, as a name may lead to
+  /// another file by the time it is used: the guest's open file, or one opened for this alone.
+  /// `name` on its name in its directory where none opens (`open_any`).
   fn on_file<T>(
     &self,
     id: u64,
+    write: bool,
     fd: impl FnOnce(RawFd) -> Result<T, i32>,
     name: impl FnOnce(&CStr) -> Result<T, i32>,
   ) -> Result<T, i32> {
-    match self.file_fd(id, self.node(id)?.kind)? {
+    match self.file_fd(id, self.node(id)?.kind, write)? {
       Some(x) => fd(x.as_raw_fd()),
       None => self.in_dir(id, name),
     }
   }
 
-  /// A descriptor of the node's file: the guest's open file, else one opened for this alone; None
-  /// where none opens. On a volume found by path, the file at the node's path first: the guest's
-  /// open one may be one the Mac has saved over since, and is taken once the path is gone.
-  fn file_fd(&self, id: u64, kind: u32) -> Result<Option<Fd>, i32> {
+  /// A descriptor of the node's file, for a change with `write`: the guest's open file, else one
+  /// opened for this alone; None where none opens. On a volume found by path, the file at the
+  /// node's path first: the guest's open one may be one the Mac has saved over since, and is taken
+  /// once the path is gone.
+  fn file_fd(&self, id: u64, kind: u32, write: bool) -> Result<Option<Fd>, i32> {
     let by_path = self.node(id)?.by_path;
+    // By its own class: on a volume found by path another file's than the node's path.
     let open = || {
       let h = self.handle_of(id, false).ok_or(ESTALE)?;
-      self.open_for_reading(id)?;
+      match write {
+        true => self.open_for_writing(&h)?,
+        false => self.open_for_reading(&h)?,
+      }
+
       Ok(Some(Fd::Open(h)))
     };
 
@@ -1367,7 +1372,7 @@ impl Server {
     match st {
       Err(ESTALE | ENOENT) => {
         let h = self.handle_of(id, false).ok_or(ESTALE)?;
-        self.open_for_reading(id)?;
+        self.open_for_reading(&h)?;
         mac::fstat(h.fd.as_raw_fd()).map_err(err)
       }
       x => x,
@@ -1551,18 +1556,48 @@ impl Server {
     read_write(self.node(id)?)
   }
 
-  /// The node, if the guest may change it by a file it opened: EROFS where read-only.
-  fn open_for_writing(&self, id: u64) -> Result<Node, i32> {
-    read_write(self.opened_node(id)?)
+  /// Whether the guest may change a file by its open file `h`: EROFS where read-only.
+  fn open_for_writing(&self, h: &Handle) -> Result<(), i32> {
+    match self.opened_class(h)? {
+      Class::Rw => Ok(()),
+      _ => Err(EROFS),
+    }
   }
 
-  /// Whether the guest may still read the node by a file it opened: ESTALE once moved on the Mac
+  /// Whether the guest may still read a file by its open file `h`: ESTALE once moved on the Mac
   /// to a hidden name, where what is written since is no longer the guest's.
-  fn open_for_reading(&self, id: u64) -> Result<(), i32> {
-    match self.opened_node(id)?.place.class {
+  fn open_for_reading(&self, h: &Handle) -> Result<(), i32> {
+    match self.opened_class(h)? {
       Class::Hidden => Err(ESTALE),
       _ => Ok(()),
     }
+  }
+
+  /// The class of the guest's open file `h`: its node's, or on a volume found by path its own
+  /// file's where its descriptor is now (`F_GETPATH`), as the node's path may hold another file.
+  /// Found again as `opened_node` is; out of the share it stays as it was.
+  fn opened_class(&self, h: &Handle) -> Result<Class, i32> {
+    let n = self.node(h.node)?;
+    if !n.by_path || n.kind == S_IFDIR {
+      return Ok(self.opened_node(h.node)?.place.class);
+    }
+
+    let moves = self.moves.load(Ordering::SeqCst);
+    let mut x = h.place.lock().unwrap();
+    if x.1 == moves && self.watched.load(Ordering::Relaxed) {
+      return Ok(x.0);
+    }
+
+    let fd = h.fd.as_raw_fd();
+    if let (Ok(path), Ok(st)) = (mac::fd_path(fd), mac::fstat(fd))
+      && st.nlink == 1
+      && let Some(rel) = self.rel(path.as_bytes())
+    {
+      x.0 = self.rules.path(rel).class;
+    }
+
+    x.1 = moves;
+    Ok(x.0)
   }
 
   /// The node of a file the guest opened, by its class as last found: found again only after a
@@ -1581,53 +1616,20 @@ impl Server {
   /// as it was, as for a descriptor; a directory has only the one, and is gone with it.
   fn place(&self, id: u64) -> Result<(), i32> {
     let moves = self.moves.load(Ordering::SeqCst);
-    let n = self.node(id)?;
-    let kind = n.kind;
-
-    // On a volume found by path, the node's path and the files the guest has open for it may be
-    // different files after the Mac's moves: the strictest place of theirs.
-    let open = match n.by_path && kind != S_IFDIR {
-      true => self.handles_of(id),
-      false => Vec::new(),
-    };
-
-    let mut strictest: Option<(Class, Vec<u8>, u64)> = None;
-    let mut keep = |rel: &[u8], at: u64| {
-      let class = self.rules.path(rel).class;
-      if strictest.as_ref().is_none_or(|x| class > x.0) {
-        strictest = Some((class, rel.to_vec(), at));
-      }
-    };
-
-    for h in &open {
-      let fd = h.fd.as_raw_fd();
-      if let (Ok(path), Ok(st)) = (mac::fd_path(fd), mac::fstat(fd))
-        && st.nlink == 1
-        && let Some(rel) = self.rel(path.as_bytes())
-      {
-        keep(rel, moves);
-      }
-    }
-
-    // A directory takes its class in `located`. A file with one name takes the class of where it
-    // is now; a hard link keeps the strictest the guest found it by.
+    let kind = self.node(id)?.kind;
+    // A directory takes its class in `located`. On a volume found by path the guest's open files
+    // take theirs by themselves (`opened_class`): the node's path may hold another file.
     match self.located(id) {
       Err(ESTALE) if kind != S_IFDIR => {}
       Err(e) => return Err(e),
-      Ok((path, at)) => {
+      Ok((path, moves)) => {
         if kind != S_IFDIR
-          && id != abi::ROOT_ID
           && let Ok(st) = mac::lstat(&path)
           && self.same(id, st).is_ok()
-          && st.nlink == 1
         {
-          keep(self.rel(path.as_bytes()).ok_or(ESTALE)?, at);
+          self.place_file(id, &path, &st, moves)?;
         }
       }
-    }
-
-    if let Some((_, rel, at)) = strictest {
-      self.place_at(id, &rel, at)?;
     }
 
     // As it was where no path gives it a class: removed, or a hard link's.
@@ -1687,13 +1689,15 @@ impl Server {
   /// The guest's file opened as `fd` for `node`, at `place`; past `max_handles` ENFILE, as from
   /// a system with no more.
   fn add_handle(&self, node: u64, fd: OwnedFd) -> Result<u64, i32> {
+    // Found by its descriptor at its first use: the node's class may be another file's.
+    let class = self.node(node).map_or(Class::Hidden, |x| x.place.class);
     let mut handles = self.handles.lock().unwrap();
     if handles.len() >= self.max_handles {
       return Err(ENFILE);
     }
 
     let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-    handles.insert(fh, Arc::new(Handle { fd, node }));
+    handles.insert(fh, Arc::new(Handle { fd, node, place: Mutex::new((class, u64::MAX)) }));
     Ok(fh)
   }
 
@@ -1702,12 +1706,6 @@ impl Server {
   }
 
   /// A file the guest has open for the node, if any: one open for writing, with `write`.
-  /// The node's open files.
-  fn handles_of(&self, id: u64) -> Vec<Arc<Handle>> {
-    let handles = self.handles.lock().unwrap();
-    handles.values().filter(|x| x.node == id).cloned().collect()
-  }
-
   fn handle_of(&self, id: u64, write: bool) -> Option<Arc<Handle>> {
     // SAFETY: fcntl on an open file.
     let writes = |x: &Handle| unsafe { libc::fcntl(x.fd.as_raw_fd(), libc::F_GETFL) } & 3 != 0;
@@ -1801,7 +1799,7 @@ impl Server {
   fn read(&self, r: &Req) -> Res {
     let x: abi::ReadIn = arg(r.args, 0)?;
     let h = self.handle_fd(x.fh)?;
-    self.open_for_reading(h.node)?;
+    self.open_for_reading(&h)?;
     let at = size_of::<abi::OutHeader>();
     let len = (x.size.min(MAX_IO) as usize).min(r.chain.write_len().saturating_sub(at));
     let mut done = 0;
@@ -1830,7 +1828,7 @@ impl Server {
   fn write(&self, r: &Req) -> Res {
     let x: abi::WriteIn = arg(r.args, 0)?;
     let h = self.handle_fd(x.fh)?;
-    self.open_for_writing(h.node)?;
+    self.open_for_writing(&h)?;
 
     if x.write_flags & abi::WRITE_KILL_SUIDGID != 0 {
       kill_suidgid(h.fd.as_raw_fd());
@@ -1865,8 +1863,8 @@ impl Server {
   /// macOS clones only whole files into new ones, so this copies.
   fn copy(&self, x: &abi::CopyFileRangeIn) -> Result<u64, i32> {
     let (from, to) = (self.handle_fd(x.fh_in)?, self.handle_fd(x.fh_out)?);
-    self.open_for_reading(from.node)?;
-    self.open_for_writing(to.node)?;
+    self.open_for_reading(&from)?;
+    self.open_for_writing(&to)?;
 
     // To the source's end as it is now, which a copy into the same file would chase.
     let size = mac::fstat(from.fd.as_raw_fd()).map_err(err)?.size;
@@ -1918,8 +1916,8 @@ impl Server {
     let (handle, file, any);
     let fd = if v & abi::FATTR_FH != 0 {
       handle = self.handle_fd(x.fh)?;
-      // Its own node's class, not the one the request names.
-      self.open_for_writing(handle.node)?;
+      // Its own class, not the node's the request names.
+      self.open_for_writing(&handle)?;
 
       handle.fd.as_raw_fd()
     } else if v & abi::FATTR_SIZE != 0 && node.kind == S_IFREG {
@@ -1928,6 +1926,7 @@ impl Server {
       match self.open_node(id, libc::O_WRONLY | libc::O_NONBLOCK) {
         Err(ESTALE) => {
           handle = self.handle_of(id, true).ok_or(ESTALE)?;
+          self.open_for_writing(&handle)?;
           handle.fd.as_raw_fd()
         }
         x => {
@@ -1935,7 +1934,7 @@ impl Server {
           file.as_raw_fd()
         }
       }
-    } else if let Some(x) = self.file_fd(id, node.kind)? {
+    } else if let Some(x) = self.file_fd(id, node.kind, true)? {
       any = x;
       any.as_raw_fd()
     } else {
@@ -2266,6 +2265,7 @@ impl Server {
     };
     let n = self.on_file(
       id,
+      false,
       // SAFETY: the calls write at most the buffer's size; the strings are NUL-terminated.
       |fd| unsafe {
         done(match name {
@@ -2316,6 +2316,7 @@ impl Server {
     let done = |r: i32| if r == 0 { Ok(Out::Bytes(Vec::new())) } else { Err(os()) };
     self.on_file(
       r.h.nodeid,
+      true,
       // SAFETY: NUL-terminated strings and a value of its length.
       |fd| done(unsafe { libc::fsetxattr(fd, name.as_ptr(), v, len, 0, opts) }),
       // SAFETY: as for a descriptor.
@@ -4312,10 +4313,10 @@ mod tests {
   }
 
   /// On a volume found by path, the guest opens a file again before the Mac's move of it is
-  /// told, and gets the one made in its place: each file it has open counts, the one now
-  /// read-only too.
+  /// told, and gets the one made in its place: each file it has open takes the class of where it
+  /// is, the moved one read-only, the new one not.
   #[test]
-  fn files_open_twice_by_path_take_the_strictest_place() {
+  fn files_open_twice_by_path_take_each_its_place() {
     let mut rules = Rules::new(false);
     rules.add(Path::new("ro"), true);
     let mut t = T::with("by-path-open-twice", &["ro/", "rw/f"], rules);
@@ -4327,19 +4328,72 @@ mod tests {
 
     std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
     std::fs::write(t.dir.join("rw/f"), b"new").unwrap();
-    // The new file counts as read-only too while the moved one is open: a node has one class.
-    assert_eq!(t.open(f, 2).unwrap_err(), EROFS);
-    // Several times: which one the server took was a matter of chance.
-    let again: Vec<u64> = (0..4).map(|_| t.open(f, 0).unwrap()).collect();
+    let again = t.open(f, 2).unwrap();
     t.s.changed(&t.mac_path("rw/f"), 0x800);
     t.s.changed(&t.mac_path("ro/f"), 0x800);
 
-    for fh in [moved].into_iter().chain(again) {
+    for (fh, want) in [(moved, -EROFS), (again, 0)] {
       let w = abi::WriteIn { fh, size: 1, ..Default::default() };
-      assert_eq!(t.call(abi::WRITE, f, &cat(&[abi::bytes(&w), b"x"]), 16).0, -EROFS);
+      assert_eq!(t.call(abi::WRITE, f, &cat(&[abi::bytes(&w), b"x"]), 16).0, want);
     }
 
     assert_eq!(std::fs::read(t.dir.join("ro/f")).unwrap(), b"secret");
+    assert_eq!(std::fs::read(t.dir.join("rw/f")).unwrap(), b"xew");
+  }
+
+  /// On a volume found by path, the guest's open of a file ends after a stat found the file made
+  /// in its place on the Mac, and its move told: the open file takes the class of where it is.
+  #[test]
+  fn files_opened_by_path_during_a_stat_take_their_place() {
+    let mut rules = Rules::new(false);
+    rules.add(Path::new("ro"), true);
+    let mut t = T::with("by-path-open-stat", &["ro/", "rw/f"], rules);
+    t.s.watched();
+    t.s.found_by_path();
+    let rw = t.lookup(abi::ROOT_ID, "rw").unwrap().nodeid;
+    let f = t.lookup(rw, "f").unwrap().nodeid;
+    let fd = t.s.open_node(f, libc::O_RDWR).unwrap();
+
+    std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
+    std::fs::write(t.dir.join("rw/f"), b"new").unwrap();
+    t.s.changed(&t.mac_path("rw/f"), 0x800);
+    t.s.changed(&t.mac_path("ro/f"), 0x800);
+    assert!(getattr(&mut t, f).is_ok());
+    let fh = t.s.add_handle(f, fd).unwrap();
+
+    let w = abi::WriteIn { fh, size: 1, ..Default::default() };
+    assert_eq!(t.call(abi::WRITE, f, &cat(&[abi::bytes(&w), b"x"]), 16).0, -EROFS);
+    assert_eq!(std::fs::read(t.dir.join("ro/f")).unwrap(), b"secret");
+  }
+
+  /// On a volume found by path, a file the guest has open, moved on the Mac where it is
+  /// read-only, another made at its path, then moved out of the share: it stays read-only.
+  #[test]
+  fn files_moved_by_path_out_of_the_share_stay_as_they_were() {
+    let mut rules = Rules::new(false);
+    rules.add(Path::new("ro"), true);
+    let mut t = T::with("by-path-moved-out", &["ro/", "rw/f"], rules);
+    t.s.watched();
+    t.s.found_by_path();
+    let rw = t.lookup(abi::ROOT_ID, "rw").unwrap().nodeid;
+    let f = t.lookup(rw, "f").unwrap().nodeid;
+    let fh = t.open(f, 2).unwrap();
+    let w = abi::WriteIn { fh, size: 1, ..Default::default() };
+    let args = cat(&[abi::bytes(&w), b"x"]);
+
+    std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
+    std::fs::write(t.dir.join("rw/f"), b"new").unwrap();
+    t.s.changed(&t.mac_path("rw/f"), 0x800);
+    t.s.changed(&t.mac_path("ro/f"), 0x800);
+    assert_eq!(t.call(abi::WRITE, f, &args, 16).0, -EROFS);
+
+    let out = t.dir.with_extension("out");
+    std::fs::rename(t.dir.join("ro/f"), &out).unwrap();
+    t.s.changed(&t.mac_path("ro/f"), 0x800);
+    assert!(getattr(&mut t, f).is_ok());
+    assert_eq!(t.call(abi::WRITE, f, &args, 16).0, -EROFS);
+    assert_eq!(std::fs::read(&out).unwrap(), b"secret");
+    std::fs::remove_file(&out).unwrap();
   }
 
   /// On a volume found by path, the Mac moves a file the guest has open where it is read-only, or
