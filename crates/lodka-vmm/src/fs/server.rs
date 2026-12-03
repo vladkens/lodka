@@ -7,7 +7,7 @@
 //! class from the share's rules (`rules`): what the guest may neither see nor change is refused
 //! here, whatever it asks.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -128,12 +128,12 @@ struct Nodes {
   /// The nodes by their files. On a volume found by path, by the number each had when last seen,
   /// which may have passed to another file since.
   keys: HashMap<(i32, u64), u64>,
-  /// On volumes found by path, each node's path, and the node at each path by its spelling
+  /// On volumes found by path, each node's path, and the nodes at each path by its spelling
   /// folded (`mac::fold`): exFAT and FAT find a name in any case and normalization, and FSEvents
-  /// spells a path as the call that changed it did. A node without a path is gone, as a file
-  /// removed.
+  /// spells a path as the call that changed it did. Several where files a volume keeps apart fold
+  /// alike (ß and ss, FAT's Ж and ж). A node without a path is gone, as a file removed.
   paths: HashMap<u64, Arc<[u8]>>,
-  at: BTreeMap<Vec<u8>, u64>,
+  at: BTreeSet<(Vec<u8>, u64)>,
   /// Counts the moves of paths: a path found before one may lead nowhere.
   moved: u64,
   /// Counts the nodes found by their paths.
@@ -154,12 +154,14 @@ type Kept = Option<(Arc<[u8]>, u64)>;
 
 impl Nodes {
   /// The node of `st`, found at `path`: on a volume found by path, by the path while it holds a
-  /// file of the node's kind, else by the file.
+  /// file of the node's kind, else by the file. Spelled otherwise, as in another case, which FAT
+  /// may keep apart (Ж and ж, and ß and ss on each), only while its own path holds that file.
   fn find(&self, path: &[u8], st: &Stat) -> Found {
     if self.vols.get(&st.dev) == Some(&true)
       && let Some(id) = self.found_at(path, st)
     {
-      return Some((id, None));
+      let other = self.paths.get(&id).filter(|x| !same_name(x, path));
+      return Some((id, other.cloned()));
     }
 
     self.numbered_as(st)
@@ -176,28 +178,42 @@ impl Nodes {
   }
 
   /// The node at `path` in any spelling, if `st` is of its kind: the file there now is the
-  /// node's.
+  /// node's. Of names folded alike, the one spelled so, else the one numbered so.
   fn found_at(&self, path: &[u8], st: &Stat) -> Option<u64> {
-    let id = self.at.get(&mac::fold(path)).copied()?;
-    self.ids.get(&id).filter(|x| (x.dev, x.kind) == (st.dev, st.kind())).map(|_| id)
+    let kind = |id: &u64| self.ids.get(id).is_some_and(|x| (x.dev, x.kind) == (st.dev, st.kind()));
+    let found: Vec<u64> = self.at(&mac::fold(path)).into_iter().filter(kind).collect();
+    if found.len() < 2 {
+      return found.first().copied();
+    }
+
+    let spelled = |id: &&u64| self.paths.get(id).is_some_and(|x| same_name(x, path));
+    let numbered = |id: &&u64| self.ids.get(id).is_some_and(|x| x.ino == st.ino);
+    found.iter().find(spelled).or_else(|| found.iter().find(numbered)).or(found.first()).copied()
   }
 
-  /// Gives a node its path, or takes it with None; a node whose path another takes loses it.
+  /// The nodes at a path folded to `key`.
+  fn at(&self, key: &[u8]) -> Vec<u64> {
+    let range = (key.to_vec(), 0)..=(key.to_vec(), u64::MAX);
+    self.at.range(range).map(|x| x.1).collect()
+  }
+
+  /// Gives a node its path, or takes it with None; a node at the same name loses it, but a name a
+  /// volume may keep apart, in another case.
   fn set_path(&mut self, id: u64, path: Option<Arc<[u8]>>) {
     if let Some(old) = self.paths.remove(&id) {
-      let key = mac::fold(&old);
-      if self.at.get(&key) == Some(&id) {
-        self.at.remove(&key);
-      }
+      self.at.remove(&(mac::fold(&old), id));
     }
 
     let Some(path) = path else { return };
-    if let Some(other) = self.at.insert(mac::fold(&path), id)
-      && other != id
-    {
-      self.paths.remove(&other);
+    let key = mac::fold(&path);
+    for other in self.at(&key) {
+      if self.paths.get(&other).is_some_and(|x| same_name(x, &path)) {
+        self.paths.remove(&other);
+        self.at.remove(&(key.clone(), other));
+      }
     }
 
+    self.at.insert((key, id));
     self.paths.insert(id, path);
   }
 
@@ -220,7 +236,7 @@ impl Nodes {
       return false;
     }
 
-    self.move_paths(moves, u64::MAX);
+    self.move_paths(moves, None);
     true
   }
 
@@ -232,15 +248,17 @@ impl Nodes {
       return None;
     }
 
-    let kept = self.at.get(&mac::fold(path)).and_then(|x| self.paths.get(x)).cloned();
-    self.move_paths(&[(path, None)], since);
+    let at = self.at(&mac::fold(path));
+    let spelled = at.iter().find(|x| self.paths.get(x).is_some_and(|x| same_name(x, path)));
+    let kept = spelled.or(at.first()).and_then(|x| self.paths.get(x)).cloned();
+    self.move_paths(&[(path, None)], Some(since));
     kept
   }
 
-  /// The nodes at each `from` in any spelling, and under it, move to its `to`; with None they
-  /// lose their paths, but for those found since `since`: files made there meanwhile. A move
-  /// takes no node at `from` in another case: on FAT Ж and ж are two files.
-  fn move_paths(&mut self, moves: &[(&[u8], Option<&[u8]>)], since: u64) {
+  /// The nodes at `from` but for the normalization (FAT keeps Ж and ж apart), and under it, move
+  /// to its `to`; with None they lose their paths. A removal FSEvents `told` of keeps those found
+  /// since, and takes those in another case where none is spelled so, as the Mac's call may.
+  fn move_paths(&mut self, moves: &[(&[u8], Option<&[u8]>)], told: Option<u64>) {
     // None kept, as on APFS.
     if self.at.is_empty() {
       return;
@@ -250,26 +268,31 @@ impl Nodes {
     for &(from, to) in moves {
       let key = mac::fold(from);
       let under = [&key[..], b"/"].concat();
-      let below = self.at.range(under.clone()..).take_while(|x| x.0.starts_with(&under));
-      let found: Vec<u64> =
-        self.at.get(&key).into_iter().chain(below.map(|x| x.1)).copied().collect();
+      let below = self.at.range((under.clone(), 0)..).take_while(|x| x.0.starts_with(&under));
+      let found: Vec<u64> = self.at(&key).into_iter().chain(below.map(|x| x.1)).collect();
       // The rest of a path after as many names as `from` has: spelled otherwise, those may be of
       // another length.
       let names = from.iter().filter(|&&x| x == b'/').count();
+      let (mut spelled, mut other) = (Vec::new(), Vec::new());
       for id in found {
         let (Some(p), Some(x)) = (self.paths.get(&id), self.ids.get(&id)) else { continue };
-        if to.is_none() && x.found > since {
+        if to.is_none() && told.is_some_and(|since| x.found > since) {
           continue;
         }
 
         let cut = p.iter().enumerate().filter(|x| *x.1 == b'/').nth(names).map_or(p.len(), |x| x.0);
-        let at = &p[..cut];
-        if to.is_some() && at != from && mac::decomposed(at) != mac::decomposed(from) {
-          continue;
+        let x = (id, to.map(|to| Arc::from([to, &p[cut..]].concat())));
+        match same_name(&p[..cut], from) {
+          true => spelled.push(x),
+          false => other.push(x),
         }
-
-        moved.push((id, to.map(|to| Arc::from([to, &p[cut..]].concat()))));
       }
+
+      if told.is_some() && spelled.is_empty() {
+        spelled = other;
+      }
+
+      moved.extend(spelled);
     }
 
     self.moved += 1;
@@ -403,7 +426,7 @@ impl Server {
       ids: HashMap::from([(abi::ROOT_ID, node)]),
       keys: HashMap::from([((dev, ino), abi::ROOT_ID)]),
       paths: HashMap::new(),
-      at: BTreeMap::new(),
+      at: BTreeSet::new(),
       moved: 0,
       finds: 0,
       vols: probed.map(|x| (dev, x)).into_iter().collect(),
@@ -1043,6 +1066,15 @@ impl Server {
   /// with `Nodes::moved` as it was found: its node, made on the first lookup. A file found by two
   /// paths, as a hard link, keeps the stricter class of the two. EAGAIN for a path moved since.
   fn add(&self, st: &Stat, place: Place, path: Kept) -> Result<u64, i32> {
+    // A node at the name in another case, numbered so, is the file's only where its own path
+    // holds no other: FAT keeps Ж and ж apart, and a cluster freed by one may number the other.
+    let other = path.as_ref().and_then(|(p, _)| {
+      let n = self.nodes.lock().unwrap();
+      n.paths.get(&n.found_at(p, st)?).filter(|x| !same_name(x, p)).cloned()
+    });
+    let apart =
+      other.is_some_and(|x| lstat(&x).is_some_and(|x| (x.dev, x.ino) != (st.dev, st.ino)));
+
     let mut n = self.nodes.lock().unwrap();
     if path.as_ref().is_some_and(|x| x.1 != n.moved) {
       return Err(EAGAIN);
@@ -1053,9 +1085,8 @@ impl Server {
       // In another case, which the volume may tell from this one (FAT folds only Latin's), the
       // same file only by its number. Each of the Mac's volumes takes either normalization.
       Some(p) => n.found_at(p, st).filter(|id| {
-        let same = |x: &Arc<[u8]>| x[..] == p[..] || mac::decomposed(x) == mac::decomposed(p);
-        let x = n.paths.get(id).is_some_and(same);
-        x || n.ids.get(id).is_some_and(|x| (x.dev, x.ino) == (st.dev, st.ino))
+        let x = n.paths.get(id).is_some_and(|x| same_name(x, p));
+        x || !apart && n.ids.get(id).is_some_and(|x| (x.dev, x.ino) == (st.dev, st.ino))
       }),
       None => n.keys.get(&(st.dev, st.ino)).copied(),
     };
@@ -1083,7 +1114,7 @@ impl Server {
       if let Some(p) = path
         && let Some(old) = n.paths.get(&id).filter(|x| x[..] != p[..]).cloned()
       {
-        n.move_paths(&[(&old, Some(&p))], u64::MAX);
+        n.move_paths(&[(&old, Some(&p))], None);
       }
 
       return Ok(id);
@@ -1415,6 +1446,7 @@ impl Server {
 
     // A node's path as the volume spells it, which any spelling of the guest's finds the same.
     let mut e = self.entry(&st, parent, &p, &stored, place)?;
+
     if made {
       self.told(e.nodeid);
     }
@@ -2361,6 +2393,11 @@ pub fn inc_epoch() -> Vec<u8> {
 fn inval_inode(ino: u64, off: i64) -> Vec<u8> {
   let x = abi::NotifyInvalInodeOut { ino, off, len: 0 };
   note(abi::NOTIFY_INVAL_INODE, &[abi::bytes(&x)])
+}
+
+/// Whether two paths are one name on every volume: alike but for the normalization.
+fn same_name(a: &[u8], b: &[u8]) -> bool {
+  a == b || mac::decomposed(a) == mac::decomposed(b)
 }
 
 /// `name` and its other normalizations, by each of which the guest finds the file.
@@ -4867,13 +4904,13 @@ mod tests {
     // A removal FSEvents tells after the guest found the name again, made anew, keeps its node.
     let since = t.s.nodes.lock().unwrap().finds;
     let late = t.lookup(abi::ROOT_ID, "late").unwrap().nodeid;
-    t.s.nodes.lock().unwrap().move_paths(&[(&t.mac_path("late"), None)], since);
+    t.s.nodes.lock().unwrap().move_paths(&[(&t.mac_path("late"), None)], Some(since));
     assert!(t.s.nodes.lock().unwrap().paths.contains_key(&late));
 
     // So does a node the guest renamed there.
     let since = t.s.nodes.lock().unwrap().finds;
     assert_eq!(t.rename(abi::ROOT_ID, "late", abi::ROOT_ID, "later"), 0);
-    t.s.nodes.lock().unwrap().move_paths(&[(&t.mac_path("later"), None)], since);
+    t.s.nodes.lock().unwrap().move_paths(&[(&t.mac_path("later"), None)], Some(since));
     assert!(t.s.nodes.lock().unwrap().paths.contains_key(&late));
 
     // The guest's rename in a folder it renames meanwhile: paths found before are found again.
@@ -4892,7 +4929,7 @@ mod tests {
         n.set_path(id, Some(Arc::from(t.mac_path(path))));
       }
 
-      n.move_paths(&[(&t.mac_path("\u{436}"), Some(&t.mac_path("new")))], u64::MAX);
+      n.move_paths(&[(&t.mac_path("\u{436}"), Some(&t.mac_path("new")))], None);
       assert_eq!(n.paths[&1001][..], t.mac_path("\u{416}/f"));
       assert_eq!(n.paths[&1002][..], t.mac_path("new"));
       for id in [1001, 1002] {
@@ -4904,8 +4941,71 @@ mod tests {
     // Forgotten, its path goes too.
     t.call(abi::FORGET, r, abi::bytes(&abi::ForgetIn { nlookup: 1 }), 0);
     let n = t.s.nodes.lock().unwrap();
-    assert!(!n.paths.contains_key(&r) && n.at.values().all(|&x| x != r));
+    assert!(!n.paths.contains_key(&r) && n.at.iter().all(|x| x.1 != r));
     assert_eq!(n.at.len(), n.paths.len());
+  }
+
+  /// Files whose names fold alike but a volume keeps apart, ß and ss on each and Ж and ж on FAT,
+  /// keep a node and a path each: the Mac's change of one reaches its own node.
+  #[test]
+  fn nodes_folded_alike_keep_their_own_paths() {
+    let mut t = T::with("by-path-twins", &["ss"], Rules::new(false));
+    t.s.found_by_path();
+    let ss = t.lookup(abi::ROOT_ID, "ss").unwrap().nodeid;
+    let st = mac::lstat(&CString::new(t.mac_path("ss")).unwrap()).unwrap();
+    let other = Stat { ino: st.ino + 1, ..st };
+
+    let mut n = t.s.nodes.lock().unwrap();
+    // As the guest's lookup of ß on FAT makes it: another file, another number.
+    let node = Node { ino: other.ino, ..n.ids[&ss] };
+    n.ids.insert(1001, node);
+    n.keys.insert((other.dev, other.ino), 1001);
+    n.set_path(1001, Some(Arc::from(t.mac_path("\u{df}"))));
+
+    assert_eq!(n.paths[&ss][..], t.mac_path("ss"));
+    assert_eq!(n.find(&t.mac_path("ss"), &st).map(|x| x.0), Some(ss));
+    assert_eq!(n.find(&t.mac_path("\u{df}"), &other).map(|x| x.0), Some(1001));
+    assert_eq!(n.find(&t.mac_path("SS"), &st).map(|x| x.0), Some(ss));
+
+    // The same name, but for the normalization, is one file on every volume: it takes the path.
+    n.set_path(1001, Some(Arc::from(t.mac_path("ss"))));
+    assert!(!n.paths.contains_key(&ss));
+    assert_eq!(n.at.len(), n.paths.len());
+  }
+
+  /// Names folded alike that FAT keeps apart, ß and ss here: the Mac's change of one finds the
+  /// other's node only while its path holds that file, a lookup takes it by its number only
+  /// where its path holds no other, and the guest's removal or rename over one keeps the other.
+  #[test]
+  fn names_folded_alike_stay_apart_by_spelling() {
+    let mut t = T::with("by-path-apart", &["ss/x", "other"], Rules::new(false));
+    t.s.found_by_path();
+    let ss = t.lookup(abi::ROOT_ID, "ss").unwrap().nodeid;
+    let x = t.lookup(ss, "x").unwrap().nodeid;
+    let stat = |t: &T, x: &str| mac::lstat(&CString::new(t.mac_path(x)).unwrap()).unwrap();
+    let (st, other) = (stat(&t, "ss"), stat(&t, "other"));
+    let other = Stat { mode: st.mode, ..other };
+    assert_eq!(t.s.known(&t.mac_path("SS"), &st), Some(ss));
+    assert_eq!(t.s.known(&t.mac_path("\u{df}"), &other), None);
+
+    // The guest removes ß, or renames a file over it, which has no node yet.
+    t.s.nodes.lock().unwrap().move_paths(&[(&t.mac_path("\u{df}"), None)], None);
+    let n = t.s.nodes.lock().unwrap();
+    assert_eq!(n.paths[&x][..], t.mac_path("ss/x"));
+    drop(n);
+
+    // ß took the cluster ss had, by which the node knew it.
+    let stale = Stat { ino: st.ino + 1000, ..st };
+    t.s.nodes.lock().unwrap().numbered(ss, &stale);
+    let moved = t.s.nodes.lock().unwrap().moved;
+    let kept = Some((Arc::from(t.mac_path("\u{df}")), moved));
+    let place = t.s.node(abi::ROOT_ID).unwrap().place;
+    assert_ne!(t.s.add(&stale, place, kept), Ok(ss));
+    assert_eq!(t.s.nodes.lock().unwrap().paths[&ss][..], t.mac_path("ss"));
+
+    // FSEvents spells a removal as the Mac's call did: in another case where none is so.
+    t.s.nodes.lock().unwrap().move_paths(&[(&t.mac_path("SS"), None)], Some(u64::MAX));
+    assert!(!t.s.nodes.lock().unwrap().paths.contains_key(&x));
   }
 
   /// On a volume found by path no node reaches a file out of the share: the guest's rename moves
