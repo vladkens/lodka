@@ -1448,8 +1448,9 @@ impl Server {
 
     // A node's path as the volume spells it, which any spelling of the guest's finds the same.
     let mut e = self.entry(&st, parent, &p, &stored, place)?;
-    // Asked again each time in neither normalization: the Mac's notes of a removal miss it.
-    if !noted(name.to_bytes()) {
+    // Asked again each time in neither normalization, where the Mac's notes of a removal miss it;
+    // as stored, they go by it on exFAT and FAT, and APFS keeps a name mixed only if made so.
+    if name.to_bytes() != stored && !noted(name.to_bytes()) {
       (e.entry_valid, e.entry_valid_nsec) = (0, 0);
     }
 
