@@ -128,10 +128,9 @@ struct Nodes {
   /// The nodes by their files. On a volume found by path, by the number each had when last seen,
   /// which may have passed to another file since.
   keys: HashMap<(i32, u64), u64>,
-  /// On volumes found by path, each node's path, and the nodes at each path by its spelling
-  /// folded (`mac::fold`): exFAT and FAT find a name in any case and normalization, and FSEvents
-  /// spells a path as the call that changed it did. Several where files a volume keeps apart fold
-  /// alike (ß and ss, FAT's Ж and ж). A node without a path is gone, as a file removed.
+  /// On volumes found by path, each node's path, and the nodes at a path by its spelling folded
+  /// (`mac::fold`), as exFAT and FAT find names and FSEvents spells them in any case; several for
+  /// names a volume keeps apart (ß and ss). A node without a path is gone, as a file removed.
   paths: HashMap<u64, Arc<[u8]>>,
   at: BTreeSet<(Vec<u8>, u64)>,
   /// Counts the moves of paths: a path found before one may lead nowhere.
@@ -1440,7 +1439,7 @@ impl Server {
       return Err(ENOENT);
     }
 
-    let (stored, st) = mac::stat_at(dir.as_raw_fd(), name).map_err(err)?;
+    let (stored, st) = self.stat_at(dir.as_raw_fd(), name).map_err(err)?;
     // As spelled: on a case-insensitive volume another case finds the file too, and the guest
     // would see one inode under two names.
     if !self.spelled(p.place, &stored, name.to_bytes()) {
@@ -1465,6 +1464,20 @@ impl Server {
     }
 
     reply(&e)
+  }
+
+  /// `mac::stat_at`, with the name as the folder lists it where the volume gives another case:
+  /// exFAT and FAT give the first lookup's since the mount (M2: `DOCS` for `Docs`), and the
+  /// guest's may be the one stored. One the guest's lookup spelled first stays its own.
+  fn stat_at(&self, dir: RawFd, name: &CStr) -> io::Result<mac::Entry> {
+    let (stored, st) = mac::stat_at(dir, name)?;
+    if same_name(&stored, name.to_bytes())
+      || self.nodes.lock().unwrap().vols.get(&st.dev) != Some(&true)
+    {
+      return Ok((stored, st));
+    }
+
+    Ok((mac::listed(dir, name.to_bytes()).unwrap_or(stored), st))
   }
 
   /// Whether the guest's `name` in a folder at `parent` is the `stored` one: byte for byte, or but
@@ -1723,7 +1736,7 @@ impl Server {
   /// where there's no file; None for another case, as a lookup finds none. Another
   /// normalization is the volume's own (`spelled`), which exFAT removes by alone.
   fn stored(&self, parent: Place, dir: &OwnedFd, name: &CStr) -> Option<CString> {
-    match mac::stat_at(dir.as_raw_fd(), name) {
+    match self.stat_at(dir.as_raw_fd(), name) {
       Ok((x, _)) if x == name.to_bytes() => Some(name.to_owned()),
       Ok((x, _)) if self.spelled(parent, &x, name.to_bytes()) => CString::new(x).ok(),
       Ok(_) => None,
@@ -1798,7 +1811,7 @@ impl Server {
     let place = self.may_make(r.h.nodeid, name, false)?;
     let dir = self.dir(r.h.nodeid)?;
     let parent = self.node(r.h.nodeid)?.place;
-    let (made, stored) = match mac::stat_at(dir.as_raw_fd(), name) {
+    let (made, stored) = match self.stat_at(dir.as_raw_fd(), name) {
       // Another spelling of the name would be opened, and maybe truncated, in its place.
       Ok((stored, _)) if !self.spelled(parent, &stored, name.to_bytes()) => return Err(EEXIST),
       // A file the guest knows as read-only by another of its names.
@@ -2099,7 +2112,7 @@ impl Server {
     // The new name in another normalization is the volume's name for it. In another case it
     // would replace another file, unless it is the file renamed: a change of case.
     let place = self.node(to)?.place;
-    let new = match mac::stat_at(b.as_raw_fd(), new) {
+    let new = match self.stat_at(b.as_raw_fd(), new) {
       Ok((x, _)) if self.spelled(place, &x, new.to_bytes()) => {
         CString::new(x).map_err(|_| EINVAL)?
       }

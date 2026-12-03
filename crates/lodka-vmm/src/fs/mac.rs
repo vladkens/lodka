@@ -5,7 +5,7 @@
 
 use std::ffi::{CStr, CString, c_void};
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::{null, null_mut};
 
 pub const S_IFMT: u32 = 0o170000;
@@ -255,6 +255,32 @@ pub fn list(fd: RawFd, out: &mut Vec<Entry>) -> io::Result<bool> {
   }
 
   Ok(n > 0)
+}
+
+/// The name the directory `dir` lists for `name`, the same but for the normalization: exFAT and
+/// FAT give `getattrlist` a name as the first lookup since the mount spelled it, in any case
+/// (`DOCS` for `Docs`), and list it as stored (M2).
+pub fn listed(dir: RawFd, name: &[u8]) -> Option<Vec<u8>> {
+  // SAFETY: "." opened in an open directory, for a listing of its own from the start.
+  let fd = unsafe { libc::openat(dir, c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+  if fd < 0 {
+    return None;
+  }
+
+  // SAFETY: a descriptor just opened, owned here alone.
+  let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+  let nfd = decomposed(name);
+  let same = |x: &[u8]| x == name || x == nfd || !x.is_ascii() && decomposed(x) == nfd;
+  let mut out = Vec::new();
+  while list(fd.as_raw_fd(), &mut out).ok()? {
+    if let Some(x) = out.iter().find(|x| same(&x.0)) {
+      return Some(x.0.clone());
+    }
+
+    out.clear();
+  }
+
+  None
 }
 
 /// Reads a record's fields in the order of their bits, each present only when the returned
@@ -650,6 +676,23 @@ mod tests {
       mtime: (m.mtime(), m.mtime_nsec() as u32),
       ctime: (m.ctime(), m.ctime_nsec() as u32),
     }
+  }
+
+  /// A name as the folder lists it: the same but for the normalization, never another case.
+  #[test]
+  fn names_listed_as_stored() {
+    let d = std::env::temp_dir().join(format!("lodka-mac-listed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("Docs")).unwrap();
+    std::fs::write(d.join("e\u{301}"), b"").unwrap();
+    let dir = std::fs::File::open(&d).unwrap();
+    assert_eq!(listed(dir.as_raw_fd(), b"Docs").as_deref(), Some(&b"Docs"[..]));
+    assert_eq!(
+      listed(dir.as_raw_fd(), "\u{e9}".as_bytes()).as_deref(),
+      Some("e\u{301}".as_bytes())
+    );
+    assert_eq!(listed(dir.as_raw_fd(), b"docs"), None);
+    std::fs::remove_dir_all(&d).unwrap();
   }
 
   #[test]
