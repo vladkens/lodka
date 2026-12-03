@@ -227,6 +227,11 @@ impl Nodes {
   /// The node at `path` and those under it lose their paths, but for those found since `since`;
   /// the path the node had, as spelled.
   fn gone(&mut self, path: &[u8], since: u64) -> Option<Arc<[u8]>> {
+    // None kept, as on APFS.
+    if self.at.is_empty() {
+      return None;
+    }
+
     let kept = self.at.get(&mac::fold(path)).and_then(|x| self.paths.get(x)).cloned();
     self.move_paths(&[(path, None)], since);
     kept
