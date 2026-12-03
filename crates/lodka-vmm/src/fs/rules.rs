@@ -53,9 +53,6 @@ struct Dir {
   home: bool,
   /// The names under it, composed (`mac::composed`).
   names: Vec<(Vec<u8>, u32)>,
-  /// A name of them has more than ASCII: a name the guest gives may match it in another
-  /// normalization.
-  wide: bool,
 }
 
 impl Rules {
@@ -81,14 +78,12 @@ impl Rules {
     let mut at = 0;
     for c in rel.components() {
       let Component::Normal(name) = c else { continue };
-      let wide = !name.is_ascii();
       let name = mac::composed(name.as_bytes());
       at = match self.dirs[at].names.iter().find(|(x, _)| x.eq_ignore_ascii_case(&name)) {
         Some(&(_, i)) => i as usize,
         None => {
           self.dirs.push(Dir::default());
           let i = self.dirs.len() - 1;
-          self.dirs[at].wide |= wide;
           self.dirs[at].names.push((name, i as u32));
           i
         }
@@ -122,9 +117,9 @@ impl Rules {
     let dir = &self.dirs[r as usize];
     let unseen = parent.class == Class::Traverse || dir.home && secret(name);
     let find = |x: &[u8]| dir.names.iter().find(|(n, _)| n.eq_ignore_ascii_case(x)).map(|n| n.1);
-    // Composed only where a rule's name has more than ASCII to match.
-    let wide = dir.wide && !name.is_ascii();
-    match find(name).or_else(|| wide.then(|| find(&mac::composed(name))).flatten()) {
+    // Composed where it has more than ASCII, even for ASCII rule names: the Kelvin sign is K.
+    let composed = !name.is_ascii() && !dir.names.is_empty();
+    match find(name).or_else(|| composed.then(|| find(&mac::composed(name))).flatten()) {
       Some(i) => {
         let inherited = if unseen { Class::Traverse } else { parent.class };
         Place { class: self.dirs[i as usize].class.unwrap_or(inherited), rule: Some(i) }
@@ -202,6 +197,15 @@ mod tests {
 
     // ß is not ss, nor É é (FAT tells Ж from ж).
     for x in ["strasse", "Strasse/x", "\u{c9}", "\u{436}", "e"] {
+      assert_eq!(class(&r, x), Class::Ro, "{x}");
+    }
+
+    // Composed to ASCII, as APFS finds them: the Kelvin sign, the Greek question mark and varia.
+    let mut r = Rules::new(false);
+    r.add(Path::new("Keys"), true);
+    r.add(Path::new("a;b"), true);
+    r.add(Path::new("a`b"), true);
+    for x in ["\u{212a}eys", "\u{212a}EYS/x", "a\u{37e}b", "a\u{1fef}b"] {
       assert_eq!(class(&r, x), Class::Ro, "{x}");
     }
   }
