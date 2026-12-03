@@ -262,7 +262,9 @@ pub fn list(fd: RawFd, out: &mut Vec<Entry>) -> io::Result<bool> {
 /// (`DOCS` for `Docs`), and list it as stored (M2).
 pub fn listed(dir: RawFd, name: &[u8]) -> Option<Vec<u8>> {
   // SAFETY: "." opened in an open directory, for a listing of its own from the start.
-  let fd = unsafe { libc::openat(dir, c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+  let fd = unsafe {
+    libc::openat(dir, c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+  };
   if fd < 0 {
     return None;
   }
