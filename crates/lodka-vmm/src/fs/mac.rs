@@ -478,6 +478,13 @@ fn unicode(s: &[u8], fold: bool, form: isize) -> Vec<u8> {
   // SAFETY: CoreFoundation calls on a string made, read and released here.
   unsafe {
     let x = CFStringCreateWithBytes(null(), s.as_ptr(), s.len() as isize, UTF8, 0);
+    // Not UTF-8: each name of a path by itself, so a folder's path folds as the start of those
+    // under it.
+    if x.is_null() && s.contains(&b'/') {
+      let names: Vec<Vec<u8>> = s.split(|&x| x == b'/').map(|x| unicode(x, fold, form)).collect();
+      return names.join(&b'/');
+    }
+
     if x.is_null() {
       return ascii();
     }
@@ -691,6 +698,11 @@ mod tests {
     assert_ne!(fold("/é".as_bytes()), fold(b"/e"));
     assert_eq!(decomposed("É".as_bytes()), "E\u{301}".as_bytes(), "no case folded");
     assert_eq!(fold(b"/\xff/A"), b"/\xff/a", "not UTF-8");
+    let dir = [&fold("/\u{c9}".as_bytes())[..], b"/"].concat();
+    assert!(
+      fold(b"/\xc3\x89/\xff").starts_with(&dir),
+      "a folder's path the start of those under it"
+    );
 
     // A symlink on the way is ELOOP, the symlink itself its own attributes.
     let d = std::env::temp_dir()

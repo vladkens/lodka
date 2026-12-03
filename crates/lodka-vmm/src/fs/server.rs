@@ -213,9 +213,17 @@ impl Nodes {
     self.keys.insert((st.dev, st.ino), id);
   }
 
-  /// The nodes at each `from` in any spelling, and under it, whether the guest knows the folder
-  /// or not, move to its `to`. With None they lose their paths, but for those found since
-  /// `since`: files made there meanwhile.
+  /// The node at `path` and those under it lose their paths, but for those found since `since`;
+  /// the path the node had, as spelled.
+  fn gone(&mut self, path: &[u8], since: u64) -> Option<Arc<[u8]>> {
+    let kept = self.at.get(&mac::fold(path)).and_then(|x| self.paths.get(x)).cloned();
+    self.move_paths(&[(path, None)], since);
+    kept
+  }
+
+  /// The nodes at each `from` in any spelling, and under it, move to its `to`; with None they
+  /// lose their paths, but for those found since `since`: files made there meanwhile. A move
+  /// takes no node at `from` in another case: on FAT Ж and ж are two files.
   fn move_paths(&mut self, moves: &[(&[u8], Option<&[u8]>)], since: u64) {
     // None kept, as on APFS.
     if self.at.is_empty() {
@@ -239,6 +247,11 @@ impl Nodes {
         }
 
         let cut = p.iter().enumerate().filter(|x| *x.1 == b'/').nth(names).map_or(p.len(), |x| x.0);
+        let at = &p[..cut];
+        if to.is_some() && at != from && mac::decomposed(at) != mac::decomposed(from) {
+          continue;
+        }
+
         moved.push((id, to.map(|to| Arc::from([to, &p[cut..]].concat()))));
       }
     }
@@ -249,9 +262,14 @@ impl Nodes {
       self.set_path(*id, None);
     }
 
+    // Found at their new paths now, as by a lookup: a removal FSEvents told of before keeps them.
+    self.finds += 1;
     for (id, path) in moved {
       if path.is_some() {
         self.set_path(id, path);
+        if let Some(x) = self.ids.get_mut(&id) {
+          x.found = self.finds;
+        }
       }
     }
   }
@@ -482,15 +500,24 @@ impl Server {
     let Some(st) = lstat(path) else {
       // On a volume found by path, a node whose name is gone is gone too: a file made there later
       // is another. One under a folder moved away leads nowhere, or to another file.
-      self.nodes.lock().unwrap().move_paths(&[(path, None)], since);
+      let kept = self.nodes.lock().unwrap().gone(path, since);
       let Some(parent) = parent else { return Vec::new() };
+
+      // By the name as the guest knows it too, which FSEvents spells as the call did.
+      let mut names = spellings(name);
+      for x in kept.as_ref().and_then(|x| split(x)).map(|x| spellings(x.1)).unwrap_or_default() {
+        if !names.contains(&x) {
+          names.push(x);
+        }
+      }
+
       let deleted = |name: &[u8]| {
         let namelen = name.len() as u32;
         let x = abi::NotifyDeleteOut { parent, child: 0, namelen, padding: is_dir };
         note(abi::NOTIFY_DELETE, &[abi::bytes(&x), name, &[0]])
       };
 
-      return spellings(name).iter().map(|x| deleted(x)).collect();
+      return names.iter().map(|x| deleted(x)).collect();
     };
 
     let mut out = Vec::new();
@@ -1150,6 +1177,12 @@ impl Server {
   fn place_file(&self, id: u64, path: &CStr, st: &Stat, moves: u64) -> Result<(), i32> {
     if st.is_dir() || st.nlink != 1 || id == abi::ROOT_ID {
       return Ok(());
+    }
+
+    // On a volume found by path the files the guest has open may be others than the one at the
+    // path, which alone would undo the strictest place of theirs.
+    if self.node(id)?.by_path && !self.handles_of(id).is_empty() {
+      return self.place(id);
     }
 
     let root = self.root.as_bytes();
@@ -4268,8 +4301,10 @@ mod tests {
 
     std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
     std::fs::write(t.dir.join("rw/f"), b"new").unwrap();
+    // The new file counts as read-only too while the moved one is open: a node has one class.
+    assert_eq!(t.open(f, 2).unwrap_err(), EROFS);
     // Several times: which one the server took was a matter of chance.
-    let again: Vec<u64> = (0..4).map(|_| t.open(f, 2).unwrap()).collect();
+    let again: Vec<u64> = (0..4).map(|_| t.open(f, 0).unwrap()).collect();
     t.s.changed(&t.mac_path("rw/f"), 0x800);
     t.s.changed(&t.mac_path("ro/f"), 0x800);
 
@@ -4279,6 +4314,45 @@ mod tests {
     }
 
     assert_eq!(std::fs::read(t.dir.join("ro/f")).unwrap(), b"secret");
+  }
+
+  /// On a volume found by path, the Mac moves a file the guest has open where it is read-only, or
+  /// to a hidden name, and makes another at its path: a stat or an open by the node, which finds
+  /// that one, leaves the moved file as strict.
+  #[test]
+  fn files_moved_by_path_stay_strict_after_a_stat_or_an_open() {
+    for (to, how) in [("ro/f", "getattr"), ("ro/f", "open"), (".f", "getattr"), (".f", "open")] {
+      let mut rules = Rules::new(false);
+      rules.home(Path::new(""));
+      rules.add(Path::new("ro"), true);
+      let name = format!("by-path-strict-{}-{how}", to.len());
+      let mut t = T::with(&name, &["ro/", "rw/f"], rules);
+      t.s.watched();
+      t.s.found_by_path();
+      let rw = t.lookup(abi::ROOT_ID, "rw").unwrap().nodeid;
+      let f = t.lookup(rw, "f").unwrap().nodeid;
+      let fh = t.open(f, 2).unwrap();
+
+      std::fs::rename(t.dir.join("rw/f"), t.dir.join(to)).unwrap();
+      std::fs::write(t.dir.join("rw/f"), b"new").unwrap();
+      t.s.changed(&t.mac_path("rw/f"), 0x800);
+      t.s.changed(&t.mac_path(to), 0x800);
+      match how {
+        "getattr" => drop(getattr(&mut t, f)),
+        _ => drop(t.open(f, 0)),
+      }
+
+      let w = abi::WriteIn { fh, size: 1, ..Default::default() };
+      let wrote = t.call(abi::WRITE, f, &cat(&[abi::bytes(&w), b"x"]), 16).0;
+      let rd = abi::ReadIn { fh, size: 64, ..Default::default() };
+      let read = t.call(abi::READ, f, abi::bytes(&rd), 64).0;
+      match to {
+        "ro/f" => assert_eq!(wrote, -EROFS, "{to} {how}"),
+        _ => assert_eq!(read, -ESTALE, "{to} {how}"),
+      }
+
+      assert_eq!(std::fs::read(t.dir.join(to)).unwrap(), b"secret", "{to} {how}");
+    }
   }
 
   /// On a volume found by path, a file the Mac saved over is the one at the path: a change by
@@ -4627,9 +4701,10 @@ mod tests {
     assert_ne!(t.lookup(abi::ROOT_ID, "c").unwrap().nodeid, c);
 
     // Removed on the Mac: the node's path goes as FSEvents tells, so a file made there later is
-    // another node.
+    // another node. The guest hears of it by its own spelling too, as `rm M2` is told as `M2`.
     std::fs::remove_file(t.dir.join("m2")).unwrap();
-    t.s.changed(&t.mac_path("m2"), 0x200);
+    let n = t.s.changed(&t.mac_path("M2"), 0x200);
+    assert_eq!(n.iter().map(|x| &x[40..x.len() - 1]).collect::<Vec<_>>(), [b"M2", b"m2"]);
     assert!(!t.s.nodes.lock().unwrap().paths.contains_key(&m2));
     std::fs::write(t.dir.join("m2"), b"").unwrap();
     assert_ne!(t.lookup(abi::ROOT_ID, "m2").unwrap().nodeid, m2);
@@ -4647,6 +4722,30 @@ mod tests {
     let late = t.lookup(abi::ROOT_ID, "late").unwrap().nodeid;
     t.s.nodes.lock().unwrap().move_paths(&[(&t.mac_path("late"), None)], since);
     assert!(t.s.nodes.lock().unwrap().paths.contains_key(&late));
+
+    // So does a node the guest renamed there.
+    let since = t.s.nodes.lock().unwrap().finds;
+    assert_eq!(t.rename(abi::ROOT_ID, "late", abi::ROOT_ID, "later"), 0);
+    t.s.nodes.lock().unwrap().move_paths(&[(&t.mac_path("later"), None)], since);
+    assert!(t.s.nodes.lock().unwrap().paths.contains_key(&late));
+
+    // FAT tells Ж from ж, which fold the same: a move of one takes nothing of the other's.
+    {
+      let mut n = t.s.nodes.lock().unwrap();
+      let node = n.ids[&r];
+      for (id, path) in [(1001, "\u{416}/f"), (1002, "\u{436}")] {
+        n.ids.insert(id, node);
+        n.set_path(id, Some(Arc::from(t.mac_path(path))));
+      }
+
+      n.move_paths(&[(&t.mac_path("\u{436}"), Some(&t.mac_path("new")))], u64::MAX);
+      assert_eq!(n.paths[&1001][..], t.mac_path("\u{416}/f"));
+      assert_eq!(n.paths[&1002][..], t.mac_path("new"));
+      for id in [1001, 1002] {
+        n.set_path(id, None);
+        n.ids.remove(&id);
+      }
+    }
 
     // Forgotten, its path goes too.
     t.call(abi::FORGET, r, abi::bytes(&abi::ForgetIn { nlookup: 1 }), 0);

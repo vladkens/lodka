@@ -9,6 +9,8 @@
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 
+use super::mac;
+
 /// What the guest may do with a file, from the least strict to the most.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class {
@@ -49,6 +51,7 @@ struct Dir {
   class: Option<Class>,
   /// The Mac user's home: its Library and dot names are hidden.
   home: bool,
+  /// The names under it, folded (`mac::fold`).
   names: Vec<(Vec<u8>, u32)>,
 }
 
@@ -75,13 +78,13 @@ impl Rules {
     let mut at = 0;
     for c in rel.components() {
       let Component::Normal(name) = c else { continue };
-      let name = name.as_bytes();
-      at = match self.dirs[at].names.iter().find(|(x, _)| x == name) {
+      let name = mac::fold(name.as_bytes());
+      at = match self.dirs[at].names.iter().find(|(x, _)| *x == name) {
         Some(&(_, i)) => i as usize,
         None => {
           self.dirs.push(Dir::default());
           let i = self.dirs.len() - 1;
-          self.dirs[at].names.push((name.to_vec(), i as u32));
+          self.dirs[at].names.push((name, i as u32));
           i
         }
       };
@@ -95,8 +98,8 @@ impl Rules {
     Place { class: self.dirs[0].class.unwrap_or(Class::Rw), rule: Some(0) }
   }
 
-  /// The place of `name` in the folder at `parent`. Names match their rules in any ASCII case,
-  /// as the Mac's volumes find them.
+  /// The place of `name` in the folder at `parent`. Names match their rules in any case and
+  /// normalization, as the Mac's volumes find them.
   pub fn child(&self, parent: Place, name: &[u8]) -> Place {
     let hidden = Place { class: Class::Hidden, rule: None };
     let Some(r) = parent.rule else {
@@ -112,7 +115,9 @@ impl Rules {
 
     let dir = &self.dirs[r as usize];
     let unseen = parent.class == Class::Traverse || dir.home && secret(name);
-    match dir.names.iter().find(|(x, _)| x.eq_ignore_ascii_case(name)) {
+    let folded = (!name.is_ascii() && !dir.names.is_empty()).then(|| mac::fold(name));
+    let key = folded.as_deref().unwrap_or(name);
+    match dir.names.iter().find(|(x, _)| x.eq_ignore_ascii_case(key)) {
       Some(&(_, i)) => {
         let inherited = if unseen { Class::Traverse } else { parent.class };
         Place { class: self.dirs[i as usize].class.unwrap_or(inherited), rule: Some(i) }
@@ -174,6 +179,19 @@ mod tests {
     assert_eq!(class(&r, "Users/me/.x"), Class::Hidden);
     assert_eq!(class(&r, "Users/me/Code"), Class::Ro);
     assert!(r.path(b"Users/me").fixed());
+  }
+
+  /// In any case and normalization, as the Mac's volumes find names.
+  #[test]
+  fn rules_match_names_in_any_spelling() {
+    let mut r = Rules::new(false);
+    r.add(Path::new("\u{e9}"), true);
+    r.add(Path::new("\u{416}"), true);
+    for x in ["e\u{301}/x", "\u{c9}", "\u{436}/x", "\u{416}"] {
+      assert_eq!(class(&r, x), Class::Ro, "{x}");
+    }
+
+    assert_eq!(class(&r, "e"), Class::Rw);
   }
 
   #[test]
