@@ -51,8 +51,10 @@ struct Dir {
   class: Option<Class>,
   /// The Mac user's home: its Library and dot names are hidden.
   home: bool,
-  /// The names under it, composed (`mac::composed`).
-  names: Vec<(Vec<u8>, u32)>,
+  /// The names under it, composed (`mac::composed`) and folded (`mac::fold`).
+  names: Vec<(Vec<u8>, Vec<u8>, u32)>,
+  /// A name of them has more than ASCII, so another case of it isn't ASCII's.
+  wide: bool,
 }
 
 impl Rules {
@@ -78,13 +80,14 @@ impl Rules {
     let mut at = 0;
     for c in rel.components() {
       let Component::Normal(name) = c else { continue };
-      let name = mac::composed(name.as_bytes());
-      at = match self.dirs[at].names.iter().find(|(x, _)| x.eq_ignore_ascii_case(&name)) {
-        Some(&(_, i)) => i as usize,
+      let (name, folded) = (mac::composed(name.as_bytes()), mac::fold(name.as_bytes()));
+      at = match self.dirs[at].names.iter().find(|x| x.0.eq_ignore_ascii_case(&name)) {
+        Some(x) => x.2 as usize,
         None => {
           self.dirs.push(Dir::default());
           let i = self.dirs.len() - 1;
-          self.dirs[at].names.push((name, i as u32));
+          self.dirs[at].wide |= !name.is_ascii();
+          self.dirs[at].names.push((name, folded, i as u32));
           i
         }
       };
@@ -98,9 +101,9 @@ impl Rules {
     Place { class: self.dirs[0].class.unwrap_or(Class::Rw), rule: Some(0) }
   }
 
-  /// The place of `name` in the folder at `parent`. Names match their rules in any ASCII case and
-  /// either normalization, as the Mac's volumes find them; never by a folding that takes two
-  /// names a volume keeps apart for one (ß and ss, Ж and ж on FAT).
+  /// The place of `name` in the folder at `parent`. Names match their rules in ASCII case and
+  /// either normalization, as the Mac's volumes find them; in another case only for the stricter,
+  /// as FAT keeps Ж and ж apart, and never ß as ss.
   pub fn child(&self, parent: Place, name: &[u8]) -> Place {
     let hidden = Place { class: Class::Hidden, rule: None };
     let Some(r) = parent.rule else {
@@ -116,7 +119,7 @@ impl Rules {
 
     let dir = &self.dirs[r as usize];
     let unseen = parent.class == Class::Traverse || dir.home && secret(name);
-    let find = |x: &[u8]| dir.names.iter().find(|(n, _)| n.eq_ignore_ascii_case(x)).map(|n| n.1);
+    let find = |x: &[u8]| dir.names.iter().find(|n| n.0.eq_ignore_ascii_case(x)).map(|n| n.2);
     // Composed where it has more than ASCII, even for ASCII rule names: the Kelvin sign is K.
     let composed = !name.is_ascii() && !dir.names.is_empty();
     match find(name).or_else(|| composed.then(|| find(&mac::composed(name))).flatten()) {
@@ -125,8 +128,28 @@ impl Rules {
         Place { class: self.dirs[i as usize].class.unwrap_or(inherited), rule: Some(i) }
       }
       None if unseen => hidden,
-      None => Place { class: parent.class, rule: None },
+      None => Place { class: self.folded(dir, name).max(parent.class), rule: None },
     }
+  }
+
+  /// The strictest of the rules in `dir` that `name` is in another case of, Rw where none: exFAT
+  /// and FAT give a name, to `F_GETPATH` and `getattrlist` too, as its first lookup spelled it,
+  /// and the guest's may be `ж` for a rule's `Ж` (M2).
+  fn folded(&self, dir: &Dir, name: &[u8]) -> Class {
+    if !dir.wide || name.is_ascii() {
+      return Class::Rw;
+    }
+
+    let name = mac::fold(name);
+    let rules = dir.names.iter().filter(|x| x.1 == name);
+    rules.map(|x| self.strictest(x.2 as usize)).max().unwrap_or(Class::Rw)
+  }
+
+  /// The strictest class of the rule `i` and those under it; a home's, which hides names, hidden.
+  fn strictest(&self, i: usize) -> Class {
+    let dir = &self.dirs[i];
+    let own = if dir.home { Class::Hidden } else { dir.class.unwrap_or(Class::Rw) };
+    dir.names.iter().fold(own, |x, n| x.max(self.strictest(n.2 as usize)))
   }
 
   /// The place of a path under the folder, `a/b/c`: hidden once a name on the way is.
@@ -208,6 +231,30 @@ mod tests {
     for x in ["\u{212a}eys", "\u{212a}EYS/x", "a\u{37e}b", "a\u{1fef}b"] {
       assert_eq!(class(&r, x), Class::Ro, "{x}");
     }
+  }
+
+  /// exFAT and FAT give a name as its first lookup spelled it, `ж` for `Ж` (M2): a rule counts in
+  /// another case too, at the strictest of it and those under it, and never for more.
+  #[test]
+  fn rules_in_another_case_count_for_the_stricter() {
+    let mut r = Rules::new(false);
+    r.add(Path::new("\u{416}"), true);
+    r.add(Path::new("\u{c9}t\u{e9}/keys"), true);
+    r.add(Path::new("\u{c9}t\u{e9}/open"), false);
+    r.home(Path::new("\u{c5}sa"));
+    for x in ["\u{436}", "\u{436}/x", "\u{e9}t\u{e9}", "\u{e9}T\u{c9}/open", "E\u{301}T\u{c9}/x"] {
+      assert_eq!(class(&r, x), Class::Ro, "{x}");
+    }
+
+    assert_eq!(class(&r, "\u{e5}sa/x"), Class::Hidden);
+    for x in ["\u{c9}t\u{e9}/open", "\u{c9}t\u{e9}/x", "\u{436}x", "\u{c5}sa/x"] {
+      assert_eq!(class(&r, x), Class::Rw, "{x}");
+    }
+
+    let mut r = Rules::new(true);
+    r.add(Path::new("\u{416}"), false);
+    assert_eq!(class(&r, "\u{416}"), Class::Rw);
+    assert_eq!(class(&r, "\u{436}"), Class::Ro);
   }
 
   #[test]
