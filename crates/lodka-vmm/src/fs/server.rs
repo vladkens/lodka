@@ -213,6 +213,17 @@ impl Nodes {
     self.keys.insert((st.dev, st.ino), id);
   }
 
+  /// The guest's `move_paths`, for paths found at `moved`: false, with nothing moved, after
+  /// another move since, as a guest rename of a folder on the way may run meanwhile.
+  fn move_paths_at(&mut self, moved: u64, moves: &[(&[u8], Option<&[u8]>)]) -> bool {
+    if self.moved != moved {
+      return false;
+    }
+
+    self.move_paths(moves, u64::MAX);
+    true
+  }
+
   /// The node at `path` and those under it lose their paths, but for those found since `since`;
   /// the path the node had, as spelled.
   fn gone(&mut self, path: &[u8], since: u64) -> Option<Arc<[u8]>> {
@@ -2062,8 +2073,13 @@ impl Server {
   /// The guest removed `name` from the directory node `dir`: on a volume found by path, its node
   /// is gone.
   fn removed(&self, dir: u64, name: &CStr) {
-    if let Some(x) = self.child_of(dir, name) {
-      self.nodes.lock().unwrap().move_paths(&[(&x, None)], u64::MAX);
+    // Paths found before another rename moved them are found again, as in `add`.
+    loop {
+      let moved = self.nodes.lock().unwrap().moved;
+      let Some(x) = self.child_of(dir, name) else { return };
+      if self.nodes.lock().unwrap().move_paths_at(moved, &[(&x, None)]) {
+        return;
+      }
     }
   }
 
@@ -2071,9 +2087,14 @@ impl Server {
   /// on a volume found by path, the nodes there move with their names, and one renamed over is
   /// gone.
   fn renamed(&self, (from, old): (u64, &CStr), (to, new): (u64, &CStr), exchange: bool) {
-    let (Some(a), Some(b)) = (self.child_of(from, old), self.child_of(to, new)) else { return };
-    let back = exchange.then_some(&a[..]);
-    self.nodes.lock().unwrap().move_paths(&[(&b, back), (&a, Some(&b))], u64::MAX);
+    loop {
+      let moved = self.nodes.lock().unwrap().moved;
+      let (Some(a), Some(b)) = (self.child_of(from, old), self.child_of(to, new)) else { return };
+      let back = exchange.then_some(&a[..]);
+      if self.nodes.lock().unwrap().move_paths_at(moved, &[(&b, back), (&a, Some(&b))]) {
+        return;
+      }
+    }
   }
 
   /// The path of `name` in the directory node `dir`, on a volume found by path.
@@ -4728,6 +4749,13 @@ mod tests {
     assert_eq!(t.rename(abi::ROOT_ID, "late", abi::ROOT_ID, "later"), 0);
     t.s.nodes.lock().unwrap().move_paths(&[(&t.mac_path("later"), None)], since);
     assert!(t.s.nodes.lock().unwrap().paths.contains_key(&late));
+
+    // The guest's rename in a folder it renames meanwhile: paths found before are found again.
+    let moved = t.s.nodes.lock().unwrap().moved;
+    let (a, b) = (t.mac_path("later"), t.mac_path("latest"));
+    assert_eq!(t.rename(abi::ROOT_ID, "later", abi::ROOT_ID, "late"), 0);
+    assert!(!t.s.nodes.lock().unwrap().move_paths_at(moved, &[(&a, Some(&b))]));
+    assert_eq!(t.s.nodes.lock().unwrap().paths[&late][..], t.mac_path("late"));
 
     // FAT tells Ж from ж, which fold the same: a move of one takes nothing of the other's.
     {
