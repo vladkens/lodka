@@ -565,9 +565,18 @@ def p6(t: Lab):
 @case("P7", "macOS AirPlay Receiver on 5000", "guard")
 def p7(t: Lab):
     holder = run("lsof", "-nP", "-iTCP:5000", "-sTCP:LISTEN").stdout.splitlines()[1:]
-    t.d("run", "-d", "--name", "lc-p7", "-p", "5000:5000", REGISTRY)
-    code = wait_http("http://localhost:5000/v2/")
     who = holder[0].split()[0] if holder else "nothing"
+    r = t.docker("run", "-d", "--name", "lc-p7", "-p", "5000:5000", REGISTRY)
+    if r.returncode != 0:
+        # Taken on the Mac (by root too, which lsof doesn't show): refused with why, as on Linux and
+        # Docker Desktop.
+        if "5000" not in r.stderr or "already in use" not in r.stderr:
+            raise Broken(f"docker run: {trim(r.stderr, 160)}")
+
+        said = next(x for x in r.stderr.splitlines() if "already in use" in x)  # not the pull's
+        return True, f"on the Mac's 5000 before: {who}; docker run → {trim(said, 160)}"
+
+    code = wait_http("http://localhost:5000/v2/")
     return code == "200", f"on the Mac's 5000 before: {who}; localhost:5000/v2/ → {code}"
 
 

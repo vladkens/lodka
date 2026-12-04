@@ -138,8 +138,10 @@ fn boot() -> io::Result<()> {
   }
 
   var()?;
-  shares();
+  let tops = shares();
+  // On the tops while they can be written: the socket's folders where no share has them.
   docker_link();
+  seal(&tops);
   rosetta();
   host_key()?;
   run("ip", &["link", "set", "lo", "up"])?;
@@ -186,11 +188,11 @@ fn var() -> io::Result<()> {
 }
 
 /// The Mac's folders lodka shares, each at its Mac path from the kernel command line, over a
-/// small tmpfs on /Users, /Volumes and /private, read-only once they are mounted: Docker fails on
-/// a path outside them, where it made an empty folder. The Mac's side refuses what is hidden or
+/// small tmpfs on /Users, /Volumes and /private, which `seal` makes read-only: Docker fails on a
+/// path outside them, where it made an empty folder. The Mac's side refuses what is hidden or
 /// read-only, even to root here. Each file shows whoever asks as its owner, and macOS checks
 /// access as the Mac user (`caller_owns`, guest/patches); no setuid file there runs as root.
-fn shares() {
+fn shares() -> Vec<String> {
   let paths = lodka_proto::shares(&cmdline());
   let within =
     |x: &[String], top: &str| x.iter().any(|x| x == top || x.starts_with(&format!("{top}/")));
@@ -201,7 +203,7 @@ fn shares() {
     }
 
     match mount("tmpfs", top, "tmpfs", NOSUID | NODEV, "mode=0755,size=1m") {
-      Ok(()) => tops.push(top),
+      Ok(()) => tops.push(top.to_string()),
       Err(e) => log!("{top}: {e}"),
     }
   }
@@ -238,6 +240,11 @@ fn shares() {
     log!("{VAR_FOLDERS}: {e}");
   }
 
+  tops
+}
+
+/// Tmpfs mounts read-only: the shares' tops, the socket's.
+fn seal(tops: &[String]) {
   for top in tops {
     if let Err(e) =
       mount("tmpfs", top, "tmpfs", libc::MS_REMOUNT | libc::MS_RDONLY | NOSUID | NODEV, "")
@@ -332,9 +339,19 @@ fn docker_link() {
   }
 }
 
+/// A tmpfs made read-only as this drops, however what was made on it went.
+struct Sealed(String);
+
+impl Drop for Sealed {
+  fn drop(&mut self) {
+    seal(std::slice::from_ref(&self.0));
+  }
+}
+
 /// A link at `path` to `to`, in its folder as the Mac's links lead, made the guest's own: a tmpfs
 /// over the Mac's one lodka shows in a share, or folders made on the guest's file systems, with a
-/// tmpfs over an empty read-only one (/private, /Users with nothing shared).
+/// tmpfs over an empty read-only one (/private, /Users with nothing shared). Either tmpfs is
+/// read-only once the link is on it: a container's `-v` there fails, as elsewhere outside a share.
 fn link_sock(path: &Path, to: &Path) -> io::Result<()> {
   let normal = path.components().skip(1).all(|x| matches!(x, Component::Normal(_)));
   let name = path.file_name().filter(|_| path.is_absolute() && normal);
@@ -358,6 +375,7 @@ fn link_sock(path: &Path, to: &Path) -> io::Result<()> {
   let opts = "mode=0755,size=64k";
   let tmpfs = |x: &Path| mount("tmpfs", &x.to_string_lossy(), "tmpfs", NOSUID | NODEV, opts);
   let (mac, ro) = sys::mac_or_ro(&top.to_string_lossy())?;
+  let mut _sealed = None;
   if mac {
     let dev = |x: &Path| fs::metadata(x).map(|x| x.dev());
     if top != dir {
@@ -369,12 +387,14 @@ fn link_sock(path: &Path, to: &Path) -> io::Result<()> {
     }
 
     tmpfs(&dir)?;
+    _sealed = Some(Sealed(dir.to_string_lossy().into_owned()));
   } else if ro {
     if fs::read_dir(top)?.next().is_some() {
       return Err(io::Error::other(format!("{} is read-only", top.display())));
     }
 
     tmpfs(top)?;
+    _sealed = Some(Sealed(top.to_string_lossy().into_owned()));
   }
 
   // A link left from a boot before, on the data disk at /var/lib, goes; nothing else does.
