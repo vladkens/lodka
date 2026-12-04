@@ -1,3 +1,34 @@
+## v0.3.0 – 2026-12-04
+
+### Breaking Changes
+
+- `docker run -p` fails when the Mac already uses the port, such as AirPlay Receiver on 5000 or a server of your own, and says so, as on Docker Desktop; before, the container took one of localhost's addresses beside it (#34)
+- The Mac's `/tmp` and your `$TMPDIR` are shared read-write by default, as on Docker Desktop, also when `lodka.conf` was written by lodka 0.1 or 0.2; `share` lines still set exactly what is shared (#36, #37)
+
+### Features
+
+- `lodka ssh` opens in your current folder when the VM shares it, as `colima ssh` does, and the shell has `ll`, `la` and `l` (#35)
+
+### Improvements
+
+- `lodka.conf` keeps only what you set, by hand or with `lodka start --cpus/--memory/--disk`, so new defaults reach you; `lodka delete` also resets the sizes and says what the next start gets (#37)
+
+### Fixes
+
+- Fixed a published port answering about a second after `docker run -d` returned (#34)
+- Fixed publishing a range of 1000 ports running the VM out of memory and killing dockerd (#34)
+- Fixed `lodka stop` killing containers after 12 s whatever their stop timeout: dockerd gets up to 90 s, and only `lodka stop --force` cuts it short (#35)
+- Fixed the VM running in UTC: it has the Mac's time zone (#35)
+- Fixed mounting Docker's socket from the context's path into a container, as Testcontainers' Ryuk does (#35)
+- Fixed `docker run -v` with a Mac path outside the shared folders mounting an empty folder: it fails and names `lodka.conf`'s `share` (#36)
+- Fixed file watchers in containers missing a file the Mac's editor saves by renaming a new one over it, and a single-file mount going stale after such a save (#36)
+- Fixed names that differ only in case, such as `echo > readme` beside `Readme` and a clone with both `Makefile` and `makefile` (#36)
+- Fixed the VM's clock running up to half a second off the Mac's, which made `make` see files from the future (#38)
+
+**Full Changelog**: https://github.com/vladkens/lodka/compare/v0.2.0...v0.3.0
+
+---
+
 ## v0.2.0 – 2026-12-03
 
 ### Features
