@@ -151,7 +151,9 @@ pub fn serve(apis: &[Api], keys: &Path, s: UnixStream) -> io::Result<()> {
   let mut r = BufReader::new(s.try_clone()?);
   let mut w = s.try_clone()?;
   let Some(head) = Head::read(&mut r)? else { return Ok(()) };
-  let (api, asked, head) = match request(apis, head, |x| key(keys, x)) {
+  // It waits for this before it sends its body.
+  let continues = head.get("expect").is_some_and(|x| x.eq_ignore_ascii_case("100-continue"));
+  let (api, head) = match request(apis, head, |x| key(keys, x)) {
     Ok(x) => x,
     Err((status, reason, why)) => {
       eprintln!("lodka: gateway: {why}");
@@ -173,7 +175,7 @@ pub fn serve(apis: &[Api], keys: &Path, s: UnixStream) -> io::Result<()> {
     }
   };
 
-  if asked.continues {
+  if continues {
     w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
   }
 
@@ -205,12 +207,6 @@ pub fn serve(apis: &[Api], keys: &Path, s: UnixStream) -> io::Result<()> {
   Ok(())
 }
 
-/// What a request asked of the gateway beyond its head.
-struct Asked {
-  /// It sent `Expect: 100-continue` and waits for that before its body.
-  continues: bool,
-}
-
 type Refusal = (u16, &'static str, String);
 
 /// The API a request is for and its head as the API gets it, with the user's key; or why not.
@@ -218,7 +214,7 @@ fn request(
   apis: &[Api],
   mut head: Head,
   key: impl Fn(&str) -> Option<String>,
-) -> Result<(Api, Asked, Head), Refusal> {
+) -> Result<(Api, Head), Refusal> {
   let bad = |e: io::Error| (400, "Bad Request", e.to_string());
   let (method, target, _) = head.request().map_err(bad)?;
   let path =
@@ -236,7 +232,6 @@ fn request(
     return Err((401, "Unauthorized", why));
   };
 
-  let continues = head.get("expect").is_some_and(|x| x.eq_ignore_ascii_case("100-continue"));
   let upgrade = head.connection("upgrade") && head.get("upgrade").is_some();
   let line = format!("{method} {}{rest} HTTP/1.1", api.base);
   let mut beta: Vec<String> = head
@@ -275,7 +270,7 @@ fn request(
   }
 
   head.set("connection", if upgrade { "upgrade" } else { "close" });
-  Ok((api.clone(), Asked { continues }, head))
+  Ok((api.clone(), head))
 }
 
 #[cfg(test)]
@@ -291,7 +286,7 @@ mod tests {
   fn sent(apis: &[Api], text: &str, key: &str) -> Result<String, u16> {
     let key = key.to_string();
     let got = request(apis, head(text), |_| Some(key.clone()).filter(|x| !x.is_empty()));
-    got.map(|x| String::from_utf8(x.2.bytes()).unwrap()).map_err(|e| e.0)
+    got.map(|x| String::from_utf8(x.1.bytes()).unwrap()).map_err(|e| e.0)
   }
 
   #[test]

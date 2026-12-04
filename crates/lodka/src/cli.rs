@@ -189,12 +189,7 @@ fn boxes() {
         None => ui::dim("stopped"),
       };
 
-      let home = env::var("HOME").unwrap_or_default();
-      let repo = match repo.strip_prefix(&home) {
-        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
-        _ => repo,
-      };
-
+      let repo = ui::tilde(Path::new(&repo));
       (x.file_name().to_string_lossy().into_owned(), format!("{state} {repo}"))
     })
     .collect();

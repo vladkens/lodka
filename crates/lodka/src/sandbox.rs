@@ -37,7 +37,7 @@ pub fn run(cmd: &[String]) -> io::Result<()> {
   fs::write(state.join("repo"), top.as_os_str().as_bytes())?;
   if running().is_none() {
     dirs::guest_dir()?;
-    println!("⛵ Starting a box for {}", ui::bold(tilde(&top)));
+    println!("⛵ Starting a box for {}", ui::bold(ui::tilde(&top)));
     cli::launch(None)?;
   }
 
@@ -108,7 +108,7 @@ pub fn delete(force: bool) -> io::Result<()> {
       return Err(bad("box delete: this deletes the agent's work not fetched; add --force"));
     }
 
-    let ask = format!("Delete the box of {} with all in it?", tilde(&top));
+    let ask = format!("Delete the box of {} with all in it?", ui::tilde(&top));
     print!("{} {} [y/N] ", ui::yellow("?"), ui::bold(ask));
     io::stdout().flush()?;
     let mut line = String::new();
@@ -210,15 +210,6 @@ fn name(top: &Path) -> String {
 /// FNV-1a, 64 bits: http://www.isthe.com/chongo/tech/comp/fnv/
 fn fnv(bytes: &[u8]) -> u64 {
   bytes.iter().fold(0xcbf29ce484222325, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3))
-}
-
-/// A path with the home folder as `~`.
-fn tilde(path: &Path) -> String {
-  let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-  match path.strip_prefix(&home) {
-    Ok(rest) if !home.as_os_str().is_empty() => format!("~/{}", rest.display()),
-    _ => path.display().to_string(),
-  }
 }
 
 // MARK: Docker
@@ -364,12 +355,9 @@ fn code(top: &Path) -> io::Result<()> {
 
   let branch = git(&["symbolic-ref", "--short", "-q", "HEAD"]).ok().filter(|x| !x.is_empty());
   let tmp = dirs::state_dir().join("code.bundle");
-  let mut refs = vec!["HEAD"];
-  refs.extend(branch.as_deref());
-  let made = git(&[&["bundle", "create", tmp.to_str().unwrap_or_default()], &refs[..]].concat());
-  if let Err(e) = made {
-    return Err(bad(format!("git bundle: {e}: a box takes a repository with a commit")));
-  }
+  let mut c = Command::new("git");
+  c.arg("-C").arg(top).args(["bundle", "create"]).arg(&tmp).arg("HEAD").args(branch.as_deref());
+  output(c).map_err(|e| bad(format!("git bundle: {e}: a box takes a repository with a commit")))?;
 
   fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
   let bundle = "/tmp/lodka.bundle";
