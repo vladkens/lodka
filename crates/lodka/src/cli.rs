@@ -318,34 +318,28 @@ pub fn delete(force: bool) -> io::Result<()> {
     stop(false)?;
   }
 
-  // Under the disk's lock, which a VM holds whatever its other folders. Opened as the VM opens
-  // it, so one that makes the disk now waits too; removed last, after the key the VM makes once
-  // it has the disk. Only lodka's files: the folder may be the state's too.
+  // Under the disk's lock, opened as the VM opens it, so one that makes the disk now waits;
+  // removed last, after the key. Only lodka's files: the folder may be the state's too.
+  mkdir(&dirs::data_dir())?;
   let path = dirs::disk_file();
   let had = path.exists();
-  let disk = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path);
-  let disk = match disk {
-    Ok(x) => x,
-    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-      // No folder: no VM made one.
-      let conf = forget_sizes()?;
-      ui::note("No VM to delete");
-      return next_start(&conf);
-    }
-    Err(e) => return Err(e),
-  };
-
+  let disk = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
   if !dirs::lock_disk(&disk)? {
     return Err(bad("delete: a VM uses the disk"));
   }
 
-  // While the disk is there: a VM starting now opens it and finds it locked, and one that gets
-  // a new disk saves its sizes after these are gone.
-  let conf = forget_sizes()?;
+  // The sizes go while the disk is there: a VM starting now finds it locked, and one that makes
+  // a new disk saves its own after. They come back if the disk stays.
+  let old = dirs::conf()?;
+  let conf = dirs::without(&old, &dirs::SIZES);
+  dirs::save_conf(&conf)?;
   let key = dirs::key_file();
   for x in [key.with_extension("pub"), key, path] {
     match fs::remove_file(x) {
-      Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+      Err(e) if e.kind() != io::ErrorKind::NotFound => {
+        dirs::save_conf(&old)?;
+        return Err(e);
+      }
       _ => {}
     }
   }
@@ -356,21 +350,8 @@ pub fn delete(force: bool) -> io::Result<()> {
     ui::note("No VM to delete");
   }
 
-  next_start(&conf)
-}
-
-/// Drops the sizes from lodka.conf, as the VM made with them goes: the next one gets the
-/// defaults, or its start's flags. The text saved.
-fn forget_sizes() -> io::Result<String> {
-  let conf = dirs::without(&dirs::conf()?, &dirs::SIZES);
-  dirs::save_conf(&conf)?;
-  Ok(conf)
-}
-
-/// Says the sizes the next start gets; last, so a lodka.conf that doesn't parse fails a delete
-/// only once the disk is gone.
-fn next_start(conf: &str) -> io::Result<()> {
-  ui::note(format!("The next start: {}", Settings::parse(conf)?.sizes()));
+  // Last, so a lodka.conf that doesn't parse fails the delete only once the disk is gone.
+  ui::note(format!("The next start: {}", Settings::parse(&conf)?.sizes()));
   Ok(())
 }
 
