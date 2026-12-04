@@ -241,6 +241,7 @@ pub fn ssh(cmd: &[String]) -> io::Result<()> {
     "UserKnownHostsFile=/dev/null",
     "LogLevel=ERROR",
     "IdentitiesOnly=yes",
+    "AddKeysToAgent=no",
   ] {
     c.args(["-o", x]);
   }
