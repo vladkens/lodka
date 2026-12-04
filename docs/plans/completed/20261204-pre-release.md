@@ -15,7 +15,7 @@ Done when the link is made before the tops are sealed, the guest's clock is the 
 - `shares()` mounts and returns the tops; `seal()` makes them read-only after `docker_link()`. The link's folders on a top stay, read-only like the rest of it.
 - The tmpfs `link_sock` puts over an empty read-only folder (the root's /Users with nothing shared there) is sealed with them: since #35 it stayed writable, so `docker run -v` under it made an empty folder instead of failing.
 - The Mac's first time after boot sets the guest's clock whatever the gap; later ones step it only past half a second (a Mac's sleep) and slew a smaller gap with `adjtime`, as the Mac's NTP makes them, so the clock never steps back a little.
-- P7 passes when `docker run` is refused naming 5000 as in use while something holds it on the Mac, or when localhost:5000 reaches the registry.
+- P7 passes when `docker run` is refused naming 5000 as in use (lsof shows the holder unless it is root's), or when localhost:5000 reaches the registry; another failure of `docker run` is an error, not a fail.
 - Not in this change: with `XDG_STATE_HOME` under /tmp and the Mac's /tmp shared, the socket's tmpfs covers one of the guest's two paths to the state folder (/tmp is a bind of /private/tmp), so a container's `-v /tmp` shows lodka's state files there. Only a test setup puts the state there.
 
 ## Tasks

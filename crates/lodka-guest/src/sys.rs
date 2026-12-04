@@ -105,7 +105,7 @@ pub fn sethostname(name: &str) -> io::Result<()> {
 /// Sets the clock to the Mac's: the first time whatever the gap, as the guest's starts from the
 /// RTC's whole seconds, up to one off, and a file the Mac just wrote looks made in the future
 /// (make's clock skew); then when it is off by more than half a second, as after the Mac slept.
-/// A smaller gap, as the Mac's NTP makes, is slewed away, never a step back. Whether it was set.
+/// A smaller gap after, as the Mac's NTP makes, is slewed away, not stepped. Whether it was set.
 pub fn set_time(secs: u64, nanos: u32) -> io::Result<bool> {
   static SET: AtomicBool = AtomicBool::new(false);
   let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
