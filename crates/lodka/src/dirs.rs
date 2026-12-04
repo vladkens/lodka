@@ -195,9 +195,10 @@ pub struct Settings {
 
 impl Default for Settings {
   /// 2 CPUs and 4 GiB: enough for a developer's containers, and all a runaway one takes from the
-  /// Mac; a big build gets more with `--cpus` and `--memory`. The home, Rosetta.
+  /// Mac; a big build gets more with `--cpus` and `--memory`. The home and the temp folders,
+  /// Rosetta.
   fn default() -> Settings {
-    Settings { cpus: 2, memory: 4, disk: 64, shares: vec![Share::home()], rosetta: true }
+    Settings { cpus: 2, memory: 4, disk: 64, shares: Share::defaults(), rosetta: true }
   }
 }
 
@@ -242,7 +243,7 @@ impl Settings {
       }
     }
 
-    // No share line: the home.
+    // No share line: the defaults.
     if !shares.is_empty() {
       s.shares = share::parse(&shares)?;
     }
@@ -297,7 +298,7 @@ mod tests {
 
     let s = Settings::parse("# c\ncpus = 3\n\nmemory=6\n").unwrap();
     assert_eq!((s.cpus, s.memory, s.disk), (3, 6, 64));
-    assert_eq!(s.shares, [Share::home()]);
+    assert_eq!(s.shares, Share::defaults());
     let wrong = ["cpus", "cpus = 0", "cpus = x", "swap = 1", "share =", "share = none\nshare = ~"];
     for x in wrong.into_iter().chain(["rosetta = 1", "rosetta = off", "rosetta ="]) {
       assert!(Settings::parse(x).is_err(), "{x}");

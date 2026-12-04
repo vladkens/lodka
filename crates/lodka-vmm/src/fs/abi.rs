@@ -66,6 +66,8 @@ pub const NOTIFY_INVAL_INODE: i32 = 2;
 pub const NOTIFY_INVAL_ENTRY: i32 = 3;
 pub const NOTIFY_DELETE: i32 = 6;
 pub const NOTIFY_INC_EPOCH: i32 = 8;
+/// lodka's: a name the Mac moved (`NotifyMoveOut`).
+pub const NOTIFY_MOVE: i32 = 1024;
 
 // MARK: Flags
 
@@ -132,6 +134,9 @@ pub const OPEN_KILL_SUIDGID: u32 = 1 << 0;
 // `Attr.flags`.
 /// The root of a submount.
 pub const ATTR_SUBMOUNT: u32 = 1 << 0;
+/// lodka's: the file was found by another spelling of the name, as another case, which is missing
+/// to a rename (guest/patches), so the server renames to it.
+pub const ATTR_ALIAS: u32 = 1 << 30;
 
 // MARK: Requests
 
@@ -596,6 +601,9 @@ pub const INVAL_MODIFIED: u32 = 1 << 31;
 /// lodka's, in `NotifyInvalEntryOut.flags` or `NotifyDeleteOut.padding`: the name is a
 /// directory's, for inotify's IN_ISDIR.
 pub const INVAL_DIR: u32 = 1 << 30;
+/// lodka's, in `NotifyInvalEntryOut.flags` or `NotifyDeleteOut.padding`: the guest drops the name,
+/// but inotify hears nothing, for a name's other spellings.
+pub const INVAL_QUIET: u32 = 1 << 29;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -604,6 +612,21 @@ pub struct NotifyDeleteOut {
   pub child: u64,
   /// The name and a NUL follow.
   pub namelen: u32,
+  pub padding: u32,
+}
+
+/// lodka's: a name moved from one folder's node to another's, the file's node `child` (0 for
+/// none). The old name and a NUL follow, then the new one and a NUL.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NotifyMoveOut {
+  pub old_parent: u64,
+  pub new_parent: u64,
+  pub child: u64,
+  pub old_namelen: u32,
+  pub new_namelen: u32,
+  /// INVAL_DIR.
+  pub flags: u32,
   pub padding: u32,
 }
 
@@ -668,7 +691,7 @@ pod! {
   SetxattrIn, GetxattrIn, AccessIn, IoctlIn, LseekIn, CopyFileRangeIn,
   OutHeader, InitOut, Attr, EntryOut, AttrOut, OpenOut, WriteOut, Kstatfs, StatfsOut, GetxattrOut,
   IoctlOut, LseekOut, CopyFileRangeOut,
-  NotifyInvalInodeOut, NotifyInvalEntryOut, NotifyDeleteOut,
+  NotifyInvalInodeOut, NotifyInvalEntryOut, NotifyDeleteOut, NotifyMoveOut,
   Dirent, Direntplus,
 }
 
@@ -739,6 +762,7 @@ mod tests {
       ("NotifyInvalInodeOut", size_of::<NotifyInvalInodeOut>(), 24),
       ("NotifyInvalEntryOut", size_of::<NotifyInvalEntryOut>(), 16),
       ("NotifyDeleteOut", size_of::<NotifyDeleteOut>(), 24),
+      ("NotifyMoveOut", size_of::<NotifyMoveOut>(), 40),
       ("Dirent", size_of::<Dirent>(), 24),
       ("Direntplus", size_of::<Direntplus>(), 152),
     ];

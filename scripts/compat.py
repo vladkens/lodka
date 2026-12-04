@@ -23,7 +23,7 @@ the disk, memory, the VM's life, builds and the guest's kernel. Each prints a ve
 `run` starts lodka in folders of its own under `$COMPAT` (`/private/tmp/lodka-compat` by default):
 `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and `DOCKER_CONFIG` there, so the Mac's own
 lodka, its disk and its Docker config stay as they are. It refuses to start while any VM runs on
-the Mac. The VM gets 4 CPUs, 4 GiB and a 32 GiB disk, the home shared as by default, and a small
+the Mac. The VM gets 4 CPUs, 4 GiB and a 32 GiB disk, the folders shared by default, and a small
 exFAT disk image mounted under /Volumes and shared. The Mac-side files go in
 `~/lodka-compat.noindex`. lodka is `$LODKA`, or `lodka` on the PATH, its guest files
 `$LODKA_GUEST` or its own; images come from mirror.gcr.io.
@@ -78,7 +78,8 @@ ELASTIC = f"{MIRROR}/elasticsearch:8.15.0"
 BINFMT = "tonistiigi/binfmt:latest"
 PULL = [ALPINE, NGINX, REDIS, PY, POSTGRES]  # the others as cases need them
 MIN_FREE = 2  # GiB on the Mac to start; heavier cases ask for more
-CONF = "cpus = 4\nmemory = 4\ndisk = 32\nshare = ~\nshare = {volume}\n"
+CONF = "cpus = 4\nmemory = 4\ndisk = 32\nshare = ~\nshare = /tmp\nshare = $TMPDIR\n"
+CONF += "share = {volume}\n"
 VOLUMES = {"shared": "LCSHARED", "unshared": "LCUNSHARED"}  # exFAT disk images, 64 MiB each
 # What runs a VM on a Mac: lodka's, Virtualization.framework's, OrbStack's, Docker Desktop's,
 # Lima's and QEMU's processes.

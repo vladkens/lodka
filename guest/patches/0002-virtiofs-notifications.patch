@@ -11,13 +11,18 @@ INC_EPOCH count as an evict too: an inode a LOOKUP or READDIRPLUS reply on its w
 attributes from before the change, takes them as stale. The guest can then cache names and
 attributes for long.
 
-Three flags of lodka's own. VIRTIO_FS_INVAL_MODIFIED on an INVAL_ENTRY, for a file the guest
+A notification of lodka's own, VIRTIO_FS_NOTIFY_MOVE, for a name the host moved: both names
+are dropped, and inotify hears IN_MOVED_FROM and IN_MOVED_TO with one cookie, as for a move in
+the guest, where a removal and a creation would lose the pairing that file watchers follow.
+
+Four flags of lodka's own. VIRTIO_FS_INVAL_MODIFIED on an INVAL_ENTRY, for a file the guest
 never looked up whose contents changed, has the guest look it up if inotify watches its
-directory, and tell inotify. VIRTIO_FS_INVAL_DIR on an INVAL_ENTRY, or in a DELETE's padding,
-says the name is a directory's, for IN_ISDIR: the guest has no inode for a name just made or
-removed. FOPEN_INVAL_ATTR on an open, for a file changed since the guest last got its
-attributes, has them fetched there: a notification still on its way would leave the old size,
-and a splice reads up to it.
+directory, and tell inotify. VIRTIO_FS_INVAL_DIR on an INVAL_ENTRY or a move, or in a DELETE's
+padding, says the name is a directory's, for IN_ISDIR: the guest has no inode for a name just
+made or removed. VIRTIO_FS_INVAL_QUIET drops a name and tells inotify nothing, for the other
+spellings of a name the host changed. FOPEN_INVAL_ATTR on an open, for a file changed since the
+guest last got its attributes, has them fetched there: a notification still on its way would
+leave the old size, and a splice reads up to it.
 diff --git a/fs/fuse/file.c b/fs/fuse/file.c
 index dc61efd..ae0921c 100644
 --- a/fs/fuse/file.c
@@ -35,7 +40,7 @@ index dc61efd..ae0921c 100644
  			truncate_pagecache(inode, 0);
  		else if (!(ff->open_flags & FOPEN_KEEP_CACHE))
 diff --git a/fs/fuse/virtio_fs.c b/fs/fuse/virtio_fs.c
-index c135d0d..a8aa991 100644
+index c135d0d..527ffe0 100644
 --- a/fs/fuse/virtio_fs.c
 +++ b/fs/fuse/virtio_fs.c
 @@ -6,6 +6,11 @@
@@ -88,7 +93,7 @@ index c135d0d..a8aa991 100644
  			if (first)
  				ret = snprintf(buf + pos, size - pos, "%u", cpu);
  			else
-@@ -909,6 +920,280 @@ static void virtio_fs_requests_done_work(struct work_struct *work)
+@@ -909,6 +920,337 @@ static void virtio_fs_requests_done_work(struct work_struct *work)
  	spin_unlock(&fsvq->lock);
  }
  
@@ -224,8 +229,62 @@ index c135d0d..a8aa991 100644
 +	/* The listing changed, whether or not the guest has the name cached */
 +	fuse_invalidate_attr(dir);
 +	inode_maybe_inc_iversion(dir, false);
-+	fsnotify_name(mask, dir, FSNOTIFY_EVENT_INODE, dir, &name, 0);
++	if (!(flags & VIRTIO_FS_INVAL_QUIET))
++		fsnotify_name(mask, dir, FSNOTIFY_EVENT_INODE, dir, &name, 0);
 +	iput(dir);
++}
++
++/*
++ * A name the host moved (VIRTIO_FS_NOTIFY_MOVE): drop both names and both listings from the
++ * guest's caches, and tell inotify as a move in the guest does: IN_MOVED_FROM and IN_MOVED_TO
++ * with one cookie, and IN_MOVE_SELF to the file's own watchers.
++ */
++static void virtio_fs_moved(struct fuse_conn *fc, void *arg, unsigned int size)
++{
++	struct virtio_fs_notify_move_out *o = arg;
++	struct inode *dirs[2], *inode;
++	struct qstr names[2];
++	__u32 masks[2] = { FS_MOVED_FROM, FS_MOVED_TO };
++	u64 parents[2];
++	u32 cookie;
++	char *s = arg + sizeof(*o);
++	int i;
++
++	if (size < sizeof(*o) || o->old_namelen > fc->name_max ||
++	    o->new_namelen > fc->name_max ||
++	    size != sizeof(*o) + o->old_namelen + 1 + o->new_namelen + 1 ||
++	    s[o->old_namelen] || s[o->old_namelen + 1 + o->new_namelen])
++		return;
++
++	names[0] = (struct qstr)QSTR_INIT(s, o->old_namelen);
++	names[1] = (struct qstr)QSTR_INIT(s + o->old_namelen + 1, o->new_namelen);
++	parents[0] = o->old_parent;
++	parents[1] = o->new_parent;
++	cookie = fsnotify_get_cookie();
++	for (i = 0; i < 2; i++) {
++		if (o->flags & VIRTIO_FS_INVAL_DIR)
++			masks[i] |= FS_ISDIR;
++		fuse_reverse_inval_entry(fc, parents[i], 0, &names[i], 0);
++		dirs[i] = fuse_ilookup(fc, parents[i], NULL);
++		if (dirs[i]) {
++			fuse_invalidate_attr(dirs[i]);
++			inode_maybe_inc_iversion(dirs[i], false);
++		}
++	}
++
++	/* Told once both are dropped: a watcher that looks finds the new name */
++	for (i = 0; i < 2; i++) {
++		if (dirs[i])
++			fsnotify_name(masks[i], dirs[i], FSNOTIFY_EVENT_INODE, dirs[i],
++				      &names[i], cookie);
++		iput(dirs[i]);
++	}
++
++	inode = o->child ? fuse_ilookup(fc, o->child, NULL) : NULL;
++	if (inode) {
++		fsnotify_inode(inode, FS_MOVE_SELF);
++		iput(inode);
++	}
 +}
 +
 +/*
@@ -304,6 +363,9 @@ index c135d0d..a8aa991 100644
 +	case FUSE_NOTIFY_INC_EPOCH:
 +		virtio_fs_inval_all(fc);
 +		break;
++	case VIRTIO_FS_NOTIFY_MOVE:
++		virtio_fs_moved(fc, oh + 1, len);
++		break;
 +	}
 +	up_read(&fc->killsb);
 +}
@@ -369,7 +431,7 @@ index c135d0d..a8aa991 100644
  static void virtio_fs_map_queues(struct virtio_device *vdev, struct virtio_fs *fs)
  {
  	const struct cpumask *mask, *masks;
-@@ -921,12 +1206,12 @@ static void virtio_fs_map_queues(struct virtio_device *vdev, struct virtio_fs *f
+@@ -921,12 +1263,12 @@ static void virtio_fs_map_queues(struct virtio_device *vdev, struct virtio_fs *f
  		goto fallback;
  
  	for (q = 0; q < fs->num_request_queues; q++) {
@@ -384,7 +446,7 @@ index c135d0d..a8aa991 100644
  	}
  
  	return;
-@@ -936,13 +1221,13 @@ fallback:
+@@ -936,13 +1278,13 @@ fallback:
  	/* If even this fails we default to all CPUs use first request queue */
  	if (!masks) {
  		for_each_possible_cpu(cpu)
@@ -400,7 +462,7 @@ index c135d0d..a8aa991 100644
  	}
  	kfree(masks);
  }
-@@ -970,6 +1255,10 @@ static void virtio_fs_init_vq(struct virtio_fs_vq *fsvq, char *name,
+@@ -970,6 +1312,10 @@ static void virtio_fs_init_vq(struct virtio_fs_vq *fsvq, char *name,
  		INIT_WORK(&fsvq->done_work, virtio_fs_requests_done_work);
  		INIT_WORK(&fsvq->dispatch_work,
  				virtio_fs_request_dispatch_work);
@@ -411,7 +473,7 @@ index c135d0d..a8aa991 100644
  	} else {
  		INIT_WORK(&fsvq->done_work, virtio_fs_hiprio_done_work);
  		INIT_WORK(&fsvq->dispatch_work,
-@@ -999,7 +1288,17 @@ static int virtio_fs_setup_vqs(struct virtio_device *vdev,
+@@ -999,7 +1345,17 @@ static int virtio_fs_setup_vqs(struct virtio_device *vdev,
  	/* Truncate nr of request queues to nr_cpu_id */
  	fs->num_request_queues = min_t(unsigned int, fs->num_request_queues,
  					nr_cpu_ids);
@@ -430,7 +492,7 @@ index c135d0d..a8aa991 100644
  	fs->vqs = kcalloc(fs->nvqs, sizeof(fs->vqs[VQ_HIPRIO]), GFP_KERNEL);
  	if (!fs->vqs)
  		return -ENOMEM;
-@@ -1018,11 +1317,18 @@ static int virtio_fs_setup_vqs(struct virtio_device *vdev,
+@@ -1018,11 +1374,18 @@ static int virtio_fs_setup_vqs(struct virtio_device *vdev,
  	virtio_fs_init_vq(&fs->vqs[VQ_HIPRIO], "hiprio", VQ_HIPRIO);
  	vqs_info[VQ_HIPRIO].name = fs->vqs[VQ_HIPRIO].name;
  
@@ -451,7 +513,7 @@ index c135d0d..a8aa991 100644
  		virtio_fs_init_vq(&fs->vqs[i], vq_name, VQ_REQUEST);
  		vqs_info[i].callback = virtio_fs_vq_done;
  		vqs_info[i].name = fs->vqs[i].name;
-@@ -1200,6 +1506,10 @@ static int virtio_fs_probe(struct virtio_device *vdev)
+@@ -1200,6 +1563,10 @@ static int virtio_fs_probe(struct virtio_device *vdev)
  	 */
  	virtio_device_ready(vdev);
  
@@ -462,7 +524,7 @@ index c135d0d..a8aa991 100644
  	ret = virtio_fs_add_instance(vdev, fs);
  	if (ret < 0)
  		goto out_vqs;
-@@ -1271,7 +1581,7 @@ static const struct virtio_device_id id_table[] = {
+@@ -1271,7 +1638,7 @@ static const struct virtio_device_id id_table[] = {
  	{},
  };
  
@@ -471,7 +533,7 @@ index c135d0d..a8aa991 100644
  
  static struct virtio_driver virtio_fs_driver = {
  	.driver.name		= KBUILD_MODNAME,
-@@ -1738,7 +2048,7 @@ static int virtio_fs_get_tree(struct fs_context *fsc)
+@@ -1738,7 +2105,7 @@ static int virtio_fs_get_tree(struct fs_context *fsc)
  	mutex_lock(&virtio_fs_mutex);
  	fs = virtio_fs_find_instance(fsc->source);
  	if (fs)
@@ -494,10 +556,10 @@ index c13e1f9..4729fc2 100644
  /**
   * INIT request/reply flags
 diff --git a/include/uapi/linux/virtio_fs.h b/include/uapi/linux/virtio_fs.h
-index bea3829..3db0e7e 100644
+index bea3829..d2cbfc1 100644
 --- a/include/uapi/linux/virtio_fs.h
 +++ b/include/uapi/linux/virtio_fs.h
-@@ -14,8 +14,26 @@ struct virtio_fs_config {
+@@ -14,8 +14,50 @@ struct virtio_fs_config {
  
  	/* Number of request queues */
  	__le32 num_request_queues;
@@ -520,6 +582,30 @@ index bea3829..3db0e7e 100644
 + * directory's, for inotify's IN_ISDIR
 + */
 +#define VIRTIO_FS_INVAL_DIR		(1U << 30)
++
++/*
++ * In a fuse_notify_inval_entry_out's flags or a fuse_notify_delete_out's padding: drop the name
++ * from the caches, but tell inotify nothing; for its other spellings
++ */
++#define VIRTIO_FS_INVAL_QUIET		(1U << 29)
++
++/*
++ * A notification code of lodka's: a name the host moved, struct virtio_fs_notify_move_out
++ * followed by the old name and the new one, each NUL-terminated
++ */
++#define VIRTIO_FS_NOTIFY_MOVE		1024
++
++struct virtio_fs_notify_move_out {
++	__u64	old_parent;
++	__u64	new_parent;
++	/* The file's node, 0 for one the guest has none for */
++	__u64	child;
++	__u32	old_namelen;
++	__u32	new_namelen;
++	/* VIRTIO_FS_INVAL_DIR */
++	__u32	flags;
++	__u32	padding;
++};
 +
  /* For the id field in virtio_pci_shm_cap */
  #define VIRTIO_FS_SHMCAP_ID_CACHE 0

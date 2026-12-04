@@ -32,9 +32,9 @@ const QUEUE: u16 = 1024;
 /// A sync queue holds one request of at most 128 KiB; the notification queue, the buffers the
 /// driver gives it.
 const SMALL: u16 = 128;
-/// A notification's buffer: the largest is an entry's, 33 bytes and a name of up to Linux's
-/// 1024 bytes.
-const NOTE_SIZE: u32 = 2048;
+/// A notification's buffer: the largest is a move's, 56 bytes and two names of up to Linux's
+/// 1024 bytes each.
+const NOTE_SIZE: u32 = 4096;
 /// Notifications waiting for the guest's buffers; past this many, the guest drops its whole
 /// cache of names instead.
 const NOTES: usize = 64 * 1024;
@@ -167,8 +167,10 @@ impl Fs {
     let server = Arc::new(Server::new(root, rules)?.answering(ioctls));
     let wakes = (0..=queues).map(|_| Wake::new().map(Arc::new)).collect::<io::Result<_>>()?;
     let notes = Arc::new(Notes { pending: Mutex::default(), wake: Arc::new(Wake::new()?) });
+    let n = notes.clone();
+    server.telling(Box::new(move |x| n.send(x)));
     let (s, n) = (server.clone(), notes.clone());
-    let changed = Box::new(move |path: &[u8], flags| n.send(s.changed(path, flags)));
+    let changed = Box::new(move |events: &[watch::Event]| n.send(s.changed(events)));
     match watch::start(server.root(), changed) {
       Ok(()) => server.watched(),
       Err(e) => eprintln!("lodka: {tag}: {e}; the guest's caches of it expire in a second"),

@@ -23,6 +23,9 @@ use lodka_proto::{DOCKERD_STOP_WAIT, POWEROFF_WAIT};
 use sys::mount;
 
 const DATA_DEV: &str = "/dev/vdb";
+/// The Mac's /tmp and /var/folders, which the guest's lead to where they are shared.
+const MAC_TMP: &str = "/private/tmp";
+const VAR_FOLDERS: &str = "/var/folders";
 /// This binary, which dockerd runs as its userland proxy.
 const SELF: &str = "/sbin/lodka-guest";
 const HOST_KEY: &str = "/var/lib/lodka/ssh/ssh_host_ed25519_key";
@@ -183,22 +186,27 @@ fn var() -> io::Result<()> {
 }
 
 /// The Mac's folders lodka shares, each at its Mac path from the kernel command line, over a
-/// small tmpfs on /Users and /Volumes. The Mac's side refuses what is hidden or read-only, even
-/// to root here. Each file shows whoever asks as its owner, and macOS checks access as the Mac
-/// user (`caller_owns`, guest/patches); no setuid file there runs as root. Readahead past the
-/// kernel's 128 KiB, which halves a sequential read's speed: four 1 MiB requests in flight.
+/// small tmpfs on /Users, /Volumes and /private, read-only once they are mounted: Docker fails on
+/// a path outside them, where it made an empty folder. The Mac's side refuses what is hidden or
+/// read-only, even to root here. Each file shows whoever asks as its owner, and macOS checks
+/// access as the Mac user (`caller_owns`, guest/patches); no setuid file there runs as root.
 fn shares() {
   let paths = lodka_proto::shares(&cmdline());
-  for top in ["/Users", "/Volumes"] {
-    if !paths.iter().any(|x| x.starts_with(&format!("{top}/"))) {
+  let within =
+    |x: &[String], top: &str| x.iter().any(|x| x == top || x.starts_with(&format!("{top}/")));
+  let mut tops = Vec::new();
+  for top in ["/Users", "/Volumes", "/private"] {
+    if !within(&paths, top) {
       continue;
     }
 
-    if let Err(e) = mount("tmpfs", top, "tmpfs", NOSUID | NODEV, "mode=0755,size=1m") {
-      log!("{top}: {e}");
+    match mount("tmpfs", top, "tmpfs", NOSUID | NODEV, "mode=0755,size=1m") {
+      Ok(()) => tops.push(top),
+      Err(e) => log!("{top}: {e}"),
     }
   }
 
+  let mut mounted = Vec::new();
   for (i, path) in paths.iter().enumerate() {
     let tag = lodka_proto::share_tag(i);
     if let Err(e) = mount(&tag, path, "virtiofs", NOSUID | NODEV, "caller_owns") {
@@ -206,12 +214,50 @@ fn shares() {
       continue;
     }
 
+    mounted.push(path.clone());
+
+    // Readahead past the kernel's 128 KiB, which halves a sequential read's speed: four 1 MiB
+    // requests in flight.
     let Ok(dev) = fs::metadata(path).map(|x| x.dev()) else { continue };
     let bdi = format!("/sys/class/bdi/{}:{}/read_ahead_kb", libc::major(dev), libc::minor(dev));
     if let Err(e) = fs::write(&bdi, "4096") {
       log!("{bdi}: {e}");
     }
   }
+
+  for (path, to) in tmp_binds(&mounted) {
+    if let Err(e) = mount(path, &to, "", libc::MS_BIND, "") {
+      log!("{to}: {e}");
+    }
+  }
+
+  let folders = format!("/private{VAR_FOLDERS}");
+  if within(&mounted, &folders)
+    && let Err(e) = symlink(&folders, VAR_FOLDERS)
+  {
+    log!("{VAR_FOLDERS}: {e}");
+  }
+
+  for top in tops {
+    if let Err(e) =
+      mount("tmpfs", top, "tmpfs", libc::MS_REMOUNT | libc::MS_RDONLY | NOSUID | NODEV, "")
+    {
+      log!("{top}: {e}");
+    }
+  }
+}
+
+/// The shared folders bound on /tmp, and where: the Mac's /tmp leads into /private, and the VM's
+/// does where the Mac's is shared (`-v /tmp/x`); else it stays the VM's, which programs here write
+/// to, with the folders shared from the Mac's at their names (`share = /tmp/proj`).
+fn tmp_binds(paths: &[String]) -> Vec<(&str, String)> {
+  let to = |x: &str| match x.strip_prefix(MAC_TMP)? {
+    "" => Some("/tmp".to_string()),
+    x if x.starts_with('/') => Some(format!("/tmp{x}")),
+    _ => None,
+  };
+
+  paths.iter().filter_map(|x| Some((x.as_str(), to(x)?))).collect()
 }
 
 /// binfmt_misc's entry for x86-64 ELF files, Apple's magic and mask, its escapes left for the
@@ -438,7 +484,9 @@ fn start(name: &'static str, cmd: &[&str], files: Option<u64>, oom: i32) {
   let files = files.map(|n| libc::rlimit { rlim_cur: n, rlim_max: n });
   let files = files.or(FIRST_FILES.get().copied());
   let mut c = Command::new(cmd[0]);
-  c.args(&cmd[1..]).stdin(Stdio::null());
+  // Temp files in the VM's own /var/tmp: /tmp may be the Mac's, and dockerd mounts image layers
+  // in a temp folder.
+  c.args(&cmd[1..]).stdin(Stdio::null()).env("TMPDIR", "/var/tmp");
 
   let score = format!("{oom}\n");
   let unset = format!("lodka-guest: {name}: oom_score_adj {oom} not set\n");
@@ -684,5 +732,19 @@ mod tests {
 
     assert!(!matches(&elf(0, 2, 0xb7)), "arm64");
     assert!(!matches(&elf(0, 1, 0x3e)), "a relocatable object");
+  }
+
+  /// /tmp is the Mac's where it is shared; else the VM's, which containerd makes its mounts in
+  /// (compat.py's P11b with `share = none`), with the folders shared from it.
+  #[test]
+  fn tmp_is_the_macs_only_where_shared() {
+    let paths = |x: &[&str]| x.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let all = paths(&["/Users/u", "/private/tmp", "/private/var/folders/x/y/T"]);
+    assert_eq!(tmp_binds(&all), [("/private/tmp", "/tmp".to_string())]);
+
+    let some = paths(&["/Users/u", "/private/tmp/proj", "/private/tmpx"]);
+    assert_eq!(tmp_binds(&some), [("/private/tmp/proj", "/tmp/proj".to_string())]);
+    assert!(tmp_binds(&paths(&["/Users/u"])).is_empty());
+    assert!(tmp_binds(&[]).is_empty());
   }
 }
