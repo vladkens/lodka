@@ -4,7 +4,7 @@
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
@@ -347,8 +347,14 @@ fn parse_listening(text: &str) -> Vec<u16> {
   ports
 }
 
-/// Whether a local address of /proc/net/tcp or tcp6 is every address or the loopback. The kernel
-/// prints each 32-bit word of the address as hex in the CPU's order, little-endian here.
+/// Whether lodka forwards a port listened on at this address: every address or the loopback,
+/// those `agent::forward` dials.
+pub fn forwarded(ip: IpAddr) -> bool {
+  ip.is_unspecified() || ip == Ipv4Addr::LOCALHOST || ip == Ipv6Addr::LOCALHOST
+}
+
+/// Whether a local address of /proc/net/tcp or tcp6 is one `forwarded`. The kernel prints each
+/// 32-bit word of the address as hex in the CPU's order, little-endian here.
 fn reachable(addr: &str) -> bool {
   if !addr.len().is_multiple_of(8) {
     return false;
@@ -363,13 +369,12 @@ fn reachable(addr: &str) -> bool {
     bytes.extend(word.to_le_bytes());
   }
 
-  if let Ok(x) = <[u8; 4]>::try_from(bytes.as_slice()) {
-    let ip = Ipv4Addr::from(x);
-    return ip.is_unspecified() || ip == Ipv4Addr::LOCALHOST;
-  }
+  let ip = match bytes.len() {
+    4 => <[u8; 4]>::try_from(bytes.as_slice()).map(IpAddr::from),
+    _ => <[u8; 16]>::try_from(bytes.as_slice()).map(IpAddr::from),
+  };
 
-  let ip = <[u8; 16]>::try_from(bytes.as_slice()).map(Ipv6Addr::from);
-  ip.is_ok_and(|x| x.is_unspecified() || x == Ipv6Addr::LOCALHOST)
+  ip.is_ok_and(forwarded)
 }
 
 #[cfg(test)]
