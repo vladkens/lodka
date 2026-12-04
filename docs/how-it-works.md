@@ -31,4 +31,7 @@
 
 Files, by the XDG Base Directory spec: settings in `~/.config/lodka/lodka.conf`, the disk and SSH
 key in `~/.local/share/lodka`, logs (`lodka.log`, `console.log`) and the Docker socket in
-`~/.local/state/lodka`.
+`~/.local/state/lodka`. lodka.conf holds only what the user chose: lines written by hand, and
+the sizes given to `lodka start`, which `lodka delete` drops; the rest are lodka's defaults, so a
+new lodka's reach everyone. One saved by lodka 0.1 or 0.2, which wrote the defaults too, loses
+`share = ~` alone and `rosetta = true` at the next start; its sizes stay.

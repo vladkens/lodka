@@ -30,14 +30,12 @@ const STOP_NOTE: Duration = Duration::from_secs(2);
 const ADDR_WAIT: Duration = Duration::from_secs(10);
 
 pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::Result<()> {
-  let mut s = Settings::load()?;
-  let old = s.clone();
-  s.cpus = cpus.unwrap_or(s.cpus);
-  s.memory = memory.unwrap_or(s.memory);
-  s.disk = disk.unwrap_or(s.disk);
-
+  // The flags set their lines in lodka.conf, which keeps the rest as the user wrote it.
+  let old = dirs::conf()?;
+  let conf = dirs::with_sizes(&old, [cpus, memory, disk]);
+  let s = Settings::parse(&conf)?;
   if running().is_some() {
-    if s != old {
+    if s != Settings::parse(&old)? {
       return Err(bad("lodka is running: lodka stop first to change its sizes"));
     }
 
@@ -49,13 +47,12 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
   dirs::guest_dir()?;
   share::devices(&s.shares, &share::home()?)?;
   mkdir(&dirs::state_dir())?;
-  let sizes = format!("{} CPUs, {} GiB memory, {} GiB disk", s.cpus, s.memory, s.disk);
-  println!("⛵ Starting {}: {sizes}", ui::bold("lodka"));
+  println!("⛵ Starting {}: {}", ui::bold("lodka"), s.sizes());
 
   let exe = signed()?;
   let log = File::create(dirs::log_file())?;
   let mut child = Command::new(exe);
-  child.arg("_vm").env(dirs::SETTINGS_VAR, s.to_string());
+  child.arg("_vm").env(dirs::SETTINGS_VAR, conf);
   child.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
   // SAFETY: setsid is async-signal-safe; the VM leaves the terminal's session, so closing the
   // terminal doesn't stop it.
@@ -306,7 +303,7 @@ pub fn delete(force: bool) -> io::Result<()> {
       return Err(bad("delete: this deletes all images, containers and volumes; add --force"));
     }
 
-    let ask = "Delete the VM's disk with all images, containers and volumes?";
+    let ask = "Delete the VM's disk with all images, containers and volumes, and its sizes?";
     print!("{} {} [y/N] ", ui::yellow("?"), ui::bold(ask));
     io::stdout().flush()?;
     let mut line = String::new();
@@ -321,29 +318,28 @@ pub fn delete(force: bool) -> io::Result<()> {
     stop(false)?;
   }
 
-  // Under the disk's lock, which a VM holds whatever its other folders. Opened as the VM opens
-  // it, so one that makes the disk now waits too; removed last, after the key the VM makes once
-  // it has the disk. Only lodka's files: the folder may be the state's too.
+  // Under the disk's lock, opened as the VM opens it, so one that makes the disk now waits;
+  // removed last, after the key. Only lodka's files: the folder may be the state's too.
+  mkdir(&dirs::data_dir())?;
   let path = dirs::disk_file();
   let had = path.exists();
-  let disk = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path);
-  let disk = match disk {
-    Ok(x) => x,
-    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-      ui::note("No VM to delete"); // no folder: no VM made one
-      return Ok(());
-    }
-    Err(e) => return Err(e),
-  };
-
+  let disk = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
   if !dirs::lock_disk(&disk)? {
     return Err(bad("delete: a VM uses the disk"));
   }
 
+  // The sizes go while the disk is there: a VM starting now finds it locked, and one that makes
+  // a new disk saves its own after. They come back if the disk stays.
+  let old = dirs::conf()?;
+  let conf = dirs::without(&old, &dirs::SIZES);
+  dirs::save_conf(&conf)?;
   let key = dirs::key_file();
   for x in [key.with_extension("pub"), key, path] {
     match fs::remove_file(x) {
-      Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+      Err(e) if e.kind() != io::ErrorKind::NotFound => {
+        dirs::save_conf(&old)?;
+        return Err(e);
+      }
       _ => {}
     }
   }
@@ -354,6 +350,8 @@ pub fn delete(force: bool) -> io::Result<()> {
     ui::note("No VM to delete");
   }
 
+  // Last, so a lodka.conf that doesn't parse fails the delete only once the disk is gone.
+  ui::note(format!("The next start: {}", Settings::parse(&conf)?.sizes()));
   Ok(())
 }
 

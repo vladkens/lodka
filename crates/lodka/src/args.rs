@@ -13,7 +13,7 @@ pub fn help() -> String {
     ("stop", "Stop the VM".to_string()),
     ("status", "Show the VM's state, sizes and folders".into()),
     ("ssh", "Open a shell in the VM".into()),
-    ("delete", "Delete the VM's disk with its images and volumes".into()),
+    ("delete", "Delete the VM's disk with its images and volumes, and its sizes".into()),
     ("version", "Show lodka's version".into()),
   ];
   let cmds: Vec<String> =

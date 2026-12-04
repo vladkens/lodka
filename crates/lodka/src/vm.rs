@@ -55,18 +55,21 @@ pub fn serve() -> io::Result<()> {
   dirs::clear_state();
   mkdir(&dirs::data_dir())?;
 
-  // Saved only by the VM that got the lock; a reboot's VM loads them.
-  let s = match env::var(dirs::SETTINGS_VAR) {
-    Ok(x) => {
-      let s = Settings::parse(&x)?;
-      s.save()?;
-      s
-    }
-    Err(_) => Settings::load()?,
+  // lodka.conf as `lodka start` made it; a reboot's VM loads it.
+  let conf = env::var(dirs::SETTINGS_VAR).ok();
+  let s = match &conf {
+    Some(x) => Settings::parse(x)?,
+    None => Settings::load()?,
   };
 
   let guest = dirs::guest_dir()?;
   let (disk, blank) = disk(&s)?;
+  // Saved by the VM that got both locks: past the disk's, so a `lodka delete` holding it has
+  // dropped its sizes before these go in, and the file says what this VM runs with.
+  if let Some(x) = conf {
+    dirs::save_conf(&x)?;
+  }
+
   let key = key()?;
   let console = Arc::new(Mutex::new(File::create(dirs::console_file())?));
 
