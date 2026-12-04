@@ -55,11 +55,12 @@ pub fn serve() -> io::Result<()> {
   dirs::clear_state();
   mkdir(&dirs::data_dir())?;
 
-  // Saved only by the VM that got the lock; a reboot's VM loads them.
+  // lodka.conf as `lodka start` made it, saved only by the VM that got the lock; a reboot's VM
+  // loads it.
   let s = match env::var(dirs::SETTINGS_VAR) {
     Ok(x) => {
       let s = Settings::parse(&x)?;
-      s.save()?;
+      dirs::save_conf(&x)?;
       s
     }
     Err(_) => Settings::load()?,

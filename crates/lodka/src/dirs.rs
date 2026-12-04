@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::{env, fmt, fs, io};
+use std::{env, fs, io};
 
 use crate::bad;
 use crate::share::{self, Share};
@@ -177,8 +177,17 @@ pub fn guest_dir() -> io::Result<PathBuf> {
 
 // MARK: Settings
 
-/// How `lodka start` gives the VM its settings, which the VM saves once it holds the lock.
+/// How `lodka start` gives the VM lodka.conf's text, which the VM saves once it holds the lock.
 pub const SETTINGS_VAR: &str = "LODKA_SETTINGS";
+/// The sizes lodka.conf can have, which `lodka start` sets and `lodka delete` drops.
+pub const SIZES: [&str; 3] = ["cpus", "memory", "disk"];
+/// The comments of a lodka.conf saved by lodka 0.1 and 0.2, which wrote every setting, defaults
+/// too; the first is its first line.
+const OLD: [&str; 3] = [
+  "# lodka's VM; memory and disk in GiB",
+  "# Mac folders in the VM: share = PATH or PATH:ro, a line each, or share = none",
+  "# x86-64 images through Rosetta, when the Mac has it: true or false",
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -203,17 +212,9 @@ impl Default for Settings {
 }
 
 impl Settings {
-  fn path() -> PathBuf {
-    config_dir().join("lodka.conf")
-  }
-
-  /// The saved settings, defaults for what is not saved.
+  /// The settings lodka.conf has, defaults for the rest.
   pub fn load() -> io::Result<Settings> {
-    match fs::read_to_string(Settings::path()) {
-      Ok(x) => Settings::parse(&x),
-      Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
-      Err(e) => Err(e),
-    }
+    Settings::parse(&conf()?)
   }
 
   pub fn parse(text: &str) -> io::Result<Settings> {
@@ -251,31 +252,114 @@ impl Settings {
     Ok(s)
   }
 
-  /// Saves them whole: a reader never sees half the file.
-  pub fn save(&self) -> io::Result<()> {
-    mkdir(&config_dir())?;
-    let tmp = Settings::path().with_extension("conf.new");
-    fs::write(&tmp, self.to_string())?;
-    fs::rename(tmp, Settings::path())
+  /// As `lodka start` and `lodka delete` say them.
+  pub fn sizes(&self) -> String {
+    format!("{} CPUs, {} GiB memory, {} GiB disk", self.cpus, self.memory, self.disk)
   }
 }
 
-impl fmt::Display for Settings {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    writeln!(f, "# lodka's VM; memory and disk in GiB")?;
-    writeln!(f, "cpus = {}\nmemory = {}\ndisk = {}", self.cpus, self.memory, self.disk)?;
-    writeln!(f, "# Mac folders in the VM: share = PATH or PATH:ro, a line each, or share = none")?;
-    if self.shares.is_empty() {
-      writeln!(f, "share = none")?;
-    }
+fn conf_file() -> PathBuf {
+  config_dir().join("lodka.conf")
+}
 
-    for x in &self.shares {
-      writeln!(f, "share = {x}")?;
-    }
-
-    writeln!(f, "# x86-64 images through Rosetta, when the Mac has it: true or false")?;
-    writeln!(f, "rosetta = {}", self.rosetta)
+/// lodka.conf's text: what the user chose, by hand or with `lodka start`'s flags, so a default
+/// changed by a new lodka reaches them; empty with no file. One saved by lodka 0.1 or 0.2 comes
+/// without the defaults it wrote (`migrate`).
+pub fn conf() -> io::Result<String> {
+  match fs::read_to_string(conf_file()) {
+    Ok(x) => Ok(migrate(&x)),
+    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+    Err(e) => Err(e),
   }
+}
+
+/// Saves lodka.conf's text when it differs from the file's, whole: a reader never sees half the
+/// file. Never makes one to hold nothing.
+pub fn save_conf(text: &str) -> io::Result<()> {
+  save(&conf_file(), text)
+}
+
+fn save(path: &Path, text: &str) -> io::Result<()> {
+  match fs::read_to_string(path) {
+    Ok(x) if x == text => return Ok(()),
+    Err(e) if e.kind() == io::ErrorKind::NotFound && text.is_empty() => return Ok(()),
+    _ => {}
+  }
+
+  mkdir(path.parent().unwrap_or(Path::new("/")))?;
+  let tmp = path.with_extension("conf.new");
+  fs::write(&tmp, text)?;
+  fs::rename(tmp, path)
+}
+
+/// The text with the sizes `lodka start` was given, the rest as it is.
+pub fn with_sizes(text: &str, sizes: [Option<u32>; 3]) -> String {
+  let given = SIZES.into_iter().zip(sizes).filter_map(|(name, x)| Some((name, x?)));
+  given.fold(text.into(), |text, (name, x)| set(&text, name, x))
+}
+
+/// A `key = value` line's key and value; None for a comment or a blank line.
+fn entry(line: &str) -> Option<(&str, &str)> {
+  let line = line.trim();
+  if line.starts_with('#') {
+    return None;
+  }
+
+  line.split_once('=').map(|(k, v)| (k.trim(), v.trim()))
+}
+
+fn key(line: &str) -> Option<&str> {
+  entry(line).map(|x| x.0)
+}
+
+/// The text with `key = value` in place of the key's first line and without its others, or at
+/// the end when it has none.
+fn set(text: &str, name: &str, value: u32) -> String {
+  let mut out = String::new();
+  let mut done = false;
+  for line in text.lines() {
+    if key(line) != Some(name) {
+      out += &format!("{line}\n");
+    } else if !done {
+      out += &format!("{name} = {value}\n");
+      done = true;
+    }
+  }
+
+  if !done {
+    out += &format!("{name} = {value}\n");
+  }
+
+  out
+}
+
+/// The text without the lines of these keys; as it is when it has none.
+pub fn without(text: &str, names: &[&str]) -> String {
+  let named = |x: &&str| key(x).is_some_and(|x| names.contains(&x));
+  if !text.lines().any(|x| named(&x)) {
+    return text.into();
+  }
+
+  text.lines().filter(|x| !named(x)).map(|x| format!("{x}\n")).collect()
+}
+
+/// A lodka.conf saved by lodka 0.1 or 0.2, known by its first line, without what they wrote
+/// whatever the user chose: the comments, `rosetta = true`, and `share = ~` alone. The sizes
+/// stay: a default saved can't be told from a choice, and shrinking a VM is the worse mistake.
+fn migrate(text: &str) -> String {
+  if text.lines().next() != Some(OLD[0]) {
+    return text.into();
+  }
+
+  let shares: Vec<_> = text.lines().filter_map(entry).filter(|x| x.0 == "share").collect();
+  let only_home = shares == [("share", "~")];
+  let keep = text.lines().filter(|x| match entry(x) {
+    _ if OLD.contains(&x.trim()) => false,
+    Some(("rosetta", "true")) => false,
+    Some(("share", _)) => !only_home,
+    _ => true,
+  });
+  keep.map(|x| format!("{x}\n")).collect()
 }
 
 #[cfg(test)]
@@ -295,6 +379,7 @@ mod tests {
   fn settings() {
     let s = Settings::parse("").unwrap();
     assert_eq!((s.cpus, s.memory, s.disk), (2, 4, 64));
+    assert_eq!(s.sizes(), "2 CPUs, 4 GiB memory, 64 GiB disk");
 
     let s = Settings::parse("# c\ncpus = 3\n\nmemory=6\n").unwrap();
     assert_eq!((s.cpus, s.memory, s.disk), (3, 6, 64));
@@ -309,10 +394,86 @@ mod tests {
     assert_eq!(s.shares, [Share { path: "~/Code".into(), ro: false }, ro("/Volumes/a b")]);
     assert!(Settings::parse("share = none").unwrap().shares.is_empty());
     assert!(s.rosetta && !Settings::parse("rosetta = false").unwrap().rosetta);
+  }
 
-    for (shares, rosetta) in [(vec![], false), (vec![Share::home(), ro("~/.config")], true)] {
-      let s = Settings { cpus: 2, memory: 6, disk: 20, shares, rosetta };
-      assert_eq!(Settings::parse(&s.to_string()).unwrap(), s);
+  #[test]
+  fn conf_lines() {
+    // A start with no flags changes nothing; a flag sets its line, keeping the rest as written.
+    let text = "# mine\nshare = ~/Code\n cpus=3 \ncpus = 5\nrosetta = false";
+    for (name, value, want) in [
+      ("memory", 8, "# mine\nshare = ~/Code\n cpus=3 \ncpus = 5\nrosetta = false\nmemory = 8\n"),
+      ("cpus", 6, "# mine\nshare = ~/Code\ncpus = 6\nrosetta = false\n"),
+    ] {
+      assert_eq!(set(text, name, value), want, "{name}");
     }
+
+    assert_eq!(set("", "disk", 100), "disk = 100\n");
+    assert_eq!(with_sizes(text, [None; 3]), text);
+    assert_eq!(with_sizes("", [Some(3), None, Some(9)]), "cpus = 3\ndisk = 9\n");
+    assert_eq!(set("# cpus = 1\n", "cpus", 2), "# cpus = 1\ncpus = 2\n");
+    assert_eq!(without(text, &SIZES), "# mine\nshare = ~/Code\nrosetta = false\n");
+    assert_eq!(without("cpus = 1\nmemory = 2\ndisk = 3\n", &SIZES), "");
+    assert_eq!(without("share = ~", &SIZES), "share = ~");
+  }
+
+  #[test]
+  fn saves_only_a_change() {
+    let dir = env::temp_dir().join(format!("lodka-conf-{}", std::process::id()));
+    let path = dir.join("lodka.conf");
+    save(&path, "").unwrap();
+    assert!(!dir.exists());
+
+    save(&path, "cpus = 3\n").unwrap();
+    let t0 = fs::metadata(&path).unwrap().modified().unwrap();
+    save(&path, "cpus = 3\n").unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), t0);
+
+    save(&path, "").unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "");
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn migrates_what_lodka_0_2_saved() {
+    let v02 = |sizes: &str, shares: &str, rosetta: &str| {
+      format!("{}\n{sizes}{}\n{shares}{rosetta}", OLD[0], OLD[1])
+    };
+    let rosetta = format!("{}\nrosetta = true\n", OLD[2]);
+    for (old, want) in [
+      // Vlad's, from 0.1's defaults: the sizes stay.
+      (
+        v02("cpus = 10\nmemory = 8\ndisk = 64\n", "share = ~\n", &rosetta),
+        "cpus = 10\nmemory = 8\ndisk = 64\n",
+      ),
+      // 0.1's, with no rosetta line.
+      (
+        v02("cpus = 8\nmemory = 8\ndisk = 64\n", "share = ~\n", ""),
+        "cpus = 8\nmemory = 8\ndisk = 64\n",
+      ),
+      // Shares and Rosetta chosen: kept.
+      (
+        v02(
+          "cpus = 2\nmemory = 4\ndisk = 64\n",
+          "share = ~\nshare = ~/.config/gh:ro\n",
+          &format!("{}\nrosetta = false\n", OLD[2]),
+        ),
+        "cpus = 2\nmemory = 4\ndisk = 64\nshare = ~\nshare = ~/.config/gh:ro\nrosetta = false\n",
+      ),
+      (
+        v02("cpus = 2\nmemory = 4\ndisk = 64\n", "share = none\n", &rosetta),
+        "cpus = 2\nmemory = 4\ndisk = 64\nshare = none\n",
+      ),
+      (
+        v02("cpus = 2\nmemory = 4\ndisk = 64\n", "share = ~/Code\n", &rosetta),
+        "cpus = 2\nmemory = 4\ndisk = 64\nshare = ~/Code\n",
+      ),
+    ] {
+      assert_eq!(migrate(&old), want, "{old}");
+      assert_eq!(migrate(want), want, "{want}");
+    }
+
+    // Written by hand: as it is, though it says what lodka 0.2 did.
+    let mine = "cpus = 10\nshare = ~\n# x86-64 images through Rosetta, when the Mac has it: true or false\nrosetta = true\n";
+    assert_eq!(migrate(mine), mine);
   }
 }

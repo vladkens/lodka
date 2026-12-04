@@ -63,7 +63,7 @@ lodka ssh                          # a root shell in the VM, in this folder if i
 lodka ssh -- uname -a              # a command there
 lodka status
 lodka stop
-lodka delete                       # the disk, with all images, containers and volumes
+lodka delete                       # the disk with all images, containers and volumes; sizes too
 ```
 
 `lodka help` lists the commands. `lodka start` makes `lodka` Docker's current context, so
@@ -76,7 +76,7 @@ cookies, mail) or the dot names in `~` (`~/.ssh`, `~/.aws`, `~/.zshrc`), and the
 and your `$TMPDIR`, as Docker Desktop does. A path outside them fails in `docker run -v`, rather
 than mounting an empty folder, but in `/tmp`, which is the VM's own when the Mac's isn't shared.
 `share` lines in `~/.config/lodka/lodka.conf` share exactly what they list instead, from the next
-`lodka start`; a lodka.conf saved by lodka 0.2 lists the home alone:
+`lodka start`:
 
 ```conf
 # the default

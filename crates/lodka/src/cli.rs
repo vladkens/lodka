@@ -30,14 +30,12 @@ const STOP_NOTE: Duration = Duration::from_secs(2);
 const ADDR_WAIT: Duration = Duration::from_secs(10);
 
 pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::Result<()> {
-  let mut s = Settings::load()?;
-  let old = s.clone();
-  s.cpus = cpus.unwrap_or(s.cpus);
-  s.memory = memory.unwrap_or(s.memory);
-  s.disk = disk.unwrap_or(s.disk);
-
+  // The flags set their lines in lodka.conf, which keeps the rest as the user wrote it.
+  let old = dirs::conf()?;
+  let conf = dirs::with_sizes(&old, [cpus, memory, disk]);
+  let s = Settings::parse(&conf)?;
   if running().is_some() {
-    if s != old {
+    if s != Settings::parse(&old)? {
       return Err(bad("lodka is running: lodka stop first to change its sizes"));
     }
 
@@ -49,13 +47,12 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
   dirs::guest_dir()?;
   share::devices(&s.shares, &share::home()?)?;
   mkdir(&dirs::state_dir())?;
-  let sizes = format!("{} CPUs, {} GiB memory, {} GiB disk", s.cpus, s.memory, s.disk);
-  println!("⛵ Starting {}: {sizes}", ui::bold("lodka"));
+  println!("⛵ Starting {}: {}", ui::bold("lodka"), s.sizes());
 
   let exe = signed()?;
   let log = File::create(dirs::log_file())?;
   let mut child = Command::new(exe);
-  child.arg("_vm").env(dirs::SETTINGS_VAR, s.to_string());
+  child.arg("_vm").env(dirs::SETTINGS_VAR, conf);
   child.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
   // SAFETY: setsid is async-signal-safe; the VM leaves the terminal's session, so closing the
   // terminal doesn't stop it.
@@ -330,7 +327,8 @@ pub fn delete(force: bool) -> io::Result<()> {
   let disk = match disk {
     Ok(x) => x,
     Err(e) if e.kind() == io::ErrorKind::NotFound => {
-      ui::note("No VM to delete"); // no folder: no VM made one
+      // No folder: no VM made one.
+      ui::note(format!("No VM to delete; the next start: {}", forget_sizes()?));
       return Ok(());
     }
     Err(e) => return Err(e),
@@ -348,13 +346,22 @@ pub fn delete(force: bool) -> io::Result<()> {
     }
   }
 
+  let next = forget_sizes()?;
   if had {
-    ui::ok("Deleted the VM's disk");
+    ui::ok(format!("Deleted the VM's disk; the next start: {next}"));
   } else {
-    ui::note("No VM to delete");
+    ui::note(format!("No VM to delete; the next start: {next}"));
   }
 
   Ok(())
+}
+
+/// Drops the sizes from lodka.conf, as the VM made with them is gone: the next one gets the
+/// defaults, or its start's flags. The sizes it gets.
+fn forget_sizes() -> io::Result<String> {
+  let conf = dirs::without(&dirs::conf()?, &dirs::SIZES);
+  dirs::save_conf(&conf)?;
+  Ok(Settings::parse(&conf)?.sizes())
 }
 
 // MARK: Helpers
