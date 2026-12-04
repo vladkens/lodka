@@ -941,16 +941,17 @@ impl Server {
         self.entry_at(id, &dir, name, true)
       }
       abi::UNLINK | abi::RMDIR => {
-        let (name, _) = name(r.args, 0)?;
+        let (asked, _) = name(r.args, 0)?;
         let flag = if r.h.opcode == abi::RMDIR { libc::AT_REMOVEDIR } else { 0 };
         let dir = self.dir(id)?;
-        let name = self.may_remove(id, &dir, name)?;
+        let name = self.may_remove(id, &dir, asked)?;
         // SAFETY: as for MKDIR.
         if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flag) } != 0 {
           return Err(os());
         }
 
         self.removed(id, &name);
+        self.tell(unaliased(id, &name, asked));
         Ok(Out::Bytes(Vec::new()))
       }
       abi::RENAME => {
@@ -2317,6 +2318,7 @@ impl Server {
   fn rename(&self, from: u64, to: u64, flags: u32, args: &[u8], at: usize) -> Res {
     let (old, at) = name(args, at)?;
     let (new, _) = name(args, at)?;
+    let asked = (old, new);
     // Linux's RENAME_NOREPLACE and RENAME_EXCHANGE; RENAME_WHITEOUT is overlayfs' own.
     if flags & !3 != 0 {
       return Err(EINVAL);
@@ -2342,7 +2344,6 @@ impl Server {
     // onto `readme` beside `Readme` is `Readme`), unless it is the file renamed, a change of
     // case; EEXIST where the rules tell the two apart.
     let place = self.node(to)?.place;
-    let asked = new.to_bytes();
     let renamed = |st: &Stat| {
       mac::stat_at(a.as_raw_fd(), &old).is_ok_and(|(_, x)| (x.dev, x.ino) == (st.dev, st.ino))
     };
@@ -2366,10 +2367,14 @@ impl Server {
     }
 
     self.renamed((from, &old), (to, &new), flags & 2 != 0);
+    // The guest's kernel holds the volume's names by another case as other files'.
+    let mut notes = unaliased(from, &old, asked.0);
+    notes.extend(unaliased(to, &new, asked.1));
     if flags & 2 == 0 {
-      self.tell(self.found(to, asked, &[asked.to_vec()]));
+      notes.extend(self.found(to, asked.1.to_bytes(), &[asked.1.to_bytes().to_vec()]));
     }
 
+    self.tell(notes);
     Ok(Out::Bytes(Vec::new()))
   }
 
@@ -2657,6 +2662,19 @@ fn inval_inode(ino: u64, off: i64) -> Vec<u8> {
 fn inval_entry(parent: u64, name: &[u8], flags: u32) -> Vec<u8> {
   let x = abi::NotifyInvalEntryOut { parent, namelen: name.len() as u32, flags };
   note(abi::NOTIFY_INVAL_ENTRY, &[abi::bytes(&x), name, &[0]])
+}
+
+/// The notes for the volume's name `stored` of a file the guest removed or renamed in the folder
+/// node `parent` by another, `asked`, as another case: the entries by that name, which the
+/// guest's kernel holds as another file's, go with nothing told.
+fn unaliased(parent: u64, stored: &CStr, asked: &CStr) -> Vec<Vec<u8>> {
+  let (stored, asked) = (stored.to_bytes(), asked.to_bytes());
+  if stored == asked {
+    return Vec::new();
+  }
+
+  let names = spellings(stored).into_iter().filter(|x| x != asked);
+  names.map(|x| inval_entry(parent, &x, abi::INVAL_QUIET)).collect()
 }
 
 /// The guest drops `name` in the folder node `parent`, and inotify hears it was removed: with
@@ -5184,6 +5202,24 @@ mod tests {
     t.s.changed_at(&t.mac_path("Readme"), 0x1000);
     assert!(!t.s.missing(root, b"todo", changes));
     assert!(t.s.missing(root, b"todo", t.s.mac_changes.load(Ordering::SeqCst)));
+  }
+
+  /// A file removed or renamed by another case of its name: the guest's kernel holds the
+  /// volume's name as another file's, which goes too (compat.py's F12).
+  #[test]
+  fn names_gone_by_another_case_go_by_the_volumes_too() {
+    let mut t = T::with("unaliased", &["Readme", "Notes", "x"], Rules::new(false));
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let x = told.clone();
+    t.s.telling(Box::new(move |n| x.lock().unwrap().extend(n)));
+    let root = abi::ROOT_ID;
+    assert_eq!(t.call(abi::UNLINK, root, &z("readme"), 0).0, 0);
+    assert_eq!(t.rename(root, "notes", root, "other"), 0);
+    assert_eq!(t.rename(root, "x", root, "OTHER"), 0);
+
+    let quiet = |x: &str| format!("entry {root} {x} quiet");
+    assert_eq!(notes(&told.lock().unwrap()), [quiet("Readme"), quiet("Notes"), quiet("other")]);
+    assert_eq!(t.list(root), ["other"]);
   }
 
   /// A file the Mac saves over stays its node, which a single-file bind mount holds for good
