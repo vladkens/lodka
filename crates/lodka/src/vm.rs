@@ -645,6 +645,7 @@ mod tests {
 
   #[test]
   fn answers_a_bind_once_the_port_listens() {
+    let _lock = crate::tests::binding();
     let dial: Dial = Arc::new(|_| Ok(UnixStream::pair()?.0));
     let ctl = Arc::new(Control {
       cur: Mutex::default(),

@@ -259,6 +259,7 @@ mod tests {
 
   #[test]
   fn forwards_and_closes() {
+    let _lock = crate::tests::binding();
     // The guest's side: echoes four bytes.
     let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let dial: Dial = Arc::new(move |addr| {
@@ -287,6 +288,7 @@ mod tests {
 
   #[test]
   fn forwards_many_at_once() {
+    let _lock = crate::tests::binding();
     // As a load test: 500 connections open at once, each answered with what it sent.
     lodka_vmm::raise_nofile();
     let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -320,6 +322,7 @@ mod tests {
 
   #[test]
   fn forwards_a_low_port() {
+    let _lock = crate::tests::binding();
     // A port below 1024 free on every address: macOS refuses it on 127.0.0.1 to all but root, so
     // the loopback is checked by connecting. std binds with SO_REUSEADDR, which takes 0.0.0.0
     // while a program holds 127.0.0.1 (a CI runner had 900).
@@ -360,6 +363,7 @@ mod tests {
 
   #[test]
   fn only_the_mac_connects() {
+    let _lock = crate::tests::binding();
     for (peer, want) in [
       ("127.0.0.1:5000", true),
       ("[::1]:5000", true),
@@ -374,6 +378,7 @@ mod tests {
 
   #[test]
   fn retries_a_taken_port() {
+    let _lock = crate::tests::binding();
     // Taken on ::1: 127.0.0.1 stays closed too, then both open once it is free.
     let dial: Dial = Arc::new(|_| Ok(UnixStream::pair()?.0));
     let taken = TcpListener::bind("[::1]:0").unwrap();
@@ -391,6 +396,7 @@ mod tests {
 
   #[test]
   fn rebinds_a_port_just_closed() {
+    let _lock = crate::tests::binding();
     // A container replaced on its port: the guest's scan drops the port, then the new
     // container's proxy asks for it at once.
     let dial: Dial = Arc::new(|_| Ok(UnixStream::pair()?.0));
@@ -404,6 +410,7 @@ mod tests {
 
   #[test]
   fn stops_whatever_the_wake_up_reaches() {
+    let _lock = crate::tests::binding();
     // The wake-up reaches another listener, which never lets `accept` know: closing returns.
     let dial: Dial = Arc::new(|_| Ok(UnixStream::pair()?.0));
     let other = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -419,6 +426,7 @@ mod tests {
 
   #[test]
   fn refuses_a_port_the_mac_serves_everywhere() {
+    let _lock = crate::tests::binding();
     // A server on every address (`python3 -m http.server`, node's `listen(8080)`): macOS lets
     // 127.0.0.1 and ::1 be bound beside it, which would take localhost from it.
     let dial: Dial = Arc::new(|_| Ok(UnixStream::pair()?.0));
@@ -434,6 +442,7 @@ mod tests {
 
   #[test]
   fn binds_a_published_port() {
+    let _lock = crate::tests::binding();
     let dial: Dial = Arc::new(|_| Ok(UnixStream::pair()?.0));
     let mut ports = Ports::new(dial);
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

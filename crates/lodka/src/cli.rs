@@ -451,6 +451,7 @@ mod tests {
 
   #[test]
   fn ssh_quotes_for_sh() {
+    let _lock = crate::tests::spawning();
     for x in ["plain", "it's", "a b", "Проекты", "$HOME `id` \\ \"q\" *", "two\nlines", ""] {
       let out = Command::new("/bin/sh").arg("-c").arg(format!("printf %s {}", quote(x))).output();
       assert_eq!(String::from_utf8(out.unwrap().stdout).unwrap(), x);
@@ -465,6 +466,7 @@ mod tests {
   /// Run by sh as sshd runs it: in the folder when it's there, else where the shell started.
   #[test]
   fn ssh_runs_in_the_folder() {
+    let _lock = crate::tests::spawning();
     let tmp =
       env::temp_dir().canonicalize().unwrap().join(format!("lodka-ssh-{}", std::process::id()));
     let dir = tmp.join("it's a dir ж");
