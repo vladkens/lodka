@@ -328,12 +328,20 @@ fn link_sock(path: &Path, to: &Path) -> io::Result<()> {
     tmpfs(top)?;
   }
 
+  // A link left from a boot before, on the data disk at /var/lib, goes; nothing else does.
+  let at = dir.join(name);
   fs::create_dir_all(&dir)?;
-  symlink(to, dir.join(name))?;
-  match fs::read_link(path) {
-    Ok(x) if x == to => Ok(()),
-    _ => Err(io::Error::other(format!("made at {}, not found here", dir.display()))),
+  if fs::symlink_metadata(&at).is_ok_and(|x| x.is_symlink()) {
+    fs::remove_file(&at)?;
   }
+
+  symlink(to, &at)?;
+  if fs::read_link(path).is_ok_and(|x| x == to) {
+    return Ok(());
+  }
+
+  let _ = fs::remove_file(&at);
+  Err(io::Error::other(format!("made at {}, not found here", at.display())))
 }
 
 /// Whether lodka says the data disk is blank, none of it on the Mac yet: a disk only gets a file
