@@ -1579,23 +1579,26 @@ impl Server {
 
   fn lookup(&self, parent: u64, name: &CStr) -> Res {
     let dir = self.dir(parent)?;
+    let changes = self.mac_changes.load(Ordering::SeqCst);
     match self.entry_at(parent, &dir, name, false) {
-      // No such name, cached as long as a name: FSEvents tells the guest when it appears, in the
-      // spellings it notes, so not one mixed (`é` and `o` with U+0308); in another case or
-      // normalization, `found` does.
-      Err(ENOENT)
-        if self.watched.load(Ordering::Relaxed)
-          && noted(name.to_bytes())
-          && self.missed(parent, name.to_bytes()) =>
-      {
-        reply(&abi::EntryOut {
-          entry_valid: self.ttl().as_secs(),
-          entry_valid_nsec: self.ttl().subsec_nanos(),
-          ..Default::default()
-        })
-      }
+      Err(ENOENT) if self.missing(parent, name.to_bytes(), changes) => reply(&abi::EntryOut {
+        entry_valid: self.ttl().as_secs(),
+        entry_valid_nsec: self.ttl().subsec_nanos(),
+        ..Default::default()
+      }),
       x => x,
     }
+  }
+
+  /// Whether the guest may cache as long as a name that `name` is missing in the folder node
+  /// `parent`, as found since `changes`: FSEvents tells it when the name appears, in the
+  /// spellings it notes, so not one mixed (`é` and `o` with U+0308); in another case `found`
+  /// does, unless a change seen meanwhile made the file before the miss was kept.
+  fn missing(&self, parent: u64, name: &[u8], changes: u64) -> bool {
+    self.watched.load(Ordering::Relaxed)
+      && noted(name)
+      && self.missed(parent, name)
+      && self.mac_changes.load(Ordering::SeqCst) == changes
   }
 
   /// Keeps that the guest was told `name` is missing in `parent` while it trusts that. False past
@@ -5175,6 +5178,12 @@ mod tests {
     assert_eq!(t.call(abi::MKDIR, root, &cat(&[abi::bytes(&m), &z("DIR")]), 256).0, 0);
     assert_eq!(t.rename(root, "Notes", root, "NEW"), 0);
     assert_eq!(notes(&told.lock().unwrap()), [quiet("notes"), quiet("dir"), quiet("new")]);
+
+    // Not cached where a change seen meanwhile may have made the file before it was kept.
+    let changes = t.s.mac_changes.load(Ordering::SeqCst);
+    t.s.changed_at(&t.mac_path("Readme"), 0x1000);
+    assert!(!t.s.missing(root, b"todo", changes));
+    assert!(t.s.missing(root, b"todo", t.s.mac_changes.load(Ordering::SeqCst)));
   }
 
   /// A file the Mac saves over stays its node, which a single-file bind mount holds for good
