@@ -1595,14 +1595,20 @@ impl Server {
     }
   }
 
-  /// Keeps that the guest was told `name` is missing in the folder node `parent`, for as long as
-  /// it trusts that: false past MISSES, and it isn't told to trust it.
+  /// Keeps that the guest was told `name` is missing in `parent` while it trusts that. False past
+  /// MISSES or beside another case kept: git's checkout looks up `Makefile` and `makefile`, then
+  /// finds the first made by the second at once, before `found`'s notes may come.
   fn missed(&self, parent: u64, name: &[u8]) -> bool {
     let key = (parent, mac::fold(name));
     let mut m = self.misses.lock().unwrap();
     if m.since.is_none_or(|x| x.elapsed() >= TTL) {
       m.old = std::mem::take(&mut m.new);
       m.since = Some(Instant::now());
+    }
+
+    let other = |x: &Vec<Vec<u8>>| x.iter().any(|x| !same_name(x, name));
+    if m.new.get(&key).is_some_and(other) || m.old.get(&key).is_some_and(other) {
+      return false;
     }
 
     if m.new.len() + m.old.len() >= MISSES && !m.new.contains_key(&key) {
@@ -5146,14 +5152,16 @@ mod tests {
     let x = told.clone();
     t.s.telling(Box::new(move |n| x.lock().unwrap().extend(n)));
     let root = abi::ROOT_ID;
-    for x in ["readme", "README", "Readme", "notes", "dir", "new"] {
-      assert_eq!(t.lookup(root, x).unwrap().nodeid, 0);
+    for x in ["readme", "notes", "dir", "new"] {
+      assert!(t.lookup(root, x).unwrap().entry_valid > 0);
     }
 
+    // Another case of a missing name is missing for this time only.
+    assert_eq!(t.lookup(root, "README").unwrap_err(), ENOENT);
     std::fs::write(t.dir.join("Readme"), b"").unwrap();
     let n = t.s.changed_at(&t.mac_path("Readme"), 0x100);
     let quiet = |x: &str| format!("entry {root} {x} quiet");
-    assert_eq!(notes(&n), [quiet("README"), quiet("readme"), format!("entry {root} Readme")]);
+    assert_eq!(notes(&n), [quiet("readme"), format!("entry {root} Readme")]);
     assert!(
       notes(&t.s.changed_at(&t.mac_path("Readme"), 0x100)).iter().all(|x| x != &quiet("readme"))
     );
