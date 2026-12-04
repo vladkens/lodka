@@ -21,6 +21,7 @@ use super::Ioctls;
 use super::abi::{self, Pod};
 use super::mac::{self, Entry, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat};
 use super::rules::{Class, Place, Rules};
+use super::watch::Event;
 use crate::mem::Mem;
 use crate::virtio::Chain;
 
@@ -48,6 +49,19 @@ const ENODATA: i32 = 61;
 const ESTALE: i32 = 116;
 /// lodka's: the guest sends the request again on a request queue (guest/patches).
 const SYNC_AGAIN: i32 = 1024;
+
+/// kFSEventStreamEventFlag*: events were lost; a name was made, removed or renamed; the contents
+/// changed; a directory's.
+const LOST: u32 = 0x01 | 0x02 | 0x04;
+const CREATED: u32 = 0x100;
+const REMOVED: u32 = 0x200;
+const RENAMED: u32 = 0x800;
+const MOVED: u32 = REMOVED | RENAMED;
+const NAME: u32 = CREATED | MOVED;
+const DATA: u32 = 0x1000;
+const IS_DIR: u32 = 0x20000;
+/// Its mode, ACL or owner changed.
+const META: u32 = 0x400 | 0x4000;
 
 /// How long the guest may trust a name, its absence and attributes without asking again: long
 /// while FSEvents tells it what changes on the Mac, else a second.
@@ -150,6 +164,10 @@ type Found = Option<(u64, Option<Arc<[u8]>>)>;
 
 /// The path a node keeps on a volume found by path, with `Nodes::moved` from before it was found.
 type Kept = Option<(Arc<[u8]>, u64)>;
+
+/// A name a change FSEvents saw is of, for a move: its folder's node, and its spellings
+/// (`spellings`), FSEvents' first; None where the guest has no node for the folder.
+type Named = Option<(u64, Vec<Vec<u8>>)>;
 
 impl Nodes {
   /// The node of `st`, found at `path`: on a volume found by path, by the path while it holds a
@@ -476,20 +494,98 @@ impl Server {
     if self.watched.load(Ordering::Relaxed) { TTL } else { UNWATCHED_TTL }
   }
 
-  /// The notifications for a change FSEvents saw at `path`: the guest drops what it cached of
-  /// the file and of its name, and its inotify watchers hear of it. Only for what it knows.
-  pub fn changed(&self, path: &[u8], flags: u32) -> Vec<Vec<u8>> {
-    // kFSEventStreamEventFlag*: events were lost; a name was made, removed or renamed; the
-    // contents changed.
-    const LOST: u32 = 0x01 | 0x02 | 0x04;
-    const CREATED: u32 = 0x100;
-    const MOVED: u32 = 0x200 | 0x800;
-    const NAME: u32 = CREATED | MOVED;
-    const DATA: u32 = 0x1000;
-    const IS_DIR: u32 = 0x20000;
-    // Its mode, ACL or owner changed.
-    const META: u32 = 0x400 | 0x4000;
+  /// The notifications for a batch of changes FSEvents saw, each as `change` tells, in order: a
+  /// file's two events of a rename, its old path then its new, are one move, as inotify hears of
+  /// one in the guest, by which file watchers follow a save.
+  pub fn changed(&self, events: &[Event]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(e) = events.get(at) {
+      match events.get(at + 1).filter(|x| self.renamed_to(e, x)) {
+        Some(to) => {
+          out.extend(self.moved(e, to));
+          at += 2;
+        }
+        None => {
+          out.extend(self.change(e, false).0);
+          at += 1;
+        }
+      }
+    }
 
+    out
+  }
+
+  /// `changed` for one event, of a file with no number.
+  #[cfg(test)]
+  fn changed_at(&self, path: &[u8], flags: u32) -> Vec<Vec<u8>> {
+    self.changed(&[Event { path: path.to_vec(), flags, file: None }])
+  }
+
+  /// Whether FSEvents' `a` and `b` are a rename's two events: one file's, each renamed, the file
+  /// at `b`'s path now, and both paths ones the guest may see. Out of the share or hidden, either
+  /// is told alone, as made or removed.
+  fn renamed_to(&self, a: &Event, b: &Event) -> bool {
+    let seen = |x: &Event| {
+      let path = x.path.strip_suffix(b"/").unwrap_or(&x.path);
+      let rel = self.rel(path);
+      rel.is_some_and(|x| !x.is_empty() && self.rules.path(x).class != Class::Hidden)
+    };
+
+    a.file.is_some()
+      && a.file == b.file
+      && a.flags & b.flags & RENAMED != 0
+      && (a.flags | b.flags) & LOST == 0
+      && a.path != b.path
+      && seen(a)
+      && seen(b)
+      && lstat(&b.path).is_some_and(|st| Some(st.ino) == b.file)
+  }
+
+  /// The notifications for a file FSEvents saw renamed from `a`'s path to `b`'s: as for each
+  /// alone (`change`), but the two names one move (NOTIFY_MOVE), their other spellings dropped
+  /// with nothing told.
+  fn moved(&self, a: &Event, b: &Event) -> Vec<Vec<u8>> {
+    let (mut out, from) = self.change(a, true);
+    let (more, to) = self.change(b, true);
+    out.extend(more);
+    if from.is_none() && to.is_none() {
+      return out;
+    }
+
+    for (parent, names) in from.iter().chain(&to) {
+      for name in &names[1..] {
+        out.push(inval_entry(*parent, name, abi::INVAL_QUIET));
+      }
+    }
+
+    // A folder the guest has no node for has nothing cached, nor watchers.
+    fn first(x: &Named) -> (u64, &[u8]) {
+      x.as_ref().map_or((0, &[]), |(parent, names)| (*parent, &names[0]))
+    }
+
+    let ((old_parent, old), (new_parent, new)) = (first(&from), first(&to));
+    let child = lstat(&b.path).and_then(|st| self.known(&b.path, &st)).unwrap_or(0);
+    let flags = if b.flags & IS_DIR != 0 { abi::INVAL_DIR } else { 0 };
+    let x = abi::NotifyMoveOut {
+      old_parent,
+      new_parent,
+      child,
+      old_namelen: old.len() as u32,
+      new_namelen: new.len() as u32,
+      flags,
+      padding: 0,
+    };
+
+    out.push(note(abi::NOTIFY_MOVE, &[abi::bytes(&x), old, &[0], new, &[0]]));
+    out
+  }
+
+  /// The notifications for a change FSEvents saw: the guest drops what it cached of the file and
+  /// of its name, and inotify hears of it; only for what it knows. For a move, the name's folder
+  /// node and spellings in place of its notes.
+  fn change(&self, e: &Event, moving: bool) -> (Vec<Vec<u8>>, Named) {
+    let (path, flags) = (&e.path[..], e.flags);
     // Counted before the guest hears of it: attributes found before are old then.
     self.mac_changes.fetch_add(1, Ordering::SeqCst);
     self.changes.fetch_add(1, Ordering::SeqCst);
@@ -507,13 +603,13 @@ impl Server {
     }
 
     if flags & LOST != 0 {
-      return vec![inc_epoch()];
+      return (vec![inc_epoch()], None);
     }
 
     let path = path.strip_suffix(b"/").unwrap_or(path);
-    let Some((dir, name)) = split(path) else { return Vec::new() };
+    let Some((dir, name)) = split(path) else { return (Vec::new(), None) };
     if name.is_empty() || path == self.root.as_bytes() {
-      return Vec::new();
+      return (Vec::new(), None);
     }
 
     // Nothing of what the guest can't see, not even that it changed. But a folder it knows that
@@ -524,15 +620,17 @@ impl Server {
       Some(rel) if rel.starts_with(b"/") && flags & MOVED != 0 => {
         let st = lstat(path).filter(|x| x.is_dir());
         let known = st.and_then(|x| self.known(path, &x));
-        return known.map(|x| inval_inode(x, 0)).into_iter().collect();
+        return (known.map(|x| inval_inode(x, 0)).into_iter().collect(), None);
       }
-      _ => return Vec::new(),
+      _ => return (Vec::new(), None),
     }
 
     // For inotify's IN_ISDIR: the guest has no inode for a name made or removed.
     let is_dir = if flags & IS_DIR != 0 { abi::INVAL_DIR } else { 0 };
     let parent = lstat(dir).and_then(|st| self.known(dir, &st));
     let since = self.nodes.lock().unwrap().finds;
+    let mut out = Vec::new();
+    let named = |names: Vec<Vec<u8>>| if moving { parent.map(|x| (x, names)) } else { None };
     let Some(st) = lstat(path) else {
       // On a volume found by path, a node whose name is gone is gone too: a file made there later
       // is another. One under a folder moved away leads nowhere, or to another file.
@@ -540,7 +638,6 @@ impl Server {
       let at = self.nodes.lock().unwrap().paths_at(path);
       let alive: Vec<_> = at.into_iter().filter(|x| lstat(x).is_some()).collect();
       let kept = self.nodes.lock().unwrap().gone(path, since, &alive);
-      let Some(parent) = parent else { return Vec::new() };
 
       // By the name as the guest knows it too, which FSEvents spells as the call did.
       let mut names = spellings(name);
@@ -550,16 +647,13 @@ impl Server {
         }
       }
 
-      let deleted = |name: &[u8]| {
-        let namelen = name.len() as u32;
-        let x = abi::NotifyDeleteOut { parent, child: 0, namelen, padding: is_dir };
-        note(abi::NOTIFY_DELETE, &[abi::bytes(&x), name, &[0]])
-      };
+      if !moving && let Some(parent) = parent {
+        out.extend(names.iter().map(|x| deleted(parent, x, is_dir)));
+      }
 
-      return names.iter().map(|x| deleted(x)).collect();
+      return (out, named(names));
     };
 
-    let mut out = Vec::new();
     let known = self.known(path, &st);
     if let Some(ino) = known {
       // Contents dropped too, or only the attributes. A folder's contents are its listing, which
@@ -574,29 +668,26 @@ impl Server {
       out.push(inval_inode(ino, off));
     }
 
-    let Some(parent) = parent else { return out };
     let names = spellings(name);
-    let mut entry = |flags| {
-      for name in &names {
-        let x = abi::NotifyInvalEntryOut { parent, namelen: name.len() as u32, flags };
-        out.push(note(abi::NOTIFY_INVAL_ENTRY, &[abi::bytes(&x), name, &[0]]));
-      }
-    };
+    let Some(parent) = parent else { return (out, None) };
+    if moving {
+      return (out, Some((parent, names)));
+    }
 
     // FSEvents keeps a file's Created flag on its later events: a name is news once, as the
     // guest may have looked it up first, unless it was moved or is a hard link's.
     if flags & MOVED != 0
       || (flags & CREATED != 0 && (self.untold(path, &st) || (!st.is_dir() && st.nlink > 1)))
     {
-      entry(is_dir);
+      out.extend(names.iter().map(|x| inval_entry(parent, x, is_dir)));
     }
 
     // A known file's modification reaches its directory's watchers through its inode.
     if flags & DATA != 0 && known.is_none() && !st.is_dir() {
-      entry(abi::INVAL_MODIFIED);
+      out.extend(names.iter().map(|x| inval_entry(parent, x, abi::INVAL_MODIFIED)));
     }
 
-    out
+    (out, None)
   }
 
   /// Serves one request; returns how many bytes of reply it wrote into the chain.
@@ -2415,6 +2506,20 @@ fn inval_inode(ino: u64, off: i64) -> Vec<u8> {
   note(abi::NOTIFY_INVAL_INODE, &[abi::bytes(&x)])
 }
 
+/// The guest drops `name` in the folder node `parent`, and inotify hears it was made: with
+/// `flags`, INVAL_DIR for a folder's, INVAL_MODIFIED for a changed file's, INVAL_QUIET for nothing.
+fn inval_entry(parent: u64, name: &[u8], flags: u32) -> Vec<u8> {
+  let x = abi::NotifyInvalEntryOut { parent, namelen: name.len() as u32, flags };
+  note(abi::NOTIFY_INVAL_ENTRY, &[abi::bytes(&x), name, &[0]])
+}
+
+/// The guest drops `name` in the folder node `parent`, and inotify hears it was removed: with
+/// `flags`, INVAL_DIR for a folder's.
+fn deleted(parent: u64, name: &[u8], flags: u32) -> Vec<u8> {
+  let x = abi::NotifyDeleteOut { parent, child: 0, namelen: name.len() as u32, padding: flags };
+  note(abi::NOTIFY_DELETE, &[abi::bytes(&x), name, &[0]])
+}
+
 /// Whether two paths are one name on every volume: alike but for the normalization.
 fn same_name(a: &[u8], b: &[u8]) -> bool {
   a == b || mac::decomposed(a) == mac::decomposed(b)
@@ -3164,15 +3269,15 @@ mod tests {
       x.map(|x| (x.ino, x.off)).collect::<Vec<_>>()
     };
 
-    assert_eq!(inodes(&t.s.changed(&t.mac_path("d"), 0x400 | 0x20000)), [(d, 0)]);
-    assert_eq!(inodes(&t.s.changed(&t.mac_path("d"), 0x8000 | 0x20000)), [(d, -1)]);
+    assert_eq!(inodes(&t.s.changed_at(&t.mac_path("d"), 0x400 | 0x20000)), [(d, 0)]);
+    assert_eq!(inodes(&t.s.changed_at(&t.mac_path("d"), 0x8000 | 0x20000)), [(d, -1)]);
     std::fs::rename(t.dir.join("d"), t.dir.join("d2")).unwrap();
-    assert_eq!(inodes(&t.s.changed(&t.mac_path("d2"), 0x800 | 0x20000)), [(d, 0)]);
+    assert_eq!(inodes(&t.s.changed_at(&t.mac_path("d2"), 0x800 | 0x20000)), [(d, 0)]);
     std::fs::rename(t.dir.join("e"), t.dir.join(".e")).unwrap();
-    assert_eq!(inodes(&t.s.changed(&t.mac_path(".e"), 0x800 | 0x20000)), [(e, 0)]);
+    assert_eq!(inodes(&t.s.changed_at(&t.mac_path(".e"), 0x800 | 0x20000)), [(e, 0)]);
     // Nothing of one it doesn't know.
     std::fs::rename(t.dir.join("u"), t.dir.join(".u")).unwrap();
-    assert!(t.s.changed(&t.mac_path(".u"), 0x800 | 0x20000).is_empty());
+    assert!(t.s.changed_at(&t.mac_path(".u"), 0x800 | 0x20000).is_empty());
   }
 
   #[test]
@@ -3252,7 +3357,7 @@ mod tests {
       |x: &[u8]| abi::read::<abi::OutHeader>(x).map(|h| (h.error, h.len as usize, h.unique));
 
     // Contents changed: the file's node, its pages too.
-    let n = t.s.changed(&path("f"), 0x1000);
+    let n = t.s.changed_at(&path("f"), 0x1000);
     assert_eq!(n.len(), 1);
     assert_eq!(code(&n[0]), Some((abi::NOTIFY_INVAL_INODE, 16 + 24, 0)));
     let x: abi::NotifyInvalInodeOut = abi::read(&n[0][16..]).unwrap();
@@ -3260,29 +3365,29 @@ mod tests {
 
     // A name made in a directory the guest knows; one in a directory it doesn't, nothing.
     std::fs::write(t.dir.join("g"), b"").unwrap();
-    let n = t.s.changed(&path("g"), 0x100);
+    let n = t.s.changed_at(&path("g"), 0x100);
     assert_eq!(code(&n[0]).unwrap().0, abi::NOTIFY_INVAL_ENTRY);
     let x: abi::NotifyInvalEntryOut = abi::read(&n[0][16..]).unwrap();
     assert_eq!((x.parent, x.namelen, &n[0][32..]), (abi::ROOT_ID, 1, &b"g\0"[..]));
 
     // Its contents changed, not looked up yet: only inotify hears; made and written, both.
-    let n = t.s.changed(&path("g"), 0x1000);
+    let n = t.s.changed_at(&path("g"), 0x1000);
     let x: abi::NotifyInvalEntryOut = abi::read(&n[0][16..]).unwrap();
     assert_eq!((n.len(), x.flags), (1, abi::INVAL_MODIFIED));
-    assert_eq!(t.s.changed(&path("g"), 0x1100).len(), 2);
+    assert_eq!(t.s.changed_at(&path("g"), 0x1100).len(), 2);
     t.lookup(abi::ROOT_ID, "g").unwrap();
-    let n = t.s.changed(&path("g"), 0x1100);
+    let n = t.s.changed_at(&path("g"), 0x1100);
     assert_eq!((n.len(), code(&n[0]).unwrap().0), (1, abi::NOTIFY_INVAL_INODE));
-    assert_eq!(t.s.changed(&path("g"), 0x800).len(), 2);
+    assert_eq!(t.s.changed_at(&path("g"), 0x800).len(), 2);
     std::fs::create_dir(t.dir.join("d")).unwrap();
     std::fs::write(t.dir.join("d/h"), b"").unwrap();
-    assert!(t.s.changed(&path("d/h"), 0x100).is_empty());
+    assert!(t.s.changed_at(&path("d/h"), 0x100).is_empty());
 
     // A name removed; events lost.
     std::fs::remove_file(t.dir.join("f")).unwrap();
-    let n = t.s.changed(&path("f"), 0x200);
+    let n = t.s.changed_at(&path("f"), 0x200);
     assert_eq!(code(&n[0]).unwrap().0, abi::NOTIFY_DELETE);
-    assert_eq!(code(&t.s.changed(&path("f"), 0x1)[0]).unwrap(), (abi::NOTIFY_INC_EPOCH, 16, 0));
+    assert_eq!(code(&t.s.changed_at(&path("f"), 0x1)[0]).unwrap(), (abi::NOTIFY_INC_EPOCH, 16, 0));
   }
 
   /// A name, there or missing, is cached only in a spelling the Mac's notes of it reach, either
@@ -3315,10 +3420,10 @@ mod tests {
     };
 
     std::fs::write(t.dir.join("e\u{301}"), b"").unwrap();
-    let n = t.s.changed(&path, 0x100);
+    let n = t.s.changed_at(&path, 0x100);
     assert_eq!(names(&n, abi::NOTIFY_INVAL_ENTRY, 32), ["e\u{301}", "\u{e9}"]);
     std::fs::remove_file(t.dir.join("e\u{301}")).unwrap();
-    let n = t.s.changed(&path, 0x200);
+    let n = t.s.changed_at(&path, 0x200);
     assert_eq!(names(&n, abi::NOTIFY_DELETE, 40), ["e\u{301}", "\u{e9}"]);
   }
 
@@ -3373,10 +3478,10 @@ mod tests {
     assert_eq!(t.list(code), ["new"]);
 
     // The Mac's changes to what is hidden are not the guest's to hear of.
-    assert!(t.s.changed(&t.mac_path(".zshrc"), 0x1000).is_empty());
-    assert!(t.s.changed(&t.mac_path(".ssh/id_ed25519"), 0x100).is_empty());
-    assert!(t.s.changed(&t.mac_path("Library/Keychains"), 0x100).is_empty());
-    assert!(!t.s.changed(&t.mac_path("b"), 0x100).is_empty());
+    assert!(t.s.changed_at(&t.mac_path(".zshrc"), 0x1000).is_empty());
+    assert!(t.s.changed_at(&t.mac_path(".ssh/id_ed25519"), 0x100).is_empty());
+    assert!(t.s.changed_at(&t.mac_path("Library/Keychains"), 0x100).is_empty());
+    assert!(!t.s.changed_at(&t.mac_path("b"), 0x100).is_empty());
   }
 
   #[test]
@@ -3859,7 +3964,7 @@ mod tests {
 
     // A lookup in it would still find it by the descriptor kept, until FSEvents tells.
     let path = t.dir.canonicalize().unwrap().join("d");
-    t.s.changed(path.as_os_str().as_bytes(), 0x800 | 0x20000); // renamed, a directory
+    t.s.changed_at(path.as_os_str().as_bytes(), 0x800 | 0x20000); // renamed, a directory
     let m = abi::MkdirIn { mode: 0o755, umask: 0 };
     assert_eq!(t.call(abi::MKDIR, d, &cat(&[abi::bytes(&m), &z("e")]), 256).0, -ESTALE);
     assert!(!out.join("d/e").exists());
@@ -4002,11 +4107,11 @@ mod tests {
     };
 
     std::fs::hard_link(t.dir.join("f"), t.dir.join("g")).unwrap();
-    assert_eq!(entries(&t.s.changed(&path("g"), 0x100)), [0]);
+    assert_eq!(entries(&t.s.changed_at(&path("g"), 0x100)), [0]);
     std::fs::create_dir(t.dir.join("d")).unwrap();
-    assert_eq!(entries(&t.s.changed(&path("d"), 0x100 | 0x20000)), [abi::INVAL_DIR]);
+    assert_eq!(entries(&t.s.changed_at(&path("d"), 0x100 | 0x20000)), [abi::INVAL_DIR]);
     std::fs::remove_dir(t.dir.join("d")).unwrap();
-    let n = t.s.changed(&path("d"), 0x200 | 0x20000);
+    let n = t.s.changed_at(&path("d"), 0x200 | 0x20000);
     assert_eq!(abi::read::<abi::NotifyDeleteOut>(&n[0][16..]).unwrap().padding, abi::INVAL_DIR);
   }
 
@@ -4092,15 +4197,15 @@ mod tests {
 
     std::fs::write(t.dir.join("h"), b"").unwrap();
     t.lookup(abi::ROOT_ID, "h").unwrap();
-    assert_eq!(entries(&t.s.changed(&path("h"), 0x100)), 1);
-    assert_eq!(entries(&t.s.changed(&path("h"), 0x1100)), 0);
+    assert_eq!(entries(&t.s.changed_at(&path("h"), 0x100)), 1);
+    assert_eq!(entries(&t.s.changed_at(&path("h"), 0x1100)), 0);
 
     let c = abi::CreateIn { flags: 0o102, mode: 0o100644, ..Default::default() }; // O_CREAT|O_RDWR
     assert_eq!(t.call(abi::CREATE, abi::ROOT_ID, &cat(&[abi::bytes(&c), &z("g")]), 256).0, 0);
-    assert_eq!(entries(&t.s.changed(&path("g"), 0x100)), 0);
+    assert_eq!(entries(&t.s.changed_at(&path("g"), 0x100)), 0);
     let m = abi::MkdirIn { mode: 0o755, umask: 0 };
     assert_eq!(t.call(abi::MKDIR, abi::ROOT_ID, &cat(&[abi::bytes(&m), &z("d")]), 256).0, 0);
-    assert_eq!(entries(&t.s.changed(&path("d"), 0x100 | 0x20000)), 0);
+    assert_eq!(entries(&t.s.changed_at(&path("d"), 0x100 | 0x20000)), 0);
     assert_eq!(t.call(abi::SYNCFS, abi::ROOT_ID, &[0; 8], 0).0, 0);
   }
 
@@ -4153,7 +4258,7 @@ mod tests {
     let mode = |m| std::fs::Permissions::from_mode(m);
     std::fs::set_permissions(t.dir.join("p"), mode(0o000)).unwrap();
     let path = t.dir.canonicalize().unwrap().join("p").into_os_string().into_vec();
-    t.s.changed(&path, 0x400 | 0x20000);
+    t.s.changed_at(&path, 0x400 | 0x20000);
     let e = t.call(abi::MKDIR, c, &cat(&[abi::bytes(&mk), &z("b")]), 256).0;
     std::fs::set_permissions(t.dir.join("p"), mode(0o755)).unwrap();
     assert_eq!(e, -EACCES);
@@ -4201,7 +4306,7 @@ mod tests {
     }
 
     let path = t.dir.canonicalize().unwrap().join("f00").into_os_string().into_vec();
-    t.s.changed(&path, 0x1000);
+    t.s.changed_at(&path, 0x1000);
     let next = read(&mut t, first.last().unwrap().0);
     assert!(!next.is_empty() && next.iter().all(|x| x.1 == 0));
 
@@ -4256,7 +4361,7 @@ mod tests {
 
     // Moved to a hidden name on the Mac, with a file made there since.
     std::fs::rename(t.dir.join("visible"), t.dir.join(".hidden")).unwrap();
-    t.s.changed(&t.mac_path("visible"), 0x800 | 0x20000);
+    t.s.changed_at(&t.mac_path("visible"), 0x800 | 0x20000);
     std::fs::write(t.dir.join(".hidden/new"), b"secret").unwrap();
     assert_eq!(t.lookup(d, "new").unwrap_err(), ESTALE);
     assert_eq!(t.make(d, "made"), [-ESTALE; 4]);
@@ -4317,7 +4422,7 @@ mod tests {
 
     // Moved there on the Mac: nothing is made in it or changed, by any request.
     std::fs::rename(t.dir.join("rw/d"), t.dir.join("ro/d")).unwrap();
-    t.s.changed(&t.mac_path("rw/d"), 0x800 | 0x20000);
+    t.s.changed_at(&t.mac_path("rw/d"), 0x800 | 0x20000);
     assert_eq!(t.make(d, "new"), [-EROFS; 4]);
     assert!(!t.dir.join("ro/d/new").exists());
     let sa = abi::SetattrIn { valid: abi::FATTR_MODE, mode: 0o700, ..Default::default() };
@@ -4369,12 +4474,12 @@ mod tests {
     let opened = [(f, t.open(f, 2).unwrap()), (g, t.open(g, 2).unwrap())];
 
     std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
-    t.s.changed(&t.mac_path("rw/f"), 0x800);
-    t.s.changed(&t.mac_path("ro/f"), 0x800);
+    t.s.changed_at(&t.mac_path("rw/f"), 0x800);
+    t.s.changed_at(&t.mac_path("ro/f"), 0x800);
 
     std::fs::rename(t.dir.join("rw/d"), t.dir.join("ro/d")).unwrap();
-    t.s.changed(&t.mac_path("rw/d"), 0x800 | 0x20000);
-    t.s.changed(&t.mac_path("ro/d"), 0x800 | 0x20000);
+    t.s.changed_at(&t.mac_path("rw/d"), 0x800 | 0x20000);
+    t.s.changed_at(&t.mac_path("ro/d"), 0x800 | 0x20000);
 
     for (node, fh) in opened {
       let w = abi::WriteIn { fh, size: 1, ..Default::default() };
@@ -4404,8 +4509,8 @@ mod tests {
     let before = t.s.moves.load(Ordering::SeqCst);
 
     std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
-    t.s.changed(&t.mac_path("rw/f"), 0x800);
-    t.s.changed(&t.mac_path("ro/f"), 0x800);
+    t.s.changed_at(&t.mac_path("rw/f"), 0x800);
+    t.s.changed_at(&t.mac_path("ro/f"), 0x800);
 
     // Before the class is found again, and after.
     let w = abi::WriteIn { fh, size: 1, ..Default::default() };
@@ -4449,8 +4554,8 @@ mod tests {
     assert_eq!(t.call(abi::READ, f, abi::bytes(&rd), 64), (0, b"secret".to_vec()));
 
     std::fs::rename(t.dir.join("visible/f"), t.dir.join(".f")).unwrap();
-    t.s.changed(&t.mac_path("visible/f"), 0x800);
-    t.s.changed(&t.mac_path(".f"), 0x800);
+    t.s.changed_at(&t.mac_path("visible/f"), 0x800);
+    t.s.changed_at(&t.mac_path(".f"), 0x800);
     std::fs::write(t.dir.join(".f"), b"new secret").unwrap();
 
     assert_eq!(t.call(abi::READ, f, abi::bytes(&rd), 64).0, -ESTALE);
@@ -4484,8 +4589,8 @@ mod tests {
     std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
     std::fs::write(t.dir.join("rw/f"), b"new").unwrap();
     let again = t.open(f, 2).unwrap();
-    t.s.changed(&t.mac_path("rw/f"), 0x800);
-    t.s.changed(&t.mac_path("ro/f"), 0x800);
+    t.s.changed_at(&t.mac_path("rw/f"), 0x800);
+    t.s.changed_at(&t.mac_path("ro/f"), 0x800);
 
     for (fh, want) in [(moved, -EROFS), (again, 0)] {
       let w = abi::WriteIn { fh, size: 1, ..Default::default() };
@@ -4511,8 +4616,8 @@ mod tests {
 
     std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
     std::fs::write(t.dir.join("rw/f"), b"new").unwrap();
-    t.s.changed(&t.mac_path("rw/f"), 0x800);
-    t.s.changed(&t.mac_path("ro/f"), 0x800);
+    t.s.changed_at(&t.mac_path("rw/f"), 0x800);
+    t.s.changed_at(&t.mac_path("ro/f"), 0x800);
     assert!(getattr(&mut t, f).is_ok());
     let fh = t.s.add_handle(f, fd).unwrap();
 
@@ -4538,13 +4643,13 @@ mod tests {
 
     std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
     std::fs::write(t.dir.join("rw/f"), b"new").unwrap();
-    t.s.changed(&t.mac_path("rw/f"), 0x800);
-    t.s.changed(&t.mac_path("ro/f"), 0x800);
+    t.s.changed_at(&t.mac_path("rw/f"), 0x800);
+    t.s.changed_at(&t.mac_path("ro/f"), 0x800);
     assert_eq!(t.call(abi::WRITE, f, &args, 16).0, -EROFS);
 
     let out = t.dir.with_extension("out");
     std::fs::rename(t.dir.join("ro/f"), &out).unwrap();
-    t.s.changed(&t.mac_path("ro/f"), 0x800);
+    t.s.changed_at(&t.mac_path("ro/f"), 0x800);
     assert!(getattr(&mut t, f).is_ok());
     assert_eq!(t.call(abi::WRITE, f, &args, 16).0, -EROFS);
     assert_eq!(std::fs::read(&out).unwrap(), b"secret");
@@ -4601,8 +4706,8 @@ mod tests {
 
     std::fs::rename(t.dir.join("rw/f"), t.dir.join("ro/f")).unwrap();
     let root = t.s.root().to_bytes().to_vec();
-    t.s.changed(&[&root[..], b"/rw/f"].concat(), 0x800);
-    t.s.changed(&[&root[..], b"/ro/f"].concat(), 0x800);
+    t.s.changed_at(&[&root[..], b"/rw/f"].concat(), 0x800);
+    t.s.changed_at(&[&root[..], b"/ro/f"].concat(), 0x800);
     let w = abi::WriteIn { fh, size: 1, ..Default::default() };
     assert_eq!(t.call(abi::WRITE, f, &cat(&[abi::bytes(&w), b"x"]), 16).0, -EROFS);
     assert_eq!(std::fs::read(t.dir.join("ro/f")).unwrap(), b"secret");
@@ -4627,8 +4732,8 @@ mod tests {
 
       std::fs::rename(t.dir.join("rw/f"), t.dir.join(to)).unwrap();
       std::fs::write(t.dir.join("rw/f"), b"new").unwrap();
-      t.s.changed(&t.mac_path("rw/f"), 0x800);
-      t.s.changed(&t.mac_path(to), 0x800);
+      t.s.changed_at(&t.mac_path("rw/f"), 0x800);
+      t.s.changed_at(&t.mac_path(to), 0x800);
       match how {
         "getattr" => drop(getattr(&mut t, f)),
         _ => drop(t.open(f, 0)),
@@ -4661,8 +4766,8 @@ mod tests {
 
     std::fs::write(t.dir.join("f.tmp"), b"new").unwrap();
     std::fs::rename(t.dir.join("f.tmp"), t.dir.join("f")).unwrap();
-    t.s.changed(&t.mac_path("f.tmp"), 0x800);
-    t.s.changed(&t.mac_path("f"), 0x800);
+    t.s.changed_at(&t.mac_path("f.tmp"), 0x800);
+    t.s.changed_at(&t.mac_path("f"), 0x800);
 
     let sa = abi::SetattrIn { valid: abi::FATTR_MODE, mode: 0o600, ..Default::default() };
     assert_eq!(t.call(abi::SETATTR, f, abi::bytes(&sa), 256).0, 0);
@@ -4685,8 +4790,8 @@ mod tests {
     let fh = open_fh(&mut t, abi::OPENDIR, d, 0).unwrap();
 
     std::fs::rename(t.dir.join("visible"), t.dir.join(".hidden")).unwrap();
-    t.s.changed(&t.mac_path("visible"), 0x800 | 0x20000);
-    t.s.changed(&t.mac_path(".hidden"), 0x800 | 0x20000);
+    t.s.changed_at(&t.mac_path("visible"), 0x800 | 0x20000);
+    t.s.changed_at(&t.mac_path(".hidden"), 0x800 | 0x20000);
     let sa = abi::SetattrIn { valid: abi::FATTR_MODE, mode: 0o700, ..Default::default() };
     assert_eq!(t.call(abi::SETATTR, d, abi::bytes(&sa), 256).0, -ESTALE);
     let sa = abi::SetattrIn { valid: abi::FATTR_FH | abi::FATTR_MODE, fh, mode: 0o700, ..sa };
@@ -4781,6 +4886,115 @@ mod tests {
     x.map(|x| abi::read::<abi::NotifyInvalInodeOut>(&x[16..]).unwrap().ino).collect()
   }
 
+  /// The notes as text: `inode N`, `entry P name`, `delete P name`, `move P name P name N`, with
+  /// ` dir`, ` modified` or ` quiet` for their flags.
+  fn notes(notes: &[Vec<u8>]) -> Vec<String> {
+    notes.iter().map(|x| note_text(x)).collect()
+  }
+
+  fn note_text(x: &[u8]) -> String {
+    let b = &x[16..];
+    let text = |at: usize, len: u32| String::from_utf8_lossy(&b[at..][..len as usize]).to_string();
+    match abi::read::<abi::OutHeader>(x).unwrap().error {
+      abi::NOTIFY_INVAL_INODE => {
+        format!("inode {}", abi::read::<abi::NotifyInvalInodeOut>(b).unwrap().ino)
+      }
+      abi::NOTIFY_INVAL_ENTRY => {
+        let o: abi::NotifyInvalEntryOut = abi::read(b).unwrap();
+        format!("entry {} {}{}", o.parent, text(16, o.namelen), flagged(o.flags))
+      }
+      abi::NOTIFY_DELETE => {
+        let o: abi::NotifyDeleteOut = abi::read(b).unwrap();
+        format!("delete {} {}{}", o.parent, text(24, o.namelen), flagged(o.padding))
+      }
+      abi::NOTIFY_MOVE => move_text(b),
+      x => format!("code {x}"),
+    }
+  }
+
+  fn move_text(b: &[u8]) -> String {
+    let o: abi::NotifyMoveOut = abi::read(b).unwrap();
+    let (old, new) = (o.old_namelen as usize, o.new_namelen as usize);
+    assert_eq!(b.len(), 42 + old + new);
+
+    let (old, new) = (&b[40..][..old], &b[41 + old..][..new]);
+    let (old, new) = (String::from_utf8_lossy(old), String::from_utf8_lossy(new));
+    let (p, q, c) = (o.old_parent, o.new_parent, o.child);
+    format!("move {p} {old} {q} {new} {c}{}", flagged(o.flags))
+  }
+
+  fn flagged(f: u32) -> String {
+    let all = [(abi::INVAL_DIR, " dir"), (abi::INVAL_MODIFIED, " modified")];
+    let all = all.into_iter().chain([(abi::INVAL_QUIET, " quiet")]);
+    all.filter(|x| f & x.0 != 0).map(|x| x.1).collect()
+  }
+
+  /// The file's number on the Mac.
+  fn ino(t: &T, name: &str) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+
+    std::fs::symlink_metadata(t.dir.join(name)).unwrap().ino()
+  }
+
+  /// FSEvents' event at `name`, with the file's number.
+  fn event(t: &T, name: &str, flags: u32, file: u64) -> Event {
+    Event { path: t.mac_path(name), flags, file: Some(file) }
+  }
+
+  /// A rename on the Mac, FSEvents' two events of one file, is one move, for inotify's
+  /// IN_MOVED_FROM and IN_MOVED_TO (compat.py's F5): a save, a folder's, in another case or
+  /// normalization. One to or from a hidden name is told alone, never by that name.
+  #[test]
+  fn mac_renames_are_moves() {
+    let mut rules = Rules::new(false);
+    rules.home(Path::new(""));
+    let mut t = T::with("moves", &["a", "b.tmp", "f/"], rules);
+    let root = abi::ROOT_ID;
+
+    // An editor's save: b.tmp onto a.
+    let tmp = ino(&t, "b.tmp");
+    std::fs::rename(t.dir.join("b.tmp"), t.dir.join("a")).unwrap();
+    let saved = [event(&t, "b.tmp", 0x1900, tmp), event(&t, "a", 0x800, tmp)];
+    assert_eq!(notes(&t.s.changed(&saved)), [format!("move {root} b.tmp {root} a 0")]);
+
+    // A file the guest knows, and a folder.
+    let node = t.lookup(root, "a").unwrap().nodeid;
+    std::fs::rename(t.dir.join("a"), t.dir.join("c")).unwrap();
+    let n = t.s.changed(&[event(&t, "a", 0x800, tmp), event(&t, "c", 0x800, tmp)]);
+    assert_eq!(notes(&n), [format!("inode {node}"), format!("move {root} a {root} c {node}")]);
+    let f = ino(&t, "f");
+    std::fs::rename(t.dir.join("f"), t.dir.join("g")).unwrap();
+    let n = t.s.changed(&[event(&t, "f", 0x20900, f), event(&t, "g", 0x20800, f)]);
+    assert_eq!(notes(&n), [format!("move {root} f {root} g 0 dir")]);
+
+    // In another case, and to a name in either normalization.
+    std::fs::rename(t.dir.join("c"), t.dir.join("C")).unwrap();
+    let n = notes(&t.s.changed(&[event(&t, "c", 0x800, tmp), event(&t, "C", 0x800, tmp)]));
+    assert_eq!(n.last().unwrap(), &format!("move {root} c {root} C {node}"));
+    assert!(n[..n.len() - 1].iter().all(|x| x == &format!("inode {node}")), "{n:?}");
+    std::fs::rename(t.dir.join("C"), t.dir.join("\u{e9}")).unwrap();
+    let n = notes(&t.s.changed(&[event(&t, "C", 0x800, tmp), event(&t, "\u{e9}", 0x800, tmp)]));
+    assert!(n.contains(&format!("entry {root} e\u{301} quiet")), "{n:?}");
+    assert_eq!(n.last().unwrap(), &format!("move {root} C {root} \u{e9} {node}"));
+
+    // To a hidden name and back: never by it.
+    std::fs::rename(t.dir.join("\u{e9}"), t.dir.join(".x")).unwrap();
+    let n = t.s.changed(&[event(&t, "\u{e9}", 0x800, tmp), event(&t, ".x", 0x800, tmp)]);
+    assert_eq!(notes(&n), [format!("delete {root} \u{e9}"), format!("delete {root} e\u{301}")]);
+    std::fs::rename(t.dir.join(".x"), t.dir.join("d")).unwrap();
+    let n = t.s.changed(&[event(&t, ".x", 0x800, tmp), event(&t, "d", 0x800, tmp)]);
+    assert_eq!(notes(&n), [format!("inode {node}"), format!("entry {root} d")]);
+
+    // Two files' events, and a rename whose other half is in another batch: each alone.
+    std::fs::write(t.dir.join("e"), b"").unwrap();
+    let e = ino(&t, "e");
+    let n = t.s.changed(&[event(&t, "d", 0x800, tmp), event(&t, "e", 0x800, e)]);
+    assert_eq!(
+      notes(&n),
+      [format!("inode {node}"), format!("entry {root} d"), format!("entry {root} e")]
+    );
+  }
+
   /// What a container does in a shared folder (compat.py's F17): lists, reads, writes, makes,
   /// renames and removes, and sees the Mac's edits.
   fn works(t: &mut T) {
@@ -4839,7 +5053,7 @@ mod tests {
 
     // The Mac's edit drops what the guest cached of the file.
     std::fs::write(t.dir.join("a.txt"), b"hello again").unwrap();
-    assert_eq!(dropped(&t.s.changed(&t.mac_path("a.txt"), 0x1000)), [a.nodeid]);
+    assert_eq!(dropped(&t.s.changed_at(&t.mac_path("a.txt"), 0x1000)), [a.nodeid]);
     assert_eq!(read(t, a.nodeid).unwrap(), b"hello again");
 
     for name in ["moved.txt", "f"] {
@@ -4958,14 +5172,14 @@ mod tests {
 
     // FSEvents may spell the name otherwise than it is stored.
     std::fs::write(t.dir.join("m2"), b"edited").unwrap();
-    assert_eq!(dropped(&t.s.changed(&t.mac_path("M2"), 0x1000)), [m2]);
+    assert_eq!(dropped(&t.s.changed_at(&t.mac_path("M2"), 0x1000)), [m2]);
 
     // Saved over on the Mac, as an editor does, or written again, which numbers it anew on
     // exFAT: the same node, its cache dropped. A folder there now is another node.
     let old = std::fs::metadata(t.dir.join("c")).map(|x| x.ino()).unwrap();
     std::fs::write(t.dir.join("c.tmp"), b"v2").unwrap();
     std::fs::rename(t.dir.join("c.tmp"), t.dir.join("c")).unwrap();
-    assert_eq!(dropped(&t.s.changed(&t.mac_path("c"), 0x800)), [c]);
+    assert_eq!(dropped(&t.s.changed_at(&t.mac_path("c"), 0x800)), [c]);
     assert_eq!(read(&mut t, c).unwrap(), b"v2");
     assert_eq!(t.lookup(abi::ROOT_ID, "c").unwrap().nodeid, c);
     let ino = std::fs::metadata(t.dir.join("c")).map(|x| x.ino()).unwrap();
@@ -4985,7 +5199,7 @@ mod tests {
     n.keys.insert((st.dev, st.ino), c);
     n.ids.get_mut(&c).unwrap().place.class = Class::Ro;
     drop(n);
-    assert!(dropped(&t.s.changed(&t.mac_path("n"), 0x1000)).is_empty());
+    assert!(dropped(&t.s.changed_at(&t.mac_path("n"), 0x1000)).is_empty());
     assert!(!t.s.known_read_only(&st));
     std::fs::remove_file(t.dir.join("c")).unwrap();
     std::fs::create_dir(t.dir.join("c")).unwrap();
@@ -4995,7 +5209,7 @@ mod tests {
     // Removed on the Mac: the node's path goes as FSEvents tells, so a file made there later is
     // another node. The guest hears of it by its own spelling too, as `rm M2` is told as `M2`.
     std::fs::remove_file(t.dir.join("m2")).unwrap();
-    let n = t.s.changed(&t.mac_path("M2"), 0x200);
+    let n = t.s.changed_at(&t.mac_path("M2"), 0x200);
     assert_eq!(n.iter().map(|x| &x[40..x.len() - 1]).collect::<Vec<_>>(), [b"M2", b"m2"]);
     assert!(!t.s.nodes.lock().unwrap().paths.contains_key(&m2));
     std::fs::write(t.dir.join("m2"), b"").unwrap();
@@ -5199,7 +5413,7 @@ mod tests {
     let has_path = |t: &T, id| t.s.nodes.lock().unwrap().paths.contains_key(&id);
     let m2 = t.lookup(abi::ROOT_ID, "m2").unwrap().nodeid;
     std::fs::remove_file(t.dir.join("M2")).unwrap();
-    t.s.changed(&t.mac_path("M2"), 0x200);
+    t.s.changed_at(&t.mac_path("M2"), 0x200);
     assert!(!has_path(&t, m2));
 
     // Kept decomposed, removed by the composed name, as FAT and APFS take it (exFAT finds the
@@ -5207,14 +5421,14 @@ mod tests {
     std::fs::write(t.dir.join("e\u{301}"), b"").unwrap();
     let e = t.lookup(abi::ROOT_ID, "e\u{301}").unwrap().nodeid;
     std::fs::remove_file(t.dir.join("e\u{301}")).unwrap();
-    t.s.changed(&t.mac_path("\u{e9}"), 0x200);
+    t.s.changed_at(&t.mac_path("\u{e9}"), 0x200);
     assert!(!has_path(&t, e));
 
     let d = t.lookup(abi::ROOT_ID, "d").unwrap().nodeid;
     let x = t.lookup(d, "x").unwrap().nodeid;
     std::fs::rename(t.dir.join("d"), t.dir.join("D")).unwrap();
-    t.s.changed(&t.mac_path("d"), 0x800 | 0x20000);
-    t.s.changed(&t.mac_path("D"), 0x800 | 0x20000);
+    t.s.changed_at(&t.mac_path("d"), 0x800 | 0x20000);
+    t.s.changed_at(&t.mac_path("D"), 0x800 | 0x20000);
     assert_eq!(t.lookup(abi::ROOT_ID, "D").unwrap().nodeid, d);
     assert_eq!(t.lookup(abi::ROOT_ID, "d").unwrap().entry_valid, 0);
     assert_eq!(t.lookup(d, "x").unwrap().nodeid, x);
