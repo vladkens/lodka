@@ -87,8 +87,7 @@ pub fn serve() -> io::Result<()> {
   let home = share::home()?;
   let shares = share::devices(&s.shares, &home)?;
   fs::write(dirs::shares_file(), share::describe(&s.shares, &home).join("\n") + "\n")?;
-  let folders = shares.iter().flat_map(|x| std::iter::once(&x.root).chain(&x.inner));
-  let folders: String = folders.map(|x| format!("{}\0", x.path.display())).collect();
+  let folders: String = folders(&shares).map(|x| format!("{}\0", x.path.display())).collect();
   fs::write(dirs::folders_file(), folders)?;
   if !shares.is_empty() {
     cmdline += &format!(" {}", share::cmdline(&shares));
@@ -107,10 +106,20 @@ pub fn serve() -> io::Result<()> {
 
   // Last: the one word the shares may leave no room for.
   let sock = dirs::docker_sock();
-  match sock.to_str().map(lodka_proto::sock_arg) {
-    Some(x) if cmdline.len() + 1 + x.len() <= CMDLINE_MAX => cmdline += &format!(" {x}"),
-    _ => eprintln!("lodka: {}: not in the VM, its path is too long", sock.display()),
-  }
+  let sock = match sock.to_str().map(lodka_proto::sock_arg) {
+    _ if holds_a_share(&shares, &sock) => {
+      eprintln!("lodka: {}: not in the VM, its folder is shared", sock.display());
+      None
+    }
+    Some(x) if cmdline.len() + 1 + x.len() <= CMDLINE_MAX => {
+      cmdline += &format!(" {x}");
+      Some(sock)
+    }
+    _ => {
+      eprintln!("lodka: {}: not in the VM, its path is too long", sock.display());
+      None
+    }
+  };
 
   let memory = s.memory as u64 * GIB;
   let cfg = Config {
@@ -155,7 +164,7 @@ pub fn serve() -> io::Result<()> {
   // The Mac folders shared, each at its own path, so `docker run -v "$PWD:/app"` works from them.
   for (i, x) in shares.iter().enumerate() {
     let tag = lodka_proto::share_tag(i);
-    m.add(Box::new(Fs::new(&tag, &x.root.path, rules(x, &home, &sock), queues)?));
+    m.add(Box::new(Fs::new(&tag, &x.root.path, rules(x, &home, sock.as_deref()), queues)?));
   }
 
   if let Some(x) = rosetta {
@@ -196,9 +205,10 @@ pub fn serve() -> io::Result<()> {
 /// link to its own there (containers mount the path DOCKER_HOST names): only its name shows,
 /// read-only, and the folders on the way, hidden ones too, are walked through, with each link
 /// the guest follows on the way.
-fn rules(dev: &share::Device, home: &Path, sock: &Path) -> Rules {
+fn rules(dev: &share::Device, home: &Path, sock: Option<&Path>) -> Rules {
   let mut r = dev.rules(home);
-  for (x, shown) in lodka_proto::walk(sock, |x| fs::read_link(x).ok()) {
+  let walk = sock.map(|x| lodka_proto::walk(x, |x| fs::read_link(x).ok()));
+  for (x, shown) in walk.unwrap_or_default() {
     match x.strip_prefix(&dev.root.path) {
       Ok(rel) if shown => r.add(rel, true),
       Ok(rel) => r.way(rel),
@@ -207,6 +217,20 @@ fn rules(dev: &share::Device, home: &Path, sock: &Path) -> Rules {
   }
 
   r
+}
+
+/// Whether the folder Docker's socket is in, as its links lead, is a shared folder or holds one,
+/// which a tmpfs over it in the guest would hide; the guest can't tell, as a folder shared inside
+/// another is a rule of its device.
+fn holds_a_share(shares: &[share::Device], sock: &Path) -> bool {
+  let end = lodka_proto::walk(sock, |x| fs::read_link(x).ok()).pop();
+  let Some(dir) = end.as_ref().and_then(|x| x.0.parent()) else { return false };
+  folders(shares).any(|x| x.path.starts_with(dir))
+}
+
+/// Each shared folder: the devices' and those inside them.
+fn folders(shares: &[share::Device]) -> impl Iterator<Item = &share::Folder> {
+  shares.iter().flat_map(|x| std::iter::once(&x.root).chain(&x.inner))
 }
 
 /// The Mac's time zone, its IANA name, from where /etc/localtime links to among the zone files:
@@ -518,6 +542,26 @@ mod tests {
   use crate::share::{Device, Folder};
 
   #[test]
+  fn the_socket_keeps_off_a_shared_folder() {
+    let home = Path::new("/Users/me");
+    let sock = Path::new("/Users/me/.local/state/lodka/docker.sock");
+    let dev = |root: &str, inner: &[&str]| Device {
+      root: Folder { path: home.join(root), ro: false },
+      inner: inner.iter().map(|x| Folder { path: home.join(x), ro: false }).collect(),
+    };
+    for x in [".local/state/lodka", ".local/state/lodka/x"] {
+      assert!(holds_a_share(&[dev("", &[x])], sock), "{x}");
+      assert!(holds_a_share(&[dev("", &[]), dev(x, &[])], sock), "{x}");
+    }
+
+    for x in [".local/state", ".local/state/lodka2", "Code"] {
+      assert!(!holds_a_share(&[dev("", &[x])], sock), "{x}");
+    }
+
+    assert!(!holds_a_share(&[dev("", &[])], sock));
+  }
+
+  #[test]
   fn a_second_signal_waits_for_the_first() {
     assert_eq!(step(false, || true), Step::Asked);
     assert_eq!(step(false, || false), Step::Stop);
@@ -528,7 +572,7 @@ mod tests {
   fn the_socket_shows_in_a_shared_home() {
     let home = Path::new("/Users/me");
     let dev = Device { root: Folder { path: home.into(), ro: false }, inner: vec![] };
-    let r = rules(&dev, home, Path::new("/Users/me/.local/state/lodka/docker.sock"));
+    let r = rules(&dev, home, Some(Path::new("/Users/me/.local/state/lodka/docker.sock")));
     let class = |x: &str| r.path(x.as_bytes()).class;
     for x in [".local", ".local/state", ".local/state/lodka"] {
       assert_eq!(class(x), Class::Traverse, "{x}");
@@ -543,7 +587,7 @@ mod tests {
 
     // Elsewhere: the share as it was.
     for x in ["/private/tmp/x/lodka/docker.sock", "/Users/me2/.local/lodka/docker.sock"] {
-      assert_eq!(rules(&dev, home, Path::new(x)).path(b".local").class, Class::Hidden, "{x}");
+      assert_eq!(rules(&dev, home, Some(Path::new(x))).path(b".local").class, Class::Hidden, "{x}");
     }
   }
 
@@ -557,7 +601,7 @@ mod tests {
     std::os::unix::fs::symlink(tmp.join(".middle"), tmp.join(".local")).unwrap();
     let home = tmp.canonicalize().unwrap();
     let dev = Device { root: Folder { path: home.clone(), ro: false }, inner: vec![] };
-    let r = rules(&dev, &home, &tmp.join(".local/state/lodka/docker.sock"));
+    let r = rules(&dev, &home, Some(&tmp.join(".local/state/lodka/docker.sock")));
     let class = |x: &str| r.path(x.as_bytes()).class;
     for x in [".local", ".middle", ".final/state/lodka/docker.sock"] {
       assert_eq!(class(x), Class::Ro, "{x}");
