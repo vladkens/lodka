@@ -440,7 +440,7 @@ mod tests {
     };
     let rosetta = format!("{}\nrosetta = true\n", OLD[2]);
     for (old, want) in [
-      // Vlad's, from 0.1's defaults: the sizes stay.
+      // 0.1's defaults on a 10-CPU Mac: the sizes stay.
       (
         v02("cpus = 10\nmemory = 8\ndisk = 64\n", "share = ~\n", &rosetta),
         "cpus = 10\nmemory = 8\ndisk = 64\n",
