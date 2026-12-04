@@ -88,17 +88,15 @@ impl Args {
 
 pub fn main() -> ! {
   let args: Vec<String> = env::args().skip(1).collect();
-  let a = match Args::parse(&args) {
-    Ok(x) => x,
+  let a = match pick(&args, state_fd()) {
+    Ok(Some(x)) => x,
+    // Docker's proxy gets the same descriptors.
+    Ok(None) => {
+      let e = Command::new(DOCKER_PROXY).args(&args).exec();
+      fail(&format!("{DOCKER_PROXY}: {e}"))
+    }
     Err(e) => fail(&format!("runs as the VM's init or as dockerd's userland proxy: {e}")),
   };
-
-  // A protocol lodka doesn't forward, or no socket from dockerd: Docker's proxy, which gets the
-  // same descriptors.
-  if a.proto != "tcp" || !a.listen_fd {
-    let e = Command::new(DOCKER_PROXY).args(&args).exec();
-    fail(&format!("{DOCKER_PROXY}: {e}"));
-  }
 
   stop_on_signals();
 
@@ -116,6 +114,21 @@ pub fn main() -> ! {
 
   ready();
   serve(&l, a.container)
+}
+
+/// Which proxy takes dockerd's flags: this one for a TCP port from dockerd's socket, else
+/// Docker's (`None`), flags of a newer dockerd too, which would fail every published port here.
+/// Run by hand (no state pipe), flags it doesn't know are an error.
+fn pick(args: &[String], from_dockerd: bool) -> Result<Option<Args>, String> {
+  match Args::parse(args) {
+    Ok(a) if a.proto == "tcp" && a.listen_fd => Ok(Some(a)),
+    Ok(_) => Ok(None),
+    Err(e) if from_dockerd => {
+      eprintln!("lodka-guest: {e}: Docker's proxy takes the port");
+      Ok(None)
+    }
+    Err(e) => Err(e),
+  }
 }
 
 /// Asks PID 1 for lodka to listen on the port: the Mac's reason when it can't. Without an
@@ -138,14 +151,19 @@ fn ask(port: u16) -> Option<String> {
 
 /// dockerd's pipe for the proxy's state, closed as it drops; none when run by hand.
 fn state() -> Option<File> {
-  // SAFETY: F_GETFD only reads the descriptor's flags.
-  if unsafe { libc::fcntl(STATE_FD, libc::F_GETFD) } < 0 {
+  if !state_fd() {
     return None;
   }
 
   // SAFETY: the pipe dockerd passes as fd 3, which nothing else here owns; taken once, by
   // `ready` or `fail`.
   Some(unsafe { File::from_raw_fd(STATE_FD) })
+}
+
+/// Whether fd 3 is open: dockerd's state pipe, when it started this.
+fn state_fd() -> bool {
+  // SAFETY: F_GETFD only reads the descriptor's flags.
+  unsafe { libc::fcntl(STATE_FD, libc::F_GETFD) >= 0 }
 }
 
 /// Tells dockerd the proxy runs: it starts the container then.
@@ -318,6 +336,21 @@ mod tests {
     ] {
       assert!(Args::parse(&args(x)).is_err(), "{x}");
     }
+  }
+
+  #[test]
+  fn picks_the_proxy() {
+    let tcp = "-proto tcp -host-ip 0.0.0.0 -host-port 80 -container-ip 172.17.0.2 \
+               -container-port 80 -use-listen-fd";
+    assert!(pick(&args(tcp), true).unwrap().is_some());
+    let udp = "-proto udp -host-ip 0.0.0.0 -host-port 53 -container-ip 172.17.0.2 \
+               -container-port 53";
+    assert_eq!(pick(&args(udp), true), Ok(None));
+
+    // A flag of a newer dockerd: Docker's proxy, made for it; by hand, an error.
+    let newer = format!("{tcp} -new-flag x");
+    assert_eq!(pick(&args(&newer), true), Ok(None));
+    assert!(pick(&args(&newer), false).is_err());
   }
 
   #[test]

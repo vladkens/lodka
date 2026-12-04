@@ -13,6 +13,8 @@ Three compat cases fail on main (`scripts/compat.py`), all from how a published 
 - The listener scan stays: it finds the ports of `--network host` containers (P12) and of what runs in the guest, and closes a port on the Mac once nothing listens on it in the guest. The proxy's ports are found by it too: dockerd's socket listens before the proxy starts. The scan is taken under the link's lock, and the proxy's request goes over the same link: a `ports` line sent after the request lists the port, so the scan can't close it behind the request. After a request the next scan is told even unchanged: a container removed before any scan saw its port left the Mac's listener open until the 10 s re-tell.
 - A port listens on the Mac on 127.0.0.1 and ::1 both or on neither: one address taken leaves the other closed, for a scanned port too, so localhost never splits between the Mac's server and the container. A Mac without IPv6 has 127.0.0.1 only, as before.
 - The proxy goes on without the Mac's answer when lodka isn't connected or doesn't answer in 5 s: the scan then forwards the port, as before. Only a refusal fails the container's start.
+- Closing a port on the Mac returns once its listener is closed: a container replaced on its port has its proxy ask for the port at once, and the old listener, still closing, failed the new container with "Address already in use" (found by review; a unit test hit it within 100 rounds).
+- Flags the proxy doesn't know go to docker-proxy when dockerd started it: a newer docker-engine with a new flag would otherwise fail every published port. Run by hand, they are an error.
 - The scan asks sock_diag(7) for listening sockets alone instead of reading /proc/net/tcp and tcp6, which list every connection too. After P11b's 20 000 requests the guest holds about 11 200 sockets in TIME_WAIT for a minute; read every second, they kept lodka-guest at 31-35 ms a second, 3.5% of a CPU, on main and the branch alike, back to 0.7% once they expired. P11b's "CPU after" printed 4-5% on main and 5-6% on the branch against its limit of 5%: the branch's share of the same minute came a little earlier, in the window P11b measures. With the LISTEN state alone the kernel doesn't walk the connections. A family that doesn't answer is skipped, as an unreadable file was.
 
 ## Tasks
@@ -22,6 +24,7 @@ Three compat cases fail on main (`scripts/compat.py`), all from how a published 
 - [x] 3. lodka-guest as dockerd's userland proxy; unit tests.
 - [x] 4. On M2: the cases with the branch; the proxy's memory; a whole compat run.
 - [x] 5. The scan from sock_diag; unit tests; on M2: P11 and P11b with main and the branch in turns.
+- [x] 6. The review's findings: a closed port's listener gone before the next bind; a newer dockerd's flags to docker-proxy; unit tests.
 
 ## Checks
 
