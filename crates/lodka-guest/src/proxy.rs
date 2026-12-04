@@ -43,9 +43,52 @@ struct Args {
   listen_fd: bool,
 }
 
+impl Args {
+  /// dockerd's flags, as Go's flag package takes them: `-name value` or `-name=value`, `--` as
+  /// well as `-`, and `-use-listen-fd` alone for true.
+  fn parse(args: &[String]) -> Result<Args, String> {
+    let (mut proto, mut listen_fd) = ("tcp".to_string(), false);
+    let (mut host_ip, mut host_port, mut ip, mut port) = (None, None, None, None);
+    let mut it = args.iter();
+    while let Some(x) = it.next() {
+      let flag = x.strip_prefix("--").or_else(|| x.strip_prefix('-'));
+      let flag = flag.ok_or_else(|| format!("unexpected {x:?}"))?;
+      let (name, value) = match flag.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (flag, None),
+      };
+
+      if name == "use-listen-fd" {
+        listen_fd = value.is_none_or(|x| x == "true");
+        continue;
+      }
+
+      let value = value.or_else(|| it.next().map(String::as_str));
+      let value = value.ok_or_else(|| format!("{x}: no value"))?;
+      let bad = || format!("{x} {value}: not valid");
+      match name {
+        "proto" => proto = value.to_string(),
+        "host-ip" => host_ip = Some(value.parse::<IpAddr>().map_err(|_| bad())?),
+        "host-port" => host_port = Some(value.parse::<u16>().map_err(|_| bad())?),
+        "container-ip" => ip = Some(value.parse::<IpAddr>().map_err(|_| bad())?),
+        "container-port" => port = Some(value.parse::<u16>().map_err(|_| bad())?),
+        _ => return Err(format!("unknown flag {x}")),
+      }
+    }
+
+    let (Some(host_ip), Some(host_port), Some(ip), Some(port)) = (host_ip, host_port, ip, port)
+    else {
+      return Err("-host-ip, -host-port, -container-ip and -container-port are needed".into());
+    };
+
+    let (host, container) = (SocketAddr::new(host_ip, host_port), SocketAddr::new(ip, port));
+    Ok(Args { proto, host, container, listen_fd })
+  }
+}
+
 pub fn main() -> ! {
   let args: Vec<String> = env::args().skip(1).collect();
-  let a = match parse(&args) {
+  let a = match Args::parse(&args) {
     Ok(x) => x,
     Err(e) => fail(&format!("runs as the VM's init or as dockerd's userland proxy: {e}")),
   };
@@ -58,6 +101,7 @@ pub fn main() -> ! {
   }
 
   stop_on_signals();
+
   // SAFETY: the socket dockerd passes as fd 4, which nothing else here owns.
   let l = TcpListener::from(unsafe { OwnedFd::from_raw_fd(LISTEN_FD) });
   if let Err(e) = l.set_nonblocking(false) {
@@ -72,47 +116,6 @@ pub fn main() -> ! {
 
   ready();
   serve(&l, a.container)
-}
-
-/// dockerd's flags, as Go's flag package takes them: `-name value` or `-name=value`, `--` as
-/// well as `-`, and `-use-listen-fd` alone for true.
-fn parse(args: &[String]) -> Result<Args, String> {
-  let (mut proto, mut listen_fd) = ("tcp".to_string(), false);
-  let (mut host_ip, mut host_port, mut ip, mut port) = (None, None, None, None);
-  let mut it = args.iter();
-  while let Some(x) = it.next() {
-    let flag = x.strip_prefix("--").or_else(|| x.strip_prefix('-'));
-    let flag = flag.ok_or_else(|| format!("unexpected {x:?}"))?;
-    let (name, value) = match flag.split_once('=') {
-      Some((name, value)) => (name, Some(value)),
-      None => (flag, None),
-    };
-
-    if name == "use-listen-fd" {
-      listen_fd = value.is_none_or(|x| x == "true");
-      continue;
-    }
-
-    let value = value.or_else(|| it.next().map(String::as_str));
-    let value = value.ok_or_else(|| format!("{x}: no value"))?;
-    let bad = || format!("{x} {value}: not valid");
-    match name {
-      "proto" => proto = value.to_string(),
-      "host-ip" => host_ip = Some(value.parse::<IpAddr>().map_err(|_| bad())?),
-      "host-port" => host_port = Some(value.parse::<u16>().map_err(|_| bad())?),
-      "container-ip" => ip = Some(value.parse::<IpAddr>().map_err(|_| bad())?),
-      "container-port" => port = Some(value.parse::<u16>().map_err(|_| bad())?),
-      _ => return Err(format!("unknown flag {x}")),
-    }
-  }
-
-  let (Some(host_ip), Some(host_port), Some(ip), Some(port)) = (host_ip, host_port, ip, port)
-  else {
-    return Err("-host-ip, -host-port, -container-ip and -container-port are needed".into());
-  };
-
-  let (host, container) = (SocketAddr::new(host_ip, host_port), SocketAddr::new(ip, port));
-  Ok(Args { proto, host, container, listen_fd })
 }
 
 /// Asks PID 1 for lodka to listen on the port: the Mac's reason when it can't. Without an
@@ -295,15 +298,15 @@ mod tests {
       container: "172.17.0.2:80".parse().unwrap(),
       listen_fd: true,
     };
-    assert_eq!(parse(&args(a)), Ok(want));
+    assert_eq!(Args::parse(&args(a)), Ok(want));
 
     let a = "--proto=udp -host-ip :: -host-port 53 -container-ip fd00::2 -container-port=53";
-    let a = parse(&args(a)).unwrap();
+    let a = Args::parse(&args(a)).unwrap();
     assert_eq!((a.proto.as_str(), a.host, a.listen_fd), ("udp", "[::]:53".parse().unwrap(), false));
     assert_eq!(a.container, "[fd00::2]:53".parse().unwrap());
 
     let ok = "-host-ip ::1 -host-port 1 -container-ip 172.17.0.2 -container-port 2";
-    assert!(parse(&args(ok)).is_ok());
+    assert!(Args::parse(&args(ok)).is_ok());
     for x in [
       "",
       "-host-ip ::1 -host-port 1 -container-ip 172.17.0.2",
@@ -313,7 +316,7 @@ mod tests {
       "-host-ip ::1 -host-port 1 -container-ip 172.17.0.2 -container-port 2 extra",
       "-host-ip",
     ] {
-      assert!(parse(&args(x)).is_err(), "{x}");
+      assert!(Args::parse(&args(x)).is_err(), "{x}");
     }
   }
 
