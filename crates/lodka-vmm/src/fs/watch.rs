@@ -50,8 +50,6 @@ unsafe extern "C" {
   ) -> Ref;
   fn FSEventStreamSetDispatchQueue(stream: Ref, queue: *mut c_void);
   fn FSEventStreamStart(stream: Ref) -> u8;
-  static kFSEventStreamEventExtendedDataPathKey: Ref;
-  static kFSEventStreamEventExtendedFileIDKey: Ref;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -89,16 +87,24 @@ pub struct Event {
 /// Gets each batch of changes, in the order they happened.
 pub type Handler = Box<dyn Fn(&[Event]) + Send + Sync>;
 
+/// The callback's: the handler, and the keys of an event's dictionary, which FSEvents.h makes
+/// with CFSTR (kFSEventStreamEventExtendedDataPathKey, kFSEventStreamEventExtendedFileIDKey).
+struct Info {
+  f: Handler,
+  path: Ref,
+  file: Ref,
+}
+
 /// Watches `root` for the rest of the process's life, calling `f` on a queue of its own.
 pub fn start(root: &CStr, f: Handler) -> io::Result<()> {
   // The stream is never stopped, so its handler is never freed.
-  let info = Box::into_raw(Box::new(f));
+  let info =
+    Box::into_raw(Box::new(Info { f, path: string_of(b"path"), file: string_of(b"fileID") }));
   let flags = CF_TYPES | NO_DEFER | IGNORE_SELF | FILE_EVENTS | EXTENDED_DATA;
   // SAFETY: CoreFoundation and FSEvents calls on objects made here; the stream copies the
   // context and keeps the paths it needs.
   unsafe {
-    let len = root.to_bytes().len() as isize;
-    let path = CFStringCreateWithBytes(null(), root.as_ptr().cast(), len, UTF8, 0);
+    let path = string_of(root.to_bytes());
     let paths = CFArrayCreate(null(), &path, 1, &raw const kCFTypeArrayCallBacks);
     let ctx = Context {
       version: 0,
@@ -137,24 +143,26 @@ extern "C" fn changed(
   // SAFETY: FSEvents passes a CFArray of `n` dictionaries and as many flags, and the `info` that
   // `start` leaked.
   unsafe {
-    let f = &*(info as *const Handler);
+    let info = &*(info as *const Info);
     let flags = std::slice::from_raw_parts(flags, n);
     let mut events = Vec::with_capacity(n);
     for (i, &flags) in flags.iter().enumerate() {
       let d = CFArrayGetValueAtIndex(paths.cast_const(), i as isize);
-      let Some(path) = string(CFDictionaryGetValue(d, kFSEventStreamEventExtendedDataPathKey))
-      else {
-        continue;
-      };
-
-      let number = CFDictionaryGetValue(d, kFSEventStreamEventExtendedFileIDKey);
+      let Some(path) = string(CFDictionaryGetValue(d, info.path)) else { continue };
+      let number = CFDictionaryGetValue(d, info.file);
       let mut file = 0i64;
       let got = !number.is_null() && CFNumberGetValue(number, SINT64, (&raw mut file).cast()) != 0;
       events.push(Event { path, flags, file: got.then_some(file as u64) });
     }
 
-    f(&events);
+    (info.f)(&events);
   }
+}
+
+/// A CFString of UTF-8 bytes, to release.
+fn string_of(b: &[u8]) -> Ref {
+  // SAFETY: the bytes are read for their length.
+  unsafe { CFStringCreateWithBytes(null(), b.as_ptr(), b.len() as isize, UTF8, 0) }
 }
 
 /// A CFString's UTF-8 bytes; None for none.
@@ -172,5 +180,54 @@ fn string(s: Ref) -> Option<Vec<u8>> {
     }
 
     Some(CStr::from_ptr(buf.as_ptr().cast()).to_bytes().to_vec())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::ffi::CString;
+  use std::process::Command;
+  use std::sync::mpsc;
+  use std::time::{Duration, Instant};
+
+  use super::*;
+
+  /// Another process's rename: two events of the file's number, the old path then the new, in
+  /// one batch.
+  #[test]
+  fn renames_come_as_two_events_of_one_file() {
+    let dir = std::env::temp_dir().join(format!("lodka-watch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let f = move |x: &[Event]| {
+      let x = x.iter().map(|e| (e.path.clone(), e.flags, e.file)).collect::<Vec<_>>();
+      let _ = tx.send(x);
+    };
+
+    let root = CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+    start(&root, Box::new(f)).unwrap();
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    let sh = format!("echo x > {0} && mv {0} {1}", a.display(), b.display());
+    assert!(Command::new("sh").args(["-c", &sh]).status().unwrap().success());
+
+    let path = |p: &std::path::Path| p.as_os_str().as_encoded_bytes().to_vec();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let found = loop {
+      let left = deadline.saturating_duration_since(Instant::now());
+      let Ok(batch) = rx.recv_timeout(left) else { break false };
+      let pair = batch.windows(2).any(|x| {
+        let renamed = x[0].1 & x[1].1 & 0x800 != 0;
+        x[0].0 == path(&a) && x[1].0 == path(&b) && renamed && x[0].2.is_some() && x[0].2 == x[1].2
+      });
+
+      if pair {
+        break true;
+      }
+    };
+
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(found, "no rename of a to b");
   }
 }
