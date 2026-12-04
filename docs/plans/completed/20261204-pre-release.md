@@ -23,7 +23,7 @@ Done when the link is made before the tops are sealed, the guest's clock is the 
 - [x] 1. Seal the tops after the socket's link, and the socket's own tmpfs.
 - [x] 2. The guest's clock set exactly once, then slewed.
 - [x] 3. compat's P7.
-- [ ] 4. On M2: the checks below.
+- [x] 4. On M2: the checks below.
 
 ## Checks
 
@@ -34,3 +34,5 @@ Done when the link is made before the tops are sealed, the guest's clock is the 
 ## Result
 
 On M2 (macOS 27.0.1), main's build with #37 failed the socket check: `error while creating mount source path '…/state/lodka/docker.sock': mkdir …/state: read-only file system`, exit 125. The branch's first commit passed it: `server 29.9.3`, the link in the guest.
+
+The branch at 6dc02b4, its build from CI: the socket in a container works with the state folder in the home beside a share of `~/…/code` alone and with it in the shared /private/tmp (`server 29.9.3`, exit 0), and a new folder beside the socket is refused in both (`mkdir …/state/lodka/new: read-only file system`, exit 125). `compat.py run --cases T2,P7,S2`: all pass, P7 by the refusal while ControlCenter (AirPlay) holds 5000. T2 over four starts: the guest's clock +0.01 s each time, a fresh Mac file 0.03 s old in the container, where main's was −0.11 s.

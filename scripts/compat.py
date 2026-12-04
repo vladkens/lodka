@@ -573,7 +573,8 @@ def p7(t: Lab):
         if "5000" not in r.stderr or "already in use" not in r.stderr:
             raise Broken(f"docker run: {trim(r.stderr, 160)}")
 
-        return True, f"on the Mac's 5000 before: {who}; docker run → {trim(r.stderr, 160)}"
+        said = r.stderr.strip().splitlines()[-1]  # past the pull's progress
+        return True, f"on the Mac's 5000 before: {who}; docker run → {trim(said, 160)}"
 
     code = wait_http("http://localhost:5000/v2/")
     return code == "200", f"on the Mac's 5000 before: {who}; localhost:5000/v2/ → {code}"
