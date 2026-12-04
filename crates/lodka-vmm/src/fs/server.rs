@@ -2367,9 +2367,14 @@ impl Server {
     }
 
     self.renamed((from, &old), (to, &new), flags & 2 != 0);
-    // The guest's kernel holds the volume's names by another case as other files'.
+    // The guest's kernel holds the volume's names by another case as other files', and the file
+    // renamed by its own spelling, which must be asked again each time.
     let mut notes = unaliased(from, &old, asked.0);
     notes.extend(unaliased(to, &new, asked.1));
+    if new.as_c_str() != asked.1 {
+      notes.push(inval_entry(to, asked.1.to_bytes(), abi::INVAL_QUIET));
+    }
+
     self.tell(notes);
     Ok(Out::Bytes(Vec::new()))
   }
@@ -5227,7 +5232,8 @@ mod tests {
     assert_eq!(t.rename(root, "x", root, "OTHER"), 0);
 
     let quiet = |x: &str| format!("entry {root} {x} quiet");
-    assert_eq!(notes(&told.lock().unwrap()), [quiet("Readme"), quiet("Notes"), quiet("other")]);
+    let gone = [quiet("Readme"), quiet("Notes"), quiet("other"), quiet("OTHER")];
+    assert_eq!(notes(&told.lock().unwrap()), gone);
     assert_eq!(t.list(root), ["other"]);
   }
 
