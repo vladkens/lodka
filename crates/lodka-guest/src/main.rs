@@ -177,10 +177,11 @@ fn var() -> io::Result<()> {
 /// access as the Mac user (`caller_owns`, guest/patches); no setuid file there runs as root.
 fn shares() {
   let paths = lodka_proto::shares(&fs::read_to_string("/proc/cmdline").unwrap_or_default());
-  let within = |top: &str| paths.iter().any(|x| x == top || x.starts_with(&format!("{top}/")));
+  let within =
+    |x: &[String], top: &str| x.iter().any(|x| x == top || x.starts_with(&format!("{top}/")));
   let mut tops = Vec::new();
   for top in ["/Users", "/Volumes", "/private"] {
-    if !within(top) {
+    if !within(&paths, top) {
       continue;
     }
 
@@ -190,12 +191,15 @@ fn shares() {
     }
   }
 
+  let mut mounted = Vec::new();
   for (i, path) in paths.iter().enumerate() {
     let tag = lodka_proto::share_tag(i);
     if let Err(e) = mount(&tag, path, "virtiofs", NOSUID | NODEV, "caller_owns") {
       log!("{path}: {e}");
       continue;
     }
+
+    mounted.push(path.clone());
 
     // Readahead past the kernel's 128 KiB, which halves a sequential read's speed: four 1 MiB
     // requests in flight.
@@ -206,14 +210,14 @@ fn shares() {
     }
   }
 
-  for (path, to) in tmp_binds(&paths) {
+  for (path, to) in tmp_binds(&mounted) {
     if let Err(e) = mount(path, &to, "", libc::MS_BIND, "") {
       log!("{to}: {e}");
     }
   }
 
   let folders = format!("/private{VAR_FOLDERS}");
-  if within(&folders)
+  if within(&mounted, &folders)
     && let Err(e) = symlink(&folders, VAR_FOLDERS)
   {
     log!("{VAR_FOLDERS}: {e}");
