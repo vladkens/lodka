@@ -138,9 +138,9 @@ fn boot() -> io::Result<()> {
   }
 
   var()?;
-  let tops = shares();
+  let mut tops = shares();
   // On the tops while they can be written: the socket's folders where no share has them.
-  docker_link();
+  tops.extend(docker_link());
   seal(&tops);
   rosetta();
   host_key()?;
@@ -192,7 +192,7 @@ fn var() -> io::Result<()> {
 /// path outside them, where it made an empty folder. The Mac's side refuses what is hidden or
 /// read-only, even to root here. Each file shows whoever asks as its owner, and macOS checks
 /// access as the Mac user (`caller_owns`, guest/patches); no setuid file there runs as root.
-fn shares() -> Vec<&'static str> {
+fn shares() -> Vec<String> {
   let paths = lodka_proto::shares(&cmdline());
   let within =
     |x: &[String], top: &str| x.iter().any(|x| x == top || x.starts_with(&format!("{top}/")));
@@ -203,7 +203,7 @@ fn shares() -> Vec<&'static str> {
     }
 
     match mount("tmpfs", top, "tmpfs", NOSUID | NODEV, "mode=0755,size=1m") {
-      Ok(()) => tops.push(top),
+      Ok(()) => tops.push(top.to_string()),
       Err(e) => log!("{top}: {e}"),
     }
   }
@@ -243,8 +243,8 @@ fn shares() -> Vec<&'static str> {
   tops
 }
 
-/// The tmpfs tops of the shares, read-only.
-fn seal(tops: &[&str]) {
+/// The tmpfs tops of the shares and the socket's, read-only.
+fn seal(tops: &[String]) {
   for top in tops {
     if let Err(e) =
       mount("tmpfs", top, "tmpfs", libc::MS_REMOUNT | libc::MS_RDONLY | NOSUID | NODEV, "")
@@ -331,18 +331,19 @@ fn zone() -> io::Result<()> {
 
 /// Docker's socket on the Mac at its path in the guest too, a link to dockerd's: a container that
 /// mounts the path DOCKER_HOST names (Testcontainers' Ryuk) gets the VM's Docker. A link, as a
-/// restarted dockerd makes its socket anew.
-fn docker_link() {
-  let Some(path) = lodka_proto::sock(&cmdline()) else { return };
-  if let Err(e) = link_sock(Path::new(&path), Path::new(agent::DOCKER_SOCK)) {
+/// restarted dockerd makes its socket anew. The tmpfs it put over a read-only folder, if any.
+fn docker_link() -> Option<String> {
+  let path = lodka_proto::sock(&cmdline())?;
+  link_sock(Path::new(&path), Path::new(agent::DOCKER_SOCK)).unwrap_or_else(|e| {
     log!("{path}: {e}");
-  }
+    None
+  })
 }
 
 /// A link at `path` to `to`, in its folder as the Mac's links lead, made the guest's own: a tmpfs
 /// over the Mac's one lodka shows in a share, or folders made on the guest's file systems, with a
-/// tmpfs over an empty read-only one (/private, /Users with nothing shared).
-fn link_sock(path: &Path, to: &Path) -> io::Result<()> {
+/// tmpfs over an empty read-only one (/private, /Users with nothing shared), which it returns.
+fn link_sock(path: &Path, to: &Path) -> io::Result<Option<String>> {
   let normal = path.components().skip(1).all(|x| matches!(x, Component::Normal(_)));
   let name = path.file_name().filter(|_| path.is_absolute() && normal);
   let dir = path.parent().filter(|x| *x != Path::new("/"));
@@ -365,6 +366,7 @@ fn link_sock(path: &Path, to: &Path) -> io::Result<()> {
   let opts = "mode=0755,size=64k";
   let tmpfs = |x: &Path| mount("tmpfs", &x.to_string_lossy(), "tmpfs", NOSUID | NODEV, opts);
   let (mac, ro) = sys::mac_or_ro(&top.to_string_lossy())?;
+  let mut over = None;
   if mac {
     let dev = |x: &Path| fs::metadata(x).map(|x| x.dev());
     if top != dir {
@@ -382,6 +384,7 @@ fn link_sock(path: &Path, to: &Path) -> io::Result<()> {
     }
 
     tmpfs(top)?;
+    over = Some(top.to_string_lossy().into_owned());
   }
 
   // A link left from a boot before, on the data disk at /var/lib, goes; nothing else does.
@@ -393,7 +396,7 @@ fn link_sock(path: &Path, to: &Path) -> io::Result<()> {
 
   symlink(to, &at)?;
   if fs::read_link(path).is_ok_and(|x| x == to) {
-    return Ok(());
+    return Ok(over);
   }
 
   let _ = fs::remove_file(&at);
