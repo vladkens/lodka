@@ -2,7 +2,7 @@
 //! The process that runs the VM (`lodka _vm`, started by `lodka start`): makes the disk, the SSH
 //! key and the network on first use, boots the guest, serves Docker's socket and the control
 //! channel, forwards the guest's ports to the Mac's localhost, and powers the guest off cleanly
-//! on SIGTERM.
+//! on SIGTERM. Tells the guest at boot the Mac's time zone and where its Docker socket is.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -12,17 +12,20 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 
-use lodka_proto::{CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_PORT, ROSETTA_ARG, ROSETTA_TAG};
+use lodka_proto::{
+  CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_PORT, POWEROFF_WAIT, ROSETTA_ARG, ROSETTA_TAG,
+};
 use lodka_vmm::balloon::Balloon;
 use lodka_vmm::blk::Blk;
 use lodka_vmm::console::{Console, Rng};
-use lodka_vmm::fs::Fs;
+use lodka_vmm::fs::{Fs, Rules};
 use lodka_vmm::machine::{Config, Machine, Stop, Stopper};
 use lodka_vmm::net::Net;
 use lodka_vmm::rosetta;
@@ -32,14 +35,15 @@ use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir};
 use crate::ports::{ACCEPT_AGAIN, Dial, Ports};
 use crate::{bad, share};
 
-/// How long the guest gets to power off after SIGTERM before the VM is stopped.
-const POWEROFF_WAIT: Duration = Duration::from_secs(15);
 /// How often the guest's clock is set from the Mac's; it stands still while the Mac sleeps.
 const TIME_EVERY: Duration = Duration::from_secs(30);
 /// How long a control line may wait for the guest to take it.
 const SEND_WAIT: Duration = Duration::from_secs(1);
 /// The VM's lock, which a rebooted VM leaves open for the next one in its process.
 const LOCK_FD_VAR: &str = "LODKA_LOCK_FD";
+/// The longest kernel command line: arm64's COMMAND_LINE_SIZE, less its NUL. The kernel cuts
+/// a longer one short.
+const CMDLINE_MAX: usize = 2047;
 
 pub fn serve() -> io::Result<()> {
   let t0 = Instant::now();
@@ -94,6 +98,17 @@ pub fn serve() -> io::Result<()> {
     cmdline += &format!(" {ROSETTA_ARG}");
   }
 
+  if let Some(x) = zone().map(|x| lodka_proto::zone_arg(&x)).filter(|x| !x.is_empty()) {
+    cmdline += &format!(" {x}");
+  }
+
+  // Last: the one word the shares may leave no room for.
+  let sock = dirs::docker_sock();
+  match sock.to_str().map(lodka_proto::sock_arg) {
+    Some(x) if cmdline.len() + 1 + x.len() <= CMDLINE_MAX => cmdline += &format!(" {x}"),
+    _ => eprintln!("lodka: {}: not in the VM, its path is too long", sock.display()),
+  }
+
   let memory = s.memory as u64 * GIB;
   let cfg = Config {
     cpus: s.cpus as usize,
@@ -137,7 +152,7 @@ pub fn serve() -> io::Result<()> {
   // The Mac folders shared, each at its own path, so `docker run -v "$PWD:/app"` works from them.
   for (i, x) in shares.iter().enumerate() {
     let tag = lodka_proto::share_tag(i);
-    m.add(Box::new(Fs::new(&tag, &x.root.path, x.rules(&home), queues)?));
+    m.add(Box::new(Fs::new(&tag, &x.root.path, rules(x, &home, &sock), queues)?));
   }
 
   if let Some(x) = rosetta {
@@ -172,6 +187,28 @@ pub fn serve() -> io::Result<()> {
   }
 
   Ok(())
+}
+
+/// A shared folder's rules, and Docker's socket when it is in the folder, for the guest to put a
+/// link to its own there (containers mount the path DOCKER_HOST names): only its name shows,
+/// read-only, and the folders on the way, hidden ones too, are walked through.
+fn rules(dev: &share::Device, home: &Path, sock: &Path) -> Rules {
+  let mut r = dev.rules(home);
+  if let Ok(rel) = sock.strip_prefix(&dev.root.path) {
+    r.add(rel, true);
+  }
+
+  r
+}
+
+/// The Mac's time zone, its IANA name, from where /etc/localtime links to among the zone files:
+/// `/var/db/timezone/zoneinfo/Europe/Berlin`.
+fn zone() -> Option<String> {
+  zone_of(&fs::read_link("/etc/localtime").ok()?).map(String::from)
+}
+
+fn zone_of(link: &Path) -> Option<&str> {
+  link.to_str()?.rsplit_once("/zoneinfo/").map(|x| x.1)
 }
 
 /// Rosetta's folder for the guest, which runs x86-64 images through it, and how `lodka status`
@@ -444,4 +481,50 @@ fn watch_signals(set: libc::sigset_t, ctl: Arc<Control>, stopper: Stopper) -> io
 
   thread::Builder::new().name("signals".into()).spawn(run)?;
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use lodka_vmm::fs::Class;
+
+  use super::*;
+  use crate::share::{Device, Folder};
+
+  #[test]
+  fn the_socket_shows_in_a_shared_home() {
+    let home = Path::new("/Users/me");
+    let dev = Device { root: Folder { path: home.into(), ro: false }, inner: vec![] };
+    let r = rules(&dev, home, Path::new("/Users/me/.local/state/lodka/docker.sock"));
+    let class = |x: &str| r.path(x.as_bytes()).class;
+    for x in [".local", ".local/state", ".local/state/lodka"] {
+      assert_eq!(class(x), Class::Traverse, "{x}");
+    }
+
+    assert_eq!(class(".local/state/lodka/docker.sock"), Class::Ro);
+    for x in [".local/state/lodka/lodka.log", ".local/share", ".ssh", "Library"] {
+      assert_eq!(class(x), Class::Hidden, "{x}");
+    }
+
+    assert_eq!(class("Code"), Class::Rw);
+
+    // Elsewhere: the share as it was.
+    for x in ["/private/tmp/x/lodka/docker.sock", "/Users/me2/.local/lodka/docker.sock"] {
+      assert_eq!(rules(&dev, home, Path::new(x)).path(b".local").class, Class::Hidden, "{x}");
+    }
+  }
+
+  #[test]
+  fn the_zone_from_its_file() {
+    for (link, want) in [
+      ("/var/db/timezone/zoneinfo/Europe/Berlin", Some("Europe/Berlin")),
+      (
+        "/usr/share/zoneinfo/America/Argentina/Buenos_Aires",
+        Some("America/Argentina/Buenos_Aires"),
+      ),
+      ("/var/db/timezone/zoneinfo/UTC", Some("UTC")),
+      ("/etc/zone", None),
+    ] {
+      assert_eq!(zone_of(Path::new(link)), want, "{link}");
+    }
+  }
 }

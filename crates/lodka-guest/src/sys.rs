@@ -117,6 +117,18 @@ pub fn set_time(secs: u64, nanos: u32) -> io::Result<bool> {
   Ok(true)
 }
 
+/// Whether the file system at `path` is the Mac's, a shared folder (virtio-fs, FUSE's magic),
+/// and whether it is read-only.
+pub fn mac_or_ro(path: &str) -> io::Result<(bool, bool)> {
+  const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+  let path_c = cstr(path);
+  // SAFETY: a plain C struct, valid zeroed; statfs fills it.
+  let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+  // SAFETY: a NUL-terminated path and the struct to fill.
+  check(unsafe { libc::statfs(path_c.as_ptr(), &mut st) }, &format!("statfs {path}"))?;
+  Ok((st.f_type as u64 == FUSE_SUPER_MAGIC, st.f_flags as u64 & libc::ST_RDONLY != 0))
+}
+
 /// Sets this process's limit of open files, soft and hard; returns the one it had.
 pub fn set_files(n: u64) -> io::Result<libc::rlimit> {
   // SAFETY: a plain C struct, valid zeroed; getrlimit fills it.
