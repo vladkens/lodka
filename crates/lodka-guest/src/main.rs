@@ -3,7 +3,8 @@
 //! /var/lib), sets the Mac's time zone, starts the network, sshd and dockerd and keeps them
 //! running, reaps orphans, and talks to lodka on the Mac over vsock. Trims its page cache when
 //! idle, and powers the VM off when lodka asks. Run by dockerd, it is its userland proxy for a
-//! published port (proxy.rs).
+//! published port (proxy.rs). In a box, a VM for an agent, there is no network card: dockerd's
+//! pulls and the agent's connections go through lodka's proxy on the Mac (agent.rs).
 
 mod agent;
 mod proxy;
@@ -30,6 +31,8 @@ const VAR_FOLDERS: &str = "/var/folders";
 const SELF: &str = "/sbin/lodka-guest";
 const HOST_KEY: &str = "/var/lib/lodka/ssh/ssh_host_ed25519_key";
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// The group of dockerd's socket in a box: that of the agent's user in lodka's image (node's).
+const BOX_DOCKER_GROUP: &str = "1000";
 
 /// The open files PID 1 may have: four for each connection lodka forwards (agent.rs), thousands
 /// under load; the kernel starts it with 1024.
@@ -73,7 +76,7 @@ fn main() {
     sys::poweroff(false);
   }
 
-  for &(name, cmd, files, oom) in SERVICES {
+  for &(name, cmd, files, oom) in services() {
     start(name, cmd, files, oom);
   }
 
@@ -123,10 +126,11 @@ fn boot() -> io::Result<()> {
     "lowerdir=/etc,upperdir=/run/lodka/etc/upper,workdir=/run/lodka/etc/work",
   )?;
 
-  sys::sethostname("lodka")?;
-  fs::write("/etc/hostname", "lodka\n")?;
+  let name = if boxed() { "box" } else { "lodka" };
+  sys::sethostname(name)?;
+  fs::write("/etc/hostname", format!("{name}\n"))?;
   let hosts = fs::read_to_string("/etc/hosts").unwrap_or_default();
-  fs::write("/etc/hosts", format!("{hosts}127.0.1.1\tlodka\n"))?;
+  fs::write("/etc/hosts", format!("{hosts}127.0.1.1\t{name}\n"))?;
   if let Err(e) = zone() {
     log!("time zone: {e}");
   }
@@ -145,8 +149,19 @@ fn boot() -> io::Result<()> {
   rosetta();
   host_key()?;
   run("ip", &["link", "set", "lo", "up"])?;
-  run("ip", &["link", "set", "eth0", "up"])?;
-  Ok(())
+  if !boxed() {
+    return run("ip", &["link", "set", "eth0", "up"]);
+  }
+
+  // No DNS: the proxy resolves names on the Mac, and a program that ignores it fails at once.
+  fs::write("/etc/resolv.conf", "")?;
+  run("ip", &["addr", "add", &format!("{}/32", lodka_proto::BOX_ADDR), "dev", "lo"])
+}
+
+/// Whether this VM is a box, for an agent: no network card, only lodka's proxy.
+pub fn boxed() -> bool {
+  static BOXED: OnceLock<bool> = OnceLock::new();
+  *BOXED.get_or_init(|| flag(lodka_proto::BOX_ARG))
 }
 
 /// /var in memory, with the data disk at /var/lib: Docker's images, containers and volumes,
@@ -500,6 +515,18 @@ const SERVICES: &[(&str, &[&str], Option<u64>, i32)] = &[
   ),
 ];
 
+/// A box's dockerd: no published port reaches the Mac, and the agent's user has the socket.
+const BOX_SERVICES: &[(&str, &[&str], Option<u64>, i32)] = &[(
+  "dockerd",
+  &["dockerd", "--log-level", "warn", "--userland-proxy-path", SELF, "--group", BOX_DOCKER_GROUP],
+  Some(1 << 20),
+  -500,
+)];
+
+fn services() -> &'static [(&'static str, &'static [&'static str], Option<u64>, i32)] {
+  if boxed() { BOX_SERVICES } else { SERVICES }
+}
+
 fn start(name: &'static str, cmd: &[&str], files: Option<u64>, oom: i32) {
   let files = files.map(|n| libc::rlimit { rlim_cur: n, rlim_max: n });
   let files = files.or(FIRST_FILES.get().copied());
@@ -507,6 +534,11 @@ fn start(name: &'static str, cmd: &[&str], files: Option<u64>, oom: i32) {
   // Temp files in the VM's own /var/tmp: /tmp may be the Mac's, and dockerd mounts image layers
   // in a temp folder.
   c.args(&cmd[1..]).stdin(Stdio::null()).env("TMPDIR", "/var/tmp");
+  // In a box, dockerd pulls through lodka's proxy.
+  if boxed() {
+    let proxy = format!("http://127.0.0.1:{}", lodka_proto::PROXY_PORT);
+    c.env("HTTP_PROXY", &proxy).env("HTTPS_PROXY", &proxy).env("NO_PROXY", "localhost,127.0.0.1");
+  }
 
   let score = format!("{oom}\n");
   let unset = format!("lodka-guest: {name}: oom_score_adj {oom} not set\n");
@@ -555,7 +587,7 @@ fn start(name: &'static str, cmd: &[&str], files: Option<u64>, oom: i32) {
 fn again(name: &'static str) {
   thread::spawn(move || {
     thread::sleep(Duration::from_secs(1));
-    if let Some(&(_, cmd, files, oom)) = SERVICES.iter().find(|x| x.0 == name) {
+    if let Some(&(_, cmd, files, oom)) = services().iter().find(|x| x.0 == name) {
       start(name, cmd, files, oom);
     }
   });

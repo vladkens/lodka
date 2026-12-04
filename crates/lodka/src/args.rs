@@ -13,6 +13,7 @@ pub fn help() -> String {
     ("stop", "Stop the VM".to_string()),
     ("status", "Show the VM's state, sizes and folders".into()),
     ("ssh", "Open a shell in the VM".into()),
+    ("box", "Run an agent in a VM of this repository's own; see the readme".into()),
     ("delete", "Delete the VM's disk with its images and volumes, and its sizes".into()),
     ("version", "Show lodka's version".into()),
   ];
@@ -55,8 +56,49 @@ pub enum Cmd {
   Delete {
     force: bool,
   },
+  Box(BoxCmd),
   /// The process that runs the VM, started by `start`.
   Vm,
+}
+
+/// `lodka box`'s: a command to run in the box, or one of these first.
+#[derive(Debug, PartialEq)]
+pub enum BoxCmd {
+  Run(Vec<String>),
+  Fetch,
+  Stop { force: bool },
+  Delete { force: bool },
+  Key(String),
+}
+
+impl BoxCmd {
+  fn parse(mut args: Vec<String>) -> io::Result<Cmd> {
+    let Some(first) = args.first().cloned() else { return Ok(Cmd::Box(BoxCmd::Run(args))) };
+    let rest = args.split_off(1);
+    let force = |what: &str| -> io::Result<bool> {
+      match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => Ok(false),
+        ["-f" | "--force"] => Ok(true),
+        _ => Err(bad(format!("box {what}: unexpected {}", rest.join(" ")))),
+      }
+    };
+
+    let cmd = match first.as_str() {
+      "--" => BoxCmd::Run(rest),
+      "-h" | "--help" | "help" => return Ok(Cmd::Help),
+      "fetch" if rest.is_empty() => BoxCmd::Fetch,
+      "fetch" => return Err(bad(format!("box fetch: unexpected {}", rest.join(" ")))),
+      "stop" => BoxCmd::Stop { force: force("stop")? },
+      "delete" => BoxCmd::Delete { force: force("delete")? },
+      "key" => match &rest[..] {
+        [name] if crate::gateway::valid_name(name) => BoxCmd::Key(name.clone()),
+        _ => return Err(bad("box key NAME: an API's name, the key from stdin")),
+      },
+      _ => BoxCmd::Run([vec![first], rest].concat()),
+    };
+
+    Ok(Cmd::Box(cmd))
+  }
 }
 
 impl Cmd {
@@ -69,6 +111,10 @@ impl Cmd {
       let line = format!("{cmd} {}", rest.join(" "));
       let line = line.trim_end();
       return Err(bad(format!("unknown command {cmd}: lodka runs Docker, so run docker {line}")));
+    }
+
+    if cmd == "box" {
+      return BoxCmd::parse(rest);
     }
 
     if cmd == "ssh" {
@@ -146,6 +192,23 @@ mod tests {
     assert_eq!(args("ssh").unwrap(), Cmd::Ssh { cmd: vec![] });
     assert_eq!(args("ssh -- ls -la").unwrap(), Cmd::Ssh { cmd: vec!["ls".into(), "-la".into()] });
     assert_eq!(args("ssh uname -a").unwrap(), Cmd::Ssh { cmd: vec!["uname".into(), "-a".into()] });
+  }
+
+  #[test]
+  fn box_commands() {
+    let run = |x: &[&str]| Cmd::Box(BoxCmd::Run(x.iter().map(|x| x.to_string()).collect()));
+    assert_eq!(args("box").unwrap(), run(&[]));
+    assert_eq!(args("box claude --resume").unwrap(), run(&["claude", "--resume"]));
+    assert_eq!(args("box -- stop -f").unwrap(), run(&["stop", "-f"]));
+    assert_eq!(args("box ls -la").unwrap(), run(&["ls", "-la"]));
+    assert_eq!(args("box fetch").unwrap(), Cmd::Box(BoxCmd::Fetch));
+    assert_eq!(args("box stop").unwrap(), Cmd::Box(BoxCmd::Stop { force: false }));
+    assert_eq!(args("box delete --force").unwrap(), Cmd::Box(BoxCmd::Delete { force: true }));
+    assert_eq!(args("box key openai").unwrap(), Cmd::Box(BoxCmd::Key("openai".into())));
+    assert_eq!(args("box --help").unwrap(), Cmd::Help);
+    for x in ["box fetch x", "box stop now", "box key", "box key a b", "box key ../x"] {
+      assert!(args(x).is_err(), "{x}");
+    }
   }
 
   #[test]

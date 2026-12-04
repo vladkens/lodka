@@ -1,0 +1,495 @@
+// Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
+//! A box's way out: an HTTP proxy in lodka on the Mac, which the guest's connections to its port
+//! 3128 reach over vsock. It lets out `CONNECT host:port` to port 443 or 80, and a plain
+//! `http://` request to port 80, for a host on its list, by name: the box has no DNS, so the
+//! proxy resolves the name itself, checks every address it gets, and connects to one it checked.
+//! Never to the Mac, its LAN or a private address, whatever the list says: names that resolve
+//! there, addresses in any form, IPv4 inside IPv6 are each how a sandbox's proxy was got past
+//! (microsandbox GHSA-v693, smolvm GHSA-6333, BoxLite GHSA-c7v3).
+
+use std::io::{self, BufReader, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+use crate::http::{self, Head};
+use crate::ports;
+
+/// How long a connection to a host may take before the next address is tried.
+const CONNECT_WAIT: Duration = Duration::from_secs(10);
+
+/// The hosts a box reaches with no `allow` line: registries, GitHub, Docker Hub, ghcr and quay
+/// with their blobs' CDNs (checked 2026-12-04), Debian, Ubuntu and Alpine mirrors. No cloud's
+/// whole storage, where anyone's bucket is; no model's API, which the gateway reaches.
+pub const DEFAULT: &[&str] = &[
+  // git and downloads
+  "github.com",
+  "api.github.com",
+  "codeload.github.com",
+  "objects.githubusercontent.com",
+  "raw.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  // npm, PyPI, crates.io, Go, Node and Rust
+  "registry.npmjs.org",
+  "registry.yarnpkg.com",
+  "pypi.org",
+  "files.pythonhosted.org",
+  "crates.io",
+  "index.crates.io",
+  "static.crates.io",
+  "static.rust-lang.org",
+  "proxy.golang.org",
+  "sum.golang.org",
+  "nodejs.org",
+  // images
+  "registry-1.docker.io",
+  "auth.docker.io",
+  "production.cloudflare.docker.com",
+  "production.cloudfront.docker.com",
+  "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com",
+  "mirror.gcr.io",
+  "ghcr.io",
+  "pkg-containers.githubusercontent.com",
+  "quay.io",
+  "cdn01.quay.io",
+  // the systems' packages
+  "deb.debian.org",
+  "security.debian.org",
+  "ports.ubuntu.com",
+  "archive.ubuntu.com",
+  "security.ubuntu.com",
+  "dl-cdn.alpinelinux.org",
+];
+
+/// The proxy for one connection: the hosts it lets out.
+pub struct Egress {
+  allow: Vec<String>,
+}
+
+impl Egress {
+  /// DEFAULT and lodka.conf's `allow` lines, each a name, `*.domain` for the names under it, or
+  /// `*` for any.
+  pub fn new(allow: &[String]) -> Egress {
+    let mut all: Vec<String> = DEFAULT.iter().map(|x| x.to_string()).collect();
+    all.extend(allow.iter().cloned());
+    Egress { allow: all }
+  }
+
+  fn allows(&self, name: &str) -> bool {
+    self.allow.iter().any(|x| match x.strip_prefix("*") {
+      Some("") => true,
+      Some(domain) => name.ends_with(domain), // `domain` starts with a dot
+      None => x == name,
+    })
+  }
+
+  /// Serves one connection from the box: one request, then the tunnel or the response.
+  pub fn serve(&self, s: UnixStream) -> io::Result<()> {
+    let mut r = BufReader::new(s.try_clone()?);
+    let mut w = s.try_clone()?;
+    let Some(mut head) = Head::read(&mut r)? else { return Ok(()) };
+    let (method, target, _) = head.request()?;
+    let (method, target) = (method.to_string(), target.to_string());
+
+    if method == "CONNECT" {
+      let tcp = match split(&target).and_then(|(host, port)| self.dial(host, port, &[443, 80])) {
+        Ok(x) => x,
+        Err(why) => return deny(&mut w, &why),
+      };
+
+      w.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")?;
+      // What the client sent past the request, its TLS hello as a rule.
+      (&tcp).write_all(r.buffer())?;
+      return ports::relay(tcp, s);
+    }
+
+    let Some(rest) = target.strip_prefix("http://") else {
+      let why = format!("{method} {target}: only CONNECT and http:// requests go through");
+      return http::refuse(&mut w, 400, "Bad Request", &why);
+    };
+
+    let (authority, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+    let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+    let authority = match authority.contains(':') {
+      true => authority.to_string(),
+      false => format!("{authority}:80"),
+    };
+
+    let tcp = match split(&authority).and_then(|(host, port)| self.dial(host, port, &[80])) {
+      Ok(x) => x,
+      Err(why) => return deny(&mut w, &why),
+    };
+
+    let framing = match head.framing() {
+      Ok(x) => x,
+      Err(e) => return http::refuse(&mut w, 400, "Bad Request", &e.to_string()),
+    };
+
+    // One request on the connection, in origin form, as the server takes it, for the host it
+    // was let out to.
+    head.line = format!("{method} {path} HTTP/1.1");
+    head.remove(&["proxy-connection", "proxy-authorization", "connection", "keep-alive", "te"]);
+    head.set("host", authority.strip_suffix(":80").unwrap_or(&authority));
+    head.set("connection", "close");
+    let mut up = &tcp;
+    up.write_all(&head.bytes())?;
+    http::body(framing, &mut r, &mut up)?;
+    http::response(&mut BufReader::new(&tcp), &mut w)?;
+    Ok(())
+  }
+
+  /// A connection to `host`, if lodka lets the box reach it; else why not.
+  fn dial(&self, host: &str, port: u16, ports: &[u16]) -> Result<TcpStream, String> {
+    if !ports.contains(&port) {
+      let ports: Vec<String> = ports.iter().map(|x| x.to_string()).collect();
+      return Err(format!("{host}:{port}: a box reaches port {} only", ports.join(" or ")));
+    }
+
+    let name = name(host)?;
+    if !self.allows(&name) {
+      return Err(format!(
+        "{name} isn't on the box's list: allow = {name} in ~/.config/lodka/lodka.conf lets it out"
+      ));
+    }
+
+    let addrs: Vec<SocketAddr> = match (name.as_str(), port).to_socket_addrs() {
+      Ok(x) => x.collect(),
+      Err(e) => return Err(format!("{name}: {e}")),
+    };
+
+    // Every address is checked, not only the one connected to: a name that resolves anywhere
+    // near the Mac is one an attacker's DNS answers.
+    let own = own_addrs();
+    if let Some(x) = addrs.iter().find(|x| !global(x.ip()) || near(x.ip(), &own)) {
+      return Err(format!("{name} resolves to {}, not a public address", x.ip()));
+    }
+
+    let mut last = format!("{name}: no address");
+    for x in addrs {
+      match TcpStream::connect_timeout(&x, CONNECT_WAIT) {
+        Ok(tcp) => return Ok(tcp),
+        Err(e) => last = format!("{name} ({}): {e}", x.ip()),
+      }
+    }
+
+    Err(last)
+  }
+}
+
+/// Refuses a request, which lodka's log keeps.
+fn deny(w: &mut impl Write, why: &str) -> io::Result<()> {
+  eprintln!("lodka: egress: {why}");
+  http::refuse(w, 403, "Forbidden", why)
+}
+
+/// `host:port`; an IPv6 address in brackets is left for `name` to refuse.
+fn split(authority: &str) -> Result<(&str, u16), String> {
+  let (host, port) = authority.rsplit_once(':').ok_or_else(|| format!("{authority}: no port"))?;
+  let port = port.parse().map_err(|_| format!("{authority}: not a port"))?;
+  Ok((host, port))
+}
+
+/// A host's name as DNS has it: lowercase ASCII labels, no trailing dot. An address in any form
+/// isn't one (`127.1`, `0x7f.1`, `2130706433`, `[::1]`): no top-level domain starts with a
+/// digit. Nor are the Mac's own names: `localhost`, mDNS's `.local`, `.internal`, `.home.arpa`.
+pub fn name(host: &str) -> Result<String, String> {
+  let x = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+  let label = |l: &str| {
+    !l.is_empty()
+      && l.len() <= 63
+      && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+      && !l.starts_with('-')
+      && !l.ends_with('-')
+  };
+  if x.is_empty() || x.len() > 253 || !x.split('.').all(label) {
+    return Err(format!("{host:?}: not a host's name"));
+  }
+
+  let last = x.rsplit('.').next().unwrap_or_default();
+  if !last.starts_with(|c: char| c.is_ascii_alphabetic()) {
+    return Err(format!("{host}: an address, not a name"));
+  }
+
+  let local = ["localhost", "local", "internal", "home.arpa", "lan"];
+  if local.iter().any(|d| x == *d || x.ends_with(&format!(".{d}"))) {
+    return Err(format!("{host}: a local name"));
+  }
+
+  Ok(x)
+}
+
+/// An `allow` line's pattern: a name, `*.domain` or `*`, as `Egress` matches it.
+pub fn pattern(x: &str) -> Result<String, String> {
+  match x.strip_prefix("*.") {
+    _ if x == "*" => Ok(x.into()),
+    Some(domain) => Ok(format!("*.{}", name(domain)?)),
+    None => name(x),
+  }
+}
+
+/// Whether an address is a public one, reached across the internet: not private, loopback,
+/// link-local, CGNAT, multicast, reserved or for documentation; for IPv6 only global unicast
+/// (2000::/3), and none that carries an IPv4 address (6to4, Teredo).
+pub fn global(ip: IpAddr) -> bool {
+  match ip {
+    IpAddr::V4(x) => global4(x),
+    IpAddr::V6(x) => {
+      let s = x.segments();
+      (s[0] & 0xe000) == 0x2000
+        && s[0] != 0x2002 // 6to4
+        && !(s[0] == 0x2001 && s[1] < 0x200) // Teredo, benchmarking, ORCHID, AMT and the like
+        && !(s[0] == 0x2001 && s[1] == 0xdb8) // documentation
+        && !(s[0] == 0x3fff && s[1] < 0x1000) // documentation (RFC 9637)
+    }
+  }
+}
+
+fn global4(x: Ipv4Addr) -> bool {
+  let [a, b, c, _] = x.octets();
+  !(a == 0
+    || a == 10
+    || a == 127
+    || (a == 100 && (64..128).contains(&b))
+    || (a == 169 && b == 254)
+    || (a == 172 && (16..32).contains(&b))
+    || (a == 192 && b == 168)
+    || (a == 192 && b == 0 && (c == 0 || c == 2))
+    || (a == 192 && b == 88 && c == 99)
+    || (a == 198 && (18..20).contains(&b))
+    || (a == 198 && b == 51 && c == 100)
+    || (a == 203 && b == 0 && c == 113)
+    || a >= 224)
+}
+
+/// Whether an address is the Mac's own or, for IPv6, on its network (the /64 of one of its own):
+/// a Mac or its LAN's machines may have public addresses.
+fn near(ip: IpAddr, own: &[IpAddr]) -> bool {
+  own.iter().any(|&x| match (x, ip) {
+    (IpAddr::V6(a), IpAddr::V6(b)) => a.segments()[..4] == b.segments()[..4],
+    (a, b) => a == b,
+  })
+}
+
+/// The Mac's addresses, on every interface.
+fn own_addrs() -> Vec<IpAddr> {
+  let mut out = Vec::new();
+  let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+  // SAFETY: getifaddrs fills `list`, which is read here and freed once.
+  unsafe {
+    if libc::getifaddrs(&mut list) != 0 {
+      return out;
+    }
+
+    let mut at = list;
+    while !at.is_null() {
+      let a = (*at).ifa_addr;
+      if !a.is_null() {
+        match (*a).sa_family as libc::c_int {
+          libc::AF_INET => {
+            let x = &*(a as *const libc::sockaddr_in);
+            out.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(x.sin_addr.s_addr))));
+          }
+          libc::AF_INET6 => {
+            let x = &*(a as *const libc::sockaddr_in6);
+            out.push(IpAddr::V6(Ipv6Addr::from(x.sin6_addr.s6_addr)));
+          }
+          _ => {}
+        }
+      }
+
+      at = (*at).ifa_next;
+    }
+
+    libc::freeifaddrs(list);
+  }
+
+  // Not the link-local ones: no global address is near them.
+  out.retain(|x| global(*x));
+  out
+}
+
+#[cfg(test)]
+mod tests {
+  use std::io::{BufRead, Read};
+  use std::net::TcpListener;
+  use std::thread;
+
+  use super::*;
+
+  #[test]
+  fn names() {
+    for (x, want) in [
+      ("GitHub.com.", "github.com"),
+      ("registry-1.docker.io", "registry-1.docker.io"),
+      ("xn--e1afmkfd.xn--p1ai", "xn--e1afmkfd.xn--p1ai"),
+      ("1password.com", "1password.com"),
+    ] {
+      assert_eq!(name(x).as_deref(), Ok(want), "{x}");
+    }
+
+    for x in [
+      "",
+      "127.0.0.1",
+      "127.1",
+      "0x7f.1",
+      "0x7f.0x1",
+      "2130706433",
+      "[::1]",
+      "::1",
+      "localhost",
+      "x.localhost",
+      "mac.local",
+      "metadata.google.internal",
+      "router.home.arpa",
+      "nas.lan",
+      "a..b",
+      "-a.com",
+      "a-.com",
+      "a_b.com",
+      "пример.рф",
+      "a.com/x",
+      "a.com:80",
+    ] {
+      assert!(name(x).is_err(), "{x}");
+    }
+  }
+
+  #[test]
+  fn patterns_match() {
+    let e = Egress { allow: ["*.example.com", "api.example.org"].map(String::from).to_vec() };
+    assert!(e.allows("a.example.com") && e.allows("a.b.example.com"));
+    assert!(!e.allows("example.com") && !e.allows("badexample.com"));
+    assert!(e.allows("api.example.org") && !e.allows("x.api.example.org"));
+    assert!(Egress { allow: vec!["*".into()] }.allows("anything.com"));
+    assert!(Egress::new(&[]).allows("registry.npmjs.org"));
+    assert!(!Egress::new(&[]).allows("api.anthropic.com"), "the models' APIs: the gateway");
+
+    assert_eq!(pattern("*.Example.com").as_deref(), Ok("*.example.com"));
+    assert_eq!(pattern("*").as_deref(), Ok("*"));
+    for x in ["*.", "**", "*example.com", "a.*.com", "10.0.0.1", "*.local"] {
+      assert!(pattern(x).is_err(), "{x}");
+    }
+
+    for x in DEFAULT {
+      assert_eq!(name(x).as_deref(), Ok(*x), "{x}");
+    }
+  }
+
+  #[test]
+  fn only_public_addresses() {
+    for x in [
+      "1.1.1.1",
+      "140.82.121.4",
+      "100.63.255.255",
+      "100.128.0.1",
+      "172.32.0.1",
+      "2606:4700::6810:84e5",
+      "2a02:6b8::2:242",
+    ] {
+      assert!(global(x.parse().unwrap()), "{x}");
+    }
+
+    for x in [
+      "0.0.0.0",
+      "10.1.2.3",
+      "127.0.0.1",
+      "100.64.0.1",
+      "169.254.169.254",
+      "172.16.0.1",
+      "192.168.1.1",
+      "192.0.0.8",
+      "192.0.2.1",
+      "192.88.99.1",
+      "198.18.0.1",
+      "198.51.100.1",
+      "203.0.113.1",
+      "224.0.0.1",
+      "255.255.255.255",
+      "::",
+      "::1",
+      "::ffff:127.0.0.1",
+      "::ffff:8.8.8.8",
+      "::127.0.0.1",
+      "64:ff9b::7f00:1",
+      "64:ff9b:1::1",
+      "100::1",
+      "2001::1",
+      "2001:db8::1",
+      "2002:7f00:1::1",
+      "3fff::1",
+      "fc00::1",
+      "fd12:3456::1",
+      "fe80::1",
+      "ff02::1",
+    ] {
+      assert!(!global(x.parse().unwrap()), "{x}");
+    }
+  }
+
+  #[test]
+  fn the_macs_network_is_near() {
+    let own: Vec<IpAddr> = ["2a02:1:2:3:aaaa::1", "8.8.4.4"].map(|x| x.parse().unwrap()).to_vec();
+    for (x, want) in
+      [("2a02:1:2:3::99", true), ("2a02:1:2:4::99", false), ("8.8.4.4", true), ("8.8.8.8", false)]
+    {
+      assert_eq!(near(x.parse().unwrap(), &own), want, "{x}");
+    }
+
+    assert!(own_addrs().iter().all(|x| global(*x)));
+  }
+
+  /// A request through the proxy over a Unix stream, as the box's arrives; its answer's first line.
+  fn ask(e: Egress, request: &str) -> String {
+    let (a, b) = UnixStream::pair().unwrap();
+    let t = thread::spawn(move || e.serve(b));
+    (&a).write_all(request.as_bytes()).unwrap();
+    let mut line = String::new();
+    BufReader::new(&a).read_line(&mut line).unwrap();
+    drop(a);
+    let _ = t.join();
+    line
+  }
+
+  #[test]
+  fn refuses_what_isnt_allowed() {
+    let _lock = crate::tests::binding();
+    let e = || Egress::new(&["*".into()]);
+    for x in [
+      "CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n",
+      "CONNECT [::1]:443 HTTP/1.1\r\n\r\n",
+      "CONNECT localhost:443 HTTP/1.1\r\n\r\n",
+      "CONNECT github.com:22 HTTP/1.1\r\n\r\n",
+      "GET http://github.com:443/ HTTP/1.1\r\n\r\n",
+      "GET http://127.0.0.1/ HTTP/1.1\r\n\r\n",
+    ] {
+      assert!(ask(e(), x).starts_with("HTTP/1.1 403 "), "{x}");
+    }
+
+    let e = Egress::new(&[]);
+    assert!(ask(e, "CONNECT example.com:443 HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 403 "));
+    let e = Egress::new(&[]);
+    assert!(ask(e, "GET https://github.com/ HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 400 "));
+  }
+
+  /// The guest's side of a tunnel: a server lodka reached, as `dial` would have connected.
+  #[test]
+  fn tunnels_after_connect() {
+    let _lock = crate::tests::binding();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    thread::spawn(move || {
+      let (mut c, _) = server.accept().unwrap();
+      let mut buf = [0u8; 5];
+      c.read_exact(&mut buf).unwrap();
+      c.write_all(&buf).unwrap();
+    });
+
+    let (a, b) = UnixStream::pair().unwrap();
+    let tcp = TcpStream::connect(addr).unwrap();
+    thread::spawn(move || ports::relay(tcp, b));
+    (&a).write_all(b"hello").unwrap();
+    let mut buf = [0u8; 5];
+    (&a).read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"hello");
+  }
+}

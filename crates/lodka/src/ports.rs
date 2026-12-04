@@ -224,7 +224,7 @@ fn serve(rx: Receiver<TcpStream>, addr: SocketAddr, dial: &Dial) {
 }
 
 /// Copies between the two connections both ways until both are done.
-fn relay(a: TcpStream, b: UnixStream) -> io::Result<()> {
+pub(crate) fn relay(a: TcpStream, b: UnixStream) -> io::Result<()> {
   let _ = a.set_nodelay(true);
   let _ = b.set_read_timeout(Some(RECHECK));
   let (a2, b2) = (a.try_clone()?, b.try_clone()?);

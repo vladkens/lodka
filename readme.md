@@ -32,6 +32,7 @@ docker run --rm hello-world   # then the docker commands you know
 - 🪶 A small guest: a kernel with only what Docker needs and a read-only erofs root
 - 🦀 One Rust binary with its own VMM on Hypervisor.framework, no QEMU
 - 🔑 `lodka ssh` into the VM as root, with a key lodka makes
+- 🤖 `lodka box`: an agent in a VM of its own per repository, with no keys or Mac files in it
 
 Requires a Mac with Apple silicon on macOS 26 or later.
 
@@ -94,6 +95,36 @@ A folder inside another one shared is a rule of it: seen even where it would be 
 own mode, and the folders on the way to it list only it and are read-only. lodka's file server
 holds to this, not the guest: root in the VM sees nothing hidden and changes nothing read-only.
 `lodka status` lists what is shared.
+
+## 🤖 Agents in a box
+
+`lodka box` runs a shell, or an agent you trust less than yourself, in a VM of its own for the
+git repository you are in. The VM has the repository's current branch, cloned in, and nothing
+else of the Mac: no home folder, keys or LAN. Its one way out is a proxy in lodka on the Mac, to
+package and image registries, GitHub and the Linux mirrors. A model's API it reaches through a
+gateway there that adds your key, so the key never enters the box: the agent gets a stand-in.
+
+```sh
+lodka box key anthropic              # an API key or `claude setup-token`'s, kept on the Mac
+lodka box npm i -g @anthropic-ai/claude-code @openai/codex   # agents stay in the box
+lodka box claude                     # or codex, or any command; lodka box alone opens bash
+lodka box fetch                      # the box's branches here as box/*: git merge box/main
+lodka box stop
+lodka box delete                     # the box, with all in it
+```
+
+`lodka box key NAME` takes a key for `anthropic`, `openai` or `gemini` from stdin; the agent
+gets their base URL and key variables (`ANTHROPIC_BASE_URL`, `OPENAI_API_KEY`, ...) set for the
+gateway. The box has a Docker of its own, so the agent can run containers; nothing in it
+publishes a port on the Mac. More in lodka.conf:
+
+```conf
+# hosts a box reaches besides lodka's list: a name, *.domain, or * for any public host
+allow = api.example.com
+allow = *.example.org
+# an API for the gateway: NAME URL [HEADER], as $DEEPSEEK_BASE_URL with $DEEPSEEK_API_KEY
+key = deepseek https://api.deepseek.com
+```
 
 ## ⚖️ Compared to Docker Desktop, OrbStack and Colima
 
