@@ -353,9 +353,12 @@ fn migrate(text: &str) -> String {
 
   let shares: Vec<_> = text.lines().filter_map(entry).filter(|x| x.0 == "share").collect();
   let only_home = shares == [("share", "~")];
+  // The last `rosetta` line counts.
+  let rosetta = text.lines().rev().filter_map(entry).find(|x| x.0 == "rosetta");
+  let rosetta_on = rosetta == Some(("rosetta", "true"));
   let keep = text.lines().filter(|x| match entry(x) {
     _ if OLD.contains(&x.trim()) => false,
-    Some(("rosetta", "true")) => false,
+    Some(("rosetta", _)) => !rosetta_on,
     Some(("share", _)) => !only_home,
     _ => true,
   });
@@ -466,6 +469,15 @@ mod tests {
       (
         v02("cpus = 2\nmemory = 4\ndisk = 64\n", "share = ~/Code\n", &rosetta),
         "cpus = 2\nmemory = 4\ndisk = 64\nshare = ~/Code\n",
+      ),
+      // Two rosetta lines, the last counting: gone when it's on, kept when it's off.
+      (
+        v02("cpus = 2\nmemory = 4\ndisk = 64\n", "", "rosetta = false\nrosetta = true\n"),
+        "cpus = 2\nmemory = 4\ndisk = 64\n",
+      ),
+      (
+        v02("cpus = 2\nmemory = 4\ndisk = 64\n", "", "rosetta = true\nrosetta = false\n"),
+        "cpus = 2\nmemory = 4\ndisk = 64\nrosetta = true\nrosetta = false\n",
       ),
       // A comment of the user's and a read-only home: kept.
       (
