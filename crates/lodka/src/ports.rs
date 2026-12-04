@@ -16,6 +16,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use std::{io, thread};
 
@@ -102,6 +103,8 @@ impl Ports {
 struct Fwd {
   stop: Arc<AtomicBool>,
   addr: SocketAddr,
+  /// The thread in `accept`, which owns the listener.
+  thread: Option<JoinHandle<()>>,
 }
 
 impl Fwd {
@@ -112,15 +115,22 @@ impl Fwd {
     let name = format!("port-{}", addr.port());
     thread::Builder::new().name(name.clone()).spawn(move || serve(rx, addr, &dial))?;
     // Should this one fail, `serve` ends as `tx` drops.
-    thread::Builder::new().name(name).spawn(move || accept(l, addr, &tx, &s))?;
-    Ok(Fwd { stop, addr })
+    let thread = thread::Builder::new().name(name).spawn(move || accept(l, addr, &tx, &s))?;
+    Ok(Fwd { stop, addr, thread: Some(thread) })
   }
 }
 
 impl Drop for Fwd {
+  /// Returns with the listener closed: a container replaced on its port has its proxy ask for
+  /// the port again at once, and the old listener in the way failed its start.
   fn drop(&mut self) {
     self.stop.store(true, Ordering::Release);
-    let _ = TcpStream::connect(self.addr); // wakes `accept`, which sees `stop`
+    // Woken, `accept` sees `stop` and returns, which closes the listener.
+    if TcpStream::connect(self.addr).is_ok()
+      && let Some(x) = self.thread.take()
+    {
+      let _ = x.join();
+    }
   }
 }
 
@@ -245,7 +255,6 @@ mod tests {
     assert_eq!(&buf, b"ping");
 
     ports.update(&[]);
-    thread::sleep(std::time::Duration::from_millis(50));
     assert!(TcpListener::bind(("127.0.0.1", free)).is_ok());
   }
 
@@ -348,6 +357,19 @@ mod tests {
     ports.update(&[port]);
     assert_eq!(ports.open[&port].len(), 2);
     assert!(ports.failed.is_empty());
+  }
+
+  #[test]
+  fn rebinds_a_port_just_closed() {
+    // A container replaced on its port: the guest's scan drops the port, then the new
+    // container's proxy asks for it at once.
+    let dial: Dial = Arc::new(|_| Ok(UnixStream::pair()?.0));
+    let mut ports = Ports::new(dial);
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    for _ in 0..100 {
+      assert_eq!(ports.bind(port), Ok(()));
+      ports.update(&[]);
+    }
   }
 
   #[test]
