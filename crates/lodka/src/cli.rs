@@ -303,7 +303,7 @@ pub fn delete(force: bool) -> io::Result<()> {
       return Err(bad("delete: this deletes all images, containers and volumes; add --force"));
     }
 
-    let ask = "Delete the VM's disk with all images, containers and volumes?";
+    let ask = "Delete the VM's disk with all images, containers and volumes, and its sizes?";
     print!("{} {} [y/N] ", ui::yellow("?"), ui::bold(ask));
     io::stdout().flush()?;
     let mut line = String::new();
@@ -328,8 +328,8 @@ pub fn delete(force: bool) -> io::Result<()> {
     Ok(x) => x,
     Err(e) if e.kind() == io::ErrorKind::NotFound => {
       // No folder: no VM made one.
-      ui::note(format!("No VM to delete; the next start: {}", forget_sizes()?));
-      return Ok(());
+      ui::note("No VM to delete");
+      return forget_sizes();
     }
     Err(e) => return Err(e),
   };
@@ -346,22 +346,23 @@ pub fn delete(force: bool) -> io::Result<()> {
     }
   }
 
-  let next = forget_sizes()?;
   if had {
-    ui::ok(format!("Deleted the VM's disk; the next start: {next}"));
+    ui::ok("Deleted the VM's disk");
   } else {
-    ui::note(format!("No VM to delete; the next start: {next}"));
+    ui::note("No VM to delete");
   }
 
-  Ok(())
+  forget_sizes()
 }
 
 /// Drops the sizes from lodka.conf, as the VM made with them is gone: the next one gets the
-/// defaults, or its start's flags. The sizes it gets.
-fn forget_sizes() -> io::Result<String> {
+/// defaults, or its start's flags, which it says. Last, so a lodka.conf it can't read fails the
+/// delete only once the disk is gone.
+fn forget_sizes() -> io::Result<()> {
   let conf = dirs::without(&dirs::conf()?, &dirs::SIZES);
   dirs::save_conf(&conf)?;
-  Ok(Settings::parse(&conf)?.sizes())
+  ui::note(format!("The next start: {}", Settings::parse(&conf)?.sizes()));
+  Ok(())
 }
 
 // MARK: Helpers

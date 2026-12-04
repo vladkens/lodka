@@ -398,7 +398,7 @@ mod tests {
 
   #[test]
   fn conf_lines() {
-    // A start with no flags changes nothing; a flag sets its line, keeping the rest as written.
+    // No flag, the text as it is; a flag sets its line, keeping the rest as written.
     let text = "# mine\nshare = ~/Code\n cpus=3 \ncpus = 5\nrosetta = false";
     for (name, value, want) in [
       ("memory", 8, "# mine\nshare = ~/Code\n cpus=3 \ncpus = 5\nrosetta = false\nmemory = 8\n"),
@@ -466,6 +466,11 @@ mod tests {
       (
         v02("cpus = 2\nmemory = 4\ndisk = 64\n", "share = ~/Code\n", &rosetta),
         "cpus = 2\nmemory = 4\ndisk = 64\nshare = ~/Code\n",
+      ),
+      // A comment of the user's and a read-only home: kept.
+      (
+        v02("cpus = 2\n# mine\nmemory = 4\ndisk = 64\n", "share = ~:ro\n", &rosetta),
+        "cpus = 2\n# mine\nmemory = 4\ndisk = 64\nshare = ~:ro\n",
       ),
     ] {
       assert_eq!(migrate(&old), want, "{old}");
