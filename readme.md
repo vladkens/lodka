@@ -71,15 +71,20 @@ lodka delete                       # the disk, with all images, containers and v
 ## 📂 Folders
 
 The VM has your home at the same path, read-write, but not `~/Library` (keychains, browsers'
-cookies, mail) or the dot names in `~` (`~/.ssh`, `~/.aws`, `~/.zshrc`). `share` lines in
-`~/.config/lodka/lodka.conf` share exactly what they list instead, from the next `lodka start`:
+cookies, mail) or the dot names in `~` (`~/.ssh`, `~/.aws`, `~/.zshrc`), and the Mac's `/tmp`
+and your `$TMPDIR`, as Docker Desktop does. A path outside them fails in `docker run -v`, rather
+than mounting an empty folder. `share` lines in `~/.config/lodka/lodka.conf` share exactly what
+they list instead, from the next `lodka start`; a lodka.conf saved by lodka 0.2 lists the home
+alone:
 
 ```conf
 # the default
 share = ~
+share = /tmp
+share = $TMPDIR
 # read-only, though under a hidden name
 share = ~/.config/gh:ro
-# only folders under /Users and /Volumes
+# only folders under /Users, /Volumes, /tmp and /var/folders
 share = /Volumes/Data
 # or nothing: share = none
 ```
