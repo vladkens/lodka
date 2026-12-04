@@ -24,6 +24,8 @@ const START_WAIT: Duration = Duration::from_secs(120);
 /// How long `stop` waits for the VM: the guest's power off, which waits for the containers' stop
 /// timeouts, then the VM's own end.
 const STOP_WAIT: Duration = Duration::from_secs(POWEROFF_WAIT.as_secs() + 10);
+/// How long a stop goes before `lodka stop` says what it waits for.
+const STOP_NOTE: Duration = Duration::from_secs(2);
 /// How long `ssh` waits for the guest's address: DHCP gives it a moment after Docker is up.
 const ADDR_WAIT: Duration = Duration::from_secs(10);
 
@@ -123,8 +125,15 @@ pub fn stop(force: bool) -> io::Result<()> {
     return Err(io::Error::last_os_error());
   }
 
+  // A second stop, or `lodka delete`, waits for the first: the VM ignores its SIGTERM.
   let t0 = Instant::now();
+  let mut told = force;
   while running().is_some() {
+    if !told && t0.elapsed() > STOP_NOTE {
+      ui::note("Waiting for the containers to stop; lodka stop --force kills the VM");
+      told = true;
+    }
+
     if t0.elapsed() > STOP_WAIT {
       let wait = STOP_WAIT.as_secs();
       return Err(bad(format!("the VM did not stop in {wait}s: lodka stop --force kills it")));

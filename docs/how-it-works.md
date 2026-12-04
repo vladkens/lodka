@@ -18,7 +18,8 @@
   and keeps them running, and tells lodka the guest's address and listening ports. At boot it
   takes the Mac's time zone, and puts a link to dockerd's socket at the path of the Mac's, which
   containers mount (Testcontainers). As the VM stops, dockerd gets up to 90 s, as systemd gives
-  it, to stop the containers within their stop timeouts.
+  it, to stop the containers within their stop timeouts; a second `lodka stop` waits for the
+  first, and only `--force` cuts it short.
 - Out of memory in the guest, the kernel kills any container's or `lodka ssh` session's process
   before dockerd and what it starts (containerd, the shims, docker-proxy, a build's RUN steps):
   those run at oom_score_adj -500, as Docker's packages set it; udhcpc and sshd's listener at

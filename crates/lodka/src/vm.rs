@@ -463,8 +463,7 @@ fn block_signals() -> libc::sigset_t {
   }
 }
 
-/// The first signal asks the guest to power off and stops the VM if it hasn't in a while; a
-/// second one stops it at once.
+/// The first signal asks the guest to power off and stops the VM if it hasn't in a while.
 fn watch_signals(set: libc::sigset_t, ctl: Arc<Control>, stopper: Stopper) -> io::Result<()> {
   let run = move || {
     let mut asked = false;
@@ -472,23 +471,43 @@ fn watch_signals(set: libc::sigset_t, ctl: Arc<Control>, stopper: Stopper) -> io
       let mut sig = 0;
       // SAFETY: waits for one of the signals in `set`, blocked in every thread.
       unsafe { libc::sigwait(&set, &mut sig) };
-      if asked || !ctl.send(&Ctl::Poweroff) {
-        stopper.stop(Stop::Poweroff);
-        continue;
-      }
 
-      asked = true;
-      let stopper = stopper.clone();
-      thread::spawn(move || {
-        thread::sleep(POWEROFF_WAIT);
-        eprintln!("lodka: the guest did not power off, stopping it");
-        stopper.stop(Stop::Poweroff);
-      });
+      match step(asked, || ctl.send(&Ctl::Poweroff)) {
+        Step::Wait => eprintln!("lodka: stopping already"),
+        Step::Stop => stopper.stop(Stop::Poweroff),
+        Step::Asked => {
+          asked = true;
+          let stopper = stopper.clone();
+          thread::spawn(move || {
+            thread::sleep(POWEROFF_WAIT);
+            eprintln!("lodka: the guest did not power off, stopping it");
+            stopper.stop(Stop::Poweroff);
+          });
+        }
+      }
     }
   };
 
   thread::Builder::new().name("signals".into()).spawn(run)?;
   Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+  Asked,
+  Stop,
+  Wait,
+}
+
+/// What a signal does: asks the guest to power off, or stops the VM when it can't be asked. One
+/// after the guest was asked waits for it, so a second `lodka stop`, or `lodka delete`, doesn't
+/// kill the containers in their stop timeouts: only `lodka stop --force`'s SIGKILL cuts it short.
+fn step(asked: bool, ask: impl FnOnce() -> bool) -> Step {
+  if asked {
+    return Step::Wait;
+  }
+
+  if ask() { Step::Asked } else { Step::Stop }
 }
 
 #[cfg(test)]
@@ -497,6 +516,13 @@ mod tests {
 
   use super::*;
   use crate::share::{Device, Folder};
+
+  #[test]
+  fn a_second_signal_waits_for_the_first() {
+    assert_eq!(step(false, || true), Step::Asked);
+    assert_eq!(step(false, || false), Step::Stop);
+    assert_eq!(step(true, || panic!("asked again")), Step::Wait);
+  }
 
   #[test]
   fn the_socket_shows_in_a_shared_home() {
