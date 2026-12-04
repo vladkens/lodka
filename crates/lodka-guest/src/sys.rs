@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn cstr(s: &str) -> CString {
   CString::new(s).unwrap_or_default()
@@ -101,19 +102,27 @@ pub fn sethostname(name: &str) -> io::Result<()> {
   check(unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) }, "sethostname")
 }
 
-/// Sets the clock when it is off by more than half a second.
+/// Sets the clock to the Mac's: the first time whatever the gap, as the guest's starts from the
+/// RTC's whole seconds, up to one off, and a file the Mac just wrote looks made in the future
+/// (make's clock skew); then when it is off by more than half a second, as after the Mac slept.
+/// A smaller gap, as the Mac's NTP makes, is slewed away, never a step back. Whether it was set.
 pub fn set_time(secs: u64, nanos: u32) -> io::Result<bool> {
+  static SET: AtomicBool = AtomicBool::new(false);
   let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
   // SAFETY: fills one timespec.
   unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut now) };
   let off = (now.tv_sec - secs as i64) as f64 + (now.tv_nsec - nanos as i64) as f64 / 1e9;
-  if off.abs() < 0.5 {
+  if off.abs() < 0.5 && SET.load(Ordering::Relaxed) {
+    let delta = libc::timeval { tv_sec: 0, tv_usec: (-off * 1e6) as _ };
+    // SAFETY: one valid timeval; the adjustment left from before isn't asked for.
+    check(unsafe { libc::adjtime(&delta, std::ptr::null_mut()) }, "adjtime")?;
     return Ok(false);
   }
 
   let ts = libc::timespec { tv_sec: secs as i64, tv_nsec: nanos as i64 };
   // SAFETY: one valid timespec.
   check(unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) }, "clock_settime")?;
+  SET.store(true, Ordering::Relaxed);
   Ok(true)
 }
 
