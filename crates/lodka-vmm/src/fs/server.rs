@@ -654,6 +654,25 @@ impl Server {
       return (out, named(names));
     };
 
+    // Of a file no longer at the path, saved over or removed, with another there now: that one's
+    // own event tells of it. On a volume found by path the node is the path's already.
+    if let Some(file) = e.file
+      && file != st.ino
+      && flags & MOVED != 0
+      && self.nodes.lock().unwrap().vols.get(&st.dev) != Some(&true)
+    {
+      out.extend(self.replaced(file, &st).map(|x| inval_inode(x, 0)));
+      let names = spellings(name);
+      if flags & REMOVED != 0
+        && !moving
+        && let Some(parent) = parent
+      {
+        out.extend(names.iter().map(|x| deleted(parent, x, is_dir)));
+      }
+
+      return (out, named(names));
+    }
+
     let known = self.known(path, &st);
     if let Some(ino) = known {
       // Contents dropped too, or only the attributes. A folder's contents are its listing, which
@@ -688,6 +707,27 @@ impl Server {
     }
 
     (out, None)
+  }
+
+  /// The node of the file numbered `file`, saved over on the Mac, or removed and made anew, as
+  /// `st`. A single-file bind mount holds it for good: it takes the new file, as on Docker
+  /// Desktop, once the old is gone, if both are regular and the new one has no node.
+  fn replaced(&self, file: u64, st: &Stat) -> Option<u64> {
+    let id = self.nodes.lock().unwrap().keys.get(&(st.dev, file)).copied()?;
+    let gone = matches!(mac::path(st.dev, file), Err(e) if e.raw_os_error() == Some(libc::ENOENT));
+    let mut n = self.nodes.lock().unwrap();
+    let node = n.ids.get(&id)?;
+    let follow = gone
+      && (node.dev, node.ino, node.kind) == (st.dev, file, S_IFREG)
+      && st.kind() == S_IFREG
+      && !n.keys.contains_key(&(st.dev, st.ino));
+    if follow {
+      n.numbered(id, st);
+      // Its attributes are told anew at its next open, its pages dropped.
+      n.ids.get_mut(&id)?.seen = None;
+    }
+
+    Some(id)
   }
 
   /// Serves one request; returns how many bytes of reply it wrote into the chain.
@@ -4951,10 +4991,11 @@ mod tests {
     let mut t = T::with("moves", &["a", "b.tmp", "f/"], rules);
     let root = abi::ROOT_ID;
 
-    // An editor's save: b.tmp onto a.
-    let tmp = ino(&t, "b.tmp");
+    // An editor's save: b.tmp onto a, FSEvents' event of the file replaced last.
+    let (a, tmp) = (ino(&t, "a"), ino(&t, "b.tmp"));
     std::fs::rename(t.dir.join("b.tmp"), t.dir.join("a")).unwrap();
-    let saved = [event(&t, "b.tmp", 0x1900, tmp), event(&t, "a", 0x800, tmp)];
+    let saved =
+      [event(&t, "b.tmp", 0x1900, tmp), event(&t, "a", 0x800, tmp), event(&t, "a", 0x1900, a)];
     assert_eq!(notes(&t.s.changed(&saved)), [format!("move {root} b.tmp {root} a 0")]);
 
     // A file the guest knows, and a folder.
@@ -4993,6 +5034,66 @@ mod tests {
       notes(&n),
       [format!("inode {node}"), format!("entry {root} d"), format!("entry {root} e")]
     );
+  }
+
+  /// A file the Mac saves over stays its node, which a single-file bind mount holds for good
+  /// (compat.py's F7), as does one removed and made anew, told after both; not one moved away,
+  /// nor a folder, nor where the new file has a node.
+  #[test]
+  fn files_saved_over_on_the_mac_stay_their_nodes() {
+    let mut t = T::with("saved-over", &["conf", "d/"], Rules::new(false));
+    let root = abi::ROOT_ID;
+    let conf = t.lookup(root, "conf").unwrap().nodeid;
+    assert_eq!(read(&mut t, conf).unwrap(), b"secret");
+
+    let old = ino(&t, "conf");
+    std::fs::write(t.dir.join("conf.tmp"), b"v2").unwrap();
+    let new = ino(&t, "conf.tmp");
+    std::fs::rename(t.dir.join("conf.tmp"), t.dir.join("conf")).unwrap();
+    assert_eq!(getattr(&mut t, conf).unwrap_err(), ESTALE);
+    let saved = [
+      event(&t, "conf.tmp", 0x1900, new),
+      event(&t, "conf", 0x800, new),
+      event(&t, "conf", 0x1900, old),
+    ];
+    let n = t.s.changed(&saved);
+    assert_eq!(notes(&n), [format!("move {root} conf.tmp {root} conf 0"), format!("inode {conf}")]);
+    assert_eq!(read(&mut t, conf).unwrap(), b"v2");
+    assert_eq!(getattr(&mut t, conf).unwrap().ino, new);
+    assert_eq!(t.lookup(root, "conf").unwrap().nodeid, conf);
+
+    // Removed, then made anew.
+    std::fs::remove_file(t.dir.join("conf")).unwrap();
+    std::fs::write(t.dir.join("conf"), b"v3").unwrap();
+    let made = ino(&t, "conf");
+    let n = t.s.changed(&[event(&t, "conf", 0x1200, new), event(&t, "conf", 0x1100, made)]);
+    let (inode, delete) = (format!("inode {conf}"), format!("delete {root} conf"));
+    assert_eq!(notes(&n), [inode.clone(), delete, inode, format!("entry {root} conf")]);
+    assert_eq!(read(&mut t, conf).unwrap(), b"v3");
+
+    // Moved away, as vim keeps a backup, and another file made by the name.
+    std::fs::rename(t.dir.join("conf"), t.dir.join("conf~")).unwrap();
+    std::fs::write(t.dir.join("conf"), b"v4").unwrap();
+    let n = t.s.changed(&[event(&t, "conf", 0x800, made), event(&t, "conf~", 0x800, made)]);
+    assert_eq!(notes(&n).last().unwrap(), &format!("move {root} conf {root} conf~ {conf}"));
+    assert_eq!(read(&mut t, conf).unwrap(), b"v3");
+    assert_ne!(t.lookup(root, "conf").unwrap().nodeid, conf);
+
+    // The new file with a node of its own already, and a folder.
+    let v4 = t.lookup(root, "conf").unwrap().nodeid;
+    let backup = ino(&t, "conf~");
+    std::fs::rename(t.dir.join("conf"), t.dir.join("conf~")).unwrap();
+    t.s.changed(&[event(&t, "conf~", 0x800, backup)]);
+    assert_eq!(getattr(&mut t, conf).unwrap_err(), ESTALE);
+    assert_eq!(read(&mut t, v4).unwrap(), b"v4");
+
+    let d = t.lookup(root, "d").unwrap().nodeid;
+    let folder = ino(&t, "d");
+    std::fs::remove_dir(t.dir.join("d")).unwrap();
+    std::fs::create_dir(t.dir.join("d")).unwrap();
+    let n = t.s.changed(&[event(&t, "d", 0x20200, folder)]);
+    assert_eq!(notes(&n), [format!("inode {d}"), format!("delete {root} d dir")]);
+    assert_eq!(getattr(&mut t, d).unwrap_err(), ESTALE);
   }
 
   /// What a container does in a shared folder (compat.py's F17): lists, reads, writes, makes,
