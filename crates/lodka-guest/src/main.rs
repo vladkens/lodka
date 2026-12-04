@@ -294,7 +294,13 @@ fn link_sock(path: &Path, to: &Path) -> io::Result<()> {
     return Err(io::Error::other("not a socket's path"));
   };
 
-  let dir = lodka_proto::walk(dir, |x| fs::read_link(x).ok()).pop().map_or(dir.into(), |x| x.0);
+  // The kernel looks up a folder the path leaves by `..` too: it must be there.
+  let mut walk = lodka_proto::walk(dir, |x| fs::read_link(x).ok());
+  if let Some((x, _)) = walk.iter().find(|x| !x.1 && !x.0.is_dir()) {
+    return Err(io::Error::other(format!("{}: no such folder on the way", x.display())));
+  }
+
+  let dir = walk.pop().map_or(dir.into(), |x| x.0);
   let mut top = dir.as_path();
   while !top.is_dir() {
     top = top.parent().unwrap_or(Path::new("/"));
@@ -323,7 +329,11 @@ fn link_sock(path: &Path, to: &Path) -> io::Result<()> {
   }
 
   fs::create_dir_all(&dir)?;
-  symlink(to, dir.join(name))
+  symlink(to, dir.join(name))?;
+  match fs::read_link(path) {
+    Ok(x) if x == to => Ok(()),
+    _ => Err(io::Error::other(format!("made at {}, not found here", dir.display()))),
+  }
 }
 
 /// Whether lodka says the data disk is blank, none of it on the Mac yet: a disk only gets a file
@@ -631,6 +641,9 @@ mod tests {
     link_sock(&tmp.join("link/lodka/docker.sock"), Path::new("/run/docker.sock")).unwrap();
     let made = tmp.join("away/lodka/docker.sock");
     assert_eq!(fs::read_link(made).unwrap(), Path::new("/run/docker.sock"));
+    // A folder left by `..` that isn't there: the kernel finds nothing past it.
+    symlink("missing/../away2", tmp.join("link2")).unwrap();
+    assert!(link_sock(&tmp.join("link2/docker.sock"), Path::new("/run/docker.sock")).is_err());
     for x in ["", "docker.sock", "/", "/x/../docker.sock", "/docker.sock"] {
       assert!(link_sock(Path::new(x), Path::new("/run/docker.sock")).is_err(), "{x}");
     }
