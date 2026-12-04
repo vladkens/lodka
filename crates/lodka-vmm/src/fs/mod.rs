@@ -167,6 +167,8 @@ impl Fs {
     let server = Arc::new(Server::new(root, rules)?.answering(ioctls));
     let wakes = (0..=queues).map(|_| Wake::new().map(Arc::new)).collect::<io::Result<_>>()?;
     let notes = Arc::new(Notes { pending: Mutex::default(), wake: Arc::new(Wake::new()?) });
+    let n = notes.clone();
+    server.telling(Box::new(move |x| n.send(x)));
     let (s, n) = (server.clone(), notes.clone());
     let changed = Box::new(move |events: &[watch::Event]| n.send(s.changed(events)));
     match watch::start(server.root(), changed) {

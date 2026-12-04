@@ -14,8 +14,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::Ioctls;
 use super::abi::{self, Pod};
@@ -84,6 +84,12 @@ const NODES: usize = 4 << 20;
 /// Files made on the Mac that the guest heard of before it had nodes for them, kept for when it
 /// does: past this many, forgotten.
 const TOLD: usize = 16 << 10;
+/// Missing names the guest caches as long as a name, kept for when a file is made by another
+/// spelling (`Misses`), some 100 bytes each: past this many, a miss is cached for no time.
+const MISSES: usize = 128 << 10;
+
+/// Where the notifications of the guest's own changes go, as `changed`'s do.
+pub type Tell = Box<dyn Fn(Vec<Vec<u8>>) + Send + Sync>;
 
 pub struct Server {
   root: CString,
@@ -113,6 +119,8 @@ pub struct Server {
   moves: AtomicU64,
   /// The ioctls answered, on one file.
   ioctls: Option<Ioctls>,
+  misses: Mutex<Misses>,
+  tell: OnceLock<Tell>,
 }
 
 #[derive(Clone, Copy)]
@@ -156,6 +164,16 @@ struct Nodes {
   next: u64,
   /// Files without a node the guest was told were made, by `(dev, ino)`: at most TOLD.
   told: HashSet<(i32, u64)>,
+}
+
+/// Missing names the guest trusts for long, by folder node and the name folded as the volume
+/// compares names (`mac::fold`), for a file made by another spelling (`found`). Two generations,
+/// each a TTL long: the older goes as one begins, a TTL after the last of it was told.
+#[derive(Default)]
+struct Misses {
+  new: HashMap<(u64, Vec<u8>), Vec<Vec<u8>>>,
+  old: HashMap<(u64, Vec<u8>), Vec<Vec<u8>>>,
+  since: Option<Instant>,
 }
 
 /// A node found by its file, and on a volume found by path the node's path, which must still
@@ -471,6 +489,8 @@ impl Server {
       changes: AtomicU64::new(0),
       moves: AtomicU64::new(0),
       ioctls: None,
+      misses: Mutex::default(),
+      tell: OnceLock::new(),
     })
   }
 
@@ -488,6 +508,19 @@ impl Server {
   /// FSEvents reports the Mac's changes to the guest from now on: it may cache for long.
   pub fn watched(&self) {
     self.watched.store(true, Ordering::Relaxed);
+  }
+
+  /// Sends the notifications of the guest's own changes through `f`.
+  pub fn telling(&self, f: Tell) {
+    let _ = self.tell.set(f);
+  }
+
+  fn tell(&self, notes: Vec<Vec<u8>>) {
+    if let Some(f) = self.tell.get()
+      && !notes.is_empty()
+    {
+      f(notes);
+    }
   }
 
   fn ttl(&self) -> Duration {
@@ -691,6 +724,7 @@ impl Server {
 
     let names = spellings(name);
     let Some(parent) = parent else { return (out, None) };
+    out.extend(self.found(parent, name, &names));
     if moving {
       return (out, Some((parent, names)));
     }
@@ -1544,8 +1578,13 @@ impl Server {
     let dir = self.dir(parent)?;
     match self.entry_at(parent, &dir, name, false) {
       // No such name, cached as long as a name: FSEvents tells the guest when it appears, in the
-      // spellings it notes, so not one mixed (`é` and `o` with U+0308).
-      Err(ENOENT) if self.watched.load(Ordering::Relaxed) && noted(name.to_bytes()) => {
+      // spellings it notes, so not one mixed (`é` and `o` with U+0308); in another case or
+      // normalization, `found` does.
+      Err(ENOENT)
+        if self.watched.load(Ordering::Relaxed)
+          && noted(name.to_bytes())
+          && self.missed(parent, name.to_bytes()) =>
+      {
         reply(&abi::EntryOut {
           entry_valid: self.ttl().as_secs(),
           entry_valid_nsec: self.ttl().subsec_nanos(),
@@ -1554,6 +1593,49 @@ impl Server {
       }
       x => x,
     }
+  }
+
+  /// Keeps that the guest was told `name` is missing in the folder node `parent`, for as long as
+  /// it trusts that: false past MISSES, and it isn't told to trust it.
+  fn missed(&self, parent: u64, name: &[u8]) -> bool {
+    let key = (parent, mac::fold(name));
+    let mut m = self.misses.lock().unwrap();
+    if m.since.is_none_or(|x| x.elapsed() >= TTL) {
+      m.old = std::mem::take(&mut m.new);
+      m.since = Some(Instant::now());
+    }
+
+    if m.new.len() + m.old.len() >= MISSES && !m.new.contains_key(&key) {
+      return false;
+    }
+
+    let names = m.new.entry(key).or_default();
+    if !names.iter().any(|x| x == name) {
+      names.push(name.to_vec());
+    }
+
+    true
+  }
+
+  /// The guest's notes for `name`, now in the folder node `parent`: the names it was told are
+  /// missing there that the volume finds it by, in another case or normalization, but `told`,
+  /// each dropped with nothing told, as inotify hears of the file by its own name.
+  fn found(&self, parent: u64, name: &[u8], told: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let none = |m: &Misses| m.new.is_empty() && m.old.is_empty();
+    if none(&self.misses.lock().unwrap()) {
+      return Vec::new();
+    }
+
+    let key = (parent, mac::fold(name));
+    let mut m = self.misses.lock().unwrap();
+    let mut names = m.new.remove(&key).unwrap_or_default();
+    names.extend(m.old.remove(&key).unwrap_or_default());
+    drop(m);
+
+    names.sort();
+    names.dedup();
+    let names = names.iter().filter(|x| !told.contains(x));
+    names.map(|x| inval_entry(parent, x, abi::INVAL_QUIET)).collect()
   }
 
   /// The entry for `name` in the directory node `parent`, open as `dir`; a lookup for the guest,
@@ -1582,6 +1664,7 @@ impl Server {
 
     if made {
       self.told(e.nodeid);
+      self.tell(self.found(parent, name.to_bytes(), &[name.to_bytes().to_vec()]));
     }
 
     // A change counted between the stat and the node found no node to tell of it: the guest
@@ -1970,6 +2053,10 @@ impl Server {
     let p = self.node(r.h.nodeid)?;
     let mut entry = self.entry(&st, r.h.nodeid, &p, &stored, place)?;
     self.told(entry.nodeid);
+    if made {
+      self.tell(self.found(r.h.nodeid, name.to_bytes(), &[name.to_bytes().to_vec()]));
+    }
+
     // As in `entry_at`.
     if !reached(name.to_bytes(), &stored) {
       (entry.entry_valid, entry.entry_valid_nsec) = (0, 0);
@@ -2243,6 +2330,7 @@ impl Server {
     // onto `readme` beside `Readme` is `Readme`), unless it is the file renamed, a change of
     // case; EEXIST where the rules tell the two apart.
     let place = self.node(to)?.place;
+    let asked = new.to_bytes();
     let renamed = |st: &Stat| {
       mac::stat_at(a.as_raw_fd(), &old).is_ok_and(|(_, x)| (x.dev, x.ino) == (st.dev, st.ino))
     };
@@ -2266,6 +2354,10 @@ impl Server {
     }
 
     self.renamed((from, &old), (to, &new), flags & 2 != 0);
+    if flags & 2 == 0 {
+      self.tell(self.found(to, asked, &[asked.to_vec()]));
+    }
+
     Ok(Out::Bytes(Vec::new()))
   }
 
@@ -5042,6 +5134,36 @@ mod tests {
     std::fs::hard_link(t.dir.join("e"), t.dir.join("h")).unwrap();
     let n = t.s.changed(&[event(&t, "e", 0x900, e), event(&t, "h", 0x900, e)]);
     assert_eq!(notes(&n), [format!("entry {root} e"), format!("entry {root} h")]);
+  }
+
+  /// A missing name the guest trusts as long as a name goes when a file is made by another case
+  /// of it, on the Mac or by the guest, as the volume finds the file by it (compat.py's F12).
+  #[test]
+  fn misses_go_when_another_case_is_made() {
+    let mut t = T::new("misses");
+    t.s.watched();
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let x = told.clone();
+    t.s.telling(Box::new(move |n| x.lock().unwrap().extend(n)));
+    let root = abi::ROOT_ID;
+    for x in ["readme", "README", "Readme", "notes", "dir", "new"] {
+      assert_eq!(t.lookup(root, x).unwrap().nodeid, 0);
+    }
+
+    std::fs::write(t.dir.join("Readme"), b"").unwrap();
+    let n = t.s.changed_at(&t.mac_path("Readme"), 0x100);
+    let quiet = |x: &str| format!("entry {root} {x} quiet");
+    assert_eq!(notes(&n), [quiet("README"), quiet("readme"), format!("entry {root} Readme")]);
+    assert!(
+      notes(&t.s.changed_at(&t.mac_path("Readme"), 0x100)).iter().all(|x| x != &quiet("readme"))
+    );
+
+    let c = abi::CreateIn { flags: 0o102, mode: 0o100644, ..Default::default() };
+    assert_eq!(t.call(abi::CREATE, root, &cat(&[abi::bytes(&c), &z("Notes")]), 256).0, 0);
+    let m = abi::MkdirIn { mode: 0o755, umask: 0 };
+    assert_eq!(t.call(abi::MKDIR, root, &cat(&[abi::bytes(&m), &z("DIR")]), 256).0, 0);
+    assert_eq!(t.rename(root, "Notes", root, "NEW"), 0);
+    assert_eq!(notes(&told.lock().unwrap()), [quiet("notes"), quiet("dir"), quiet("new")]);
   }
 
   /// A file the Mac saves over stays its node, which a single-file bind mount holds for good
