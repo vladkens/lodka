@@ -300,8 +300,11 @@ mod tests {
 
   #[test]
   fn forwards_a_low_port() {
-    // A port below 1024 free on every address: macOS refuses it on 127.0.0.1 to all but root.
-    let free = |p| TcpListener::bind((Ipv4Addr::UNSPECIFIED, p)).is_ok();
+    // A port below 1024 free on every address: macOS refuses it on 127.0.0.1 to all but root, so
+    // the loopback is checked by connecting. std binds with SO_REUSEADDR, which takes 0.0.0.0
+    // while a program holds 127.0.0.1 (a CI runner had 900).
+    let taken = |p| LOCAL.iter().any(|&ip| TcpStream::connect((ip, p)).is_ok());
+    let free = |p| TcpListener::bind((Ipv4Addr::UNSPECIFIED, p)).is_ok() && !taken(p);
     let port = (900..1024).find(|&p| free(p)).unwrap();
     let dial: Dial = Arc::new(|_| {
       let (a, mut b) = UnixStream::pair()?;
