@@ -76,6 +76,12 @@ impl Rules {
     self.dirs[i].class = Some(mode(ro));
   }
 
+  /// A folder walked through, as one on the way to a rule: a lookup in it finds it, and it
+  /// shows nothing more than it would.
+  pub fn way(&mut self, rel: &Path) {
+    self.dir(rel);
+  }
+
   fn dir(&mut self, rel: &Path) -> usize {
     let mut at = 0;
     for c in rel.components() {

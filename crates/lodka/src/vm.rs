@@ -2,7 +2,7 @@
 //! The process that runs the VM (`lodka _vm`, started by `lodka start`): makes the disk, the SSH
 //! key and the network on first use, boots the guest, serves Docker's socket and the control
 //! channel, forwards the guest's ports to the Mac's localhost, and powers the guest off cleanly
-//! on SIGTERM.
+//! on SIGTERM. Tells the guest at boot the Mac's time zone and where its Docker socket is.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -12,17 +12,20 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 
-use lodka_proto::{CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_PORT, ROSETTA_ARG, ROSETTA_TAG};
+use lodka_proto::{
+  CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_PORT, POWEROFF_WAIT, ROSETTA_ARG, ROSETTA_TAG,
+};
 use lodka_vmm::balloon::Balloon;
 use lodka_vmm::blk::Blk;
 use lodka_vmm::console::{Console, Rng};
-use lodka_vmm::fs::Fs;
+use lodka_vmm::fs::{Fs, Rules};
 use lodka_vmm::machine::{Config, Machine, Stop, Stopper};
 use lodka_vmm::net::Net;
 use lodka_vmm::rosetta;
@@ -32,14 +35,15 @@ use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir};
 use crate::ports::{ACCEPT_AGAIN, Dial, Ports};
 use crate::{bad, share};
 
-/// How long the guest gets to power off after SIGTERM before the VM is stopped.
-const POWEROFF_WAIT: Duration = Duration::from_secs(15);
 /// How often the guest's clock is set from the Mac's; it stands still while the Mac sleeps.
 const TIME_EVERY: Duration = Duration::from_secs(30);
 /// How long a control line may wait for the guest to take it.
 const SEND_WAIT: Duration = Duration::from_secs(1);
 /// The VM's lock, which a rebooted VM leaves open for the next one in its process.
 const LOCK_FD_VAR: &str = "LODKA_LOCK_FD";
+/// The longest kernel command line: arm64's COMMAND_LINE_SIZE, less its NUL. The kernel cuts
+/// a longer one short.
+const CMDLINE_MAX: usize = 2047;
 
 pub fn serve() -> io::Result<()> {
   let t0 = Instant::now();
@@ -83,6 +87,8 @@ pub fn serve() -> io::Result<()> {
   let home = share::home()?;
   let shares = share::devices(&s.shares, &home)?;
   fs::write(dirs::shares_file(), share::describe(&s.shares, &home).join("\n") + "\n")?;
+  let folders: String = folders(&shares).map(|x| format!("{}\0", x.path.display())).collect();
+  fs::write(dirs::folders_file(), folders)?;
   if !shares.is_empty() {
     cmdline += &format!(" {}", share::cmdline(&shares));
   }
@@ -93,6 +99,27 @@ pub fn serve() -> io::Result<()> {
   if rosetta.is_some() {
     cmdline += &format!(" {ROSETTA_ARG}");
   }
+
+  if let Some(x) = zone().map(|x| lodka_proto::zone_arg(&x)).filter(|x| !x.is_empty()) {
+    cmdline += &format!(" {x}");
+  }
+
+  // Last: the one word the shares may leave no room for.
+  let sock = dirs::docker_sock();
+  let sock = match sock.to_str().map(lodka_proto::sock_arg) {
+    _ if holds_a_share(&shares, &sock) => {
+      eprintln!("lodka: {}: not in the VM, its folder is shared", sock.display());
+      None
+    }
+    Some(x) if cmdline.len() + 1 + x.len() <= CMDLINE_MAX => {
+      cmdline += &format!(" {x}");
+      Some(sock)
+    }
+    _ => {
+      eprintln!("lodka: {}: not in the VM, its path is too long", sock.display());
+      None
+    }
+  };
 
   let memory = s.memory as u64 * GIB;
   let cfg = Config {
@@ -137,7 +164,7 @@ pub fn serve() -> io::Result<()> {
   // The Mac folders shared, each at its own path, so `docker run -v "$PWD:/app"` works from them.
   for (i, x) in shares.iter().enumerate() {
     let tag = lodka_proto::share_tag(i);
-    m.add(Box::new(Fs::new(&tag, &x.root.path, x.rules(&home), queues)?));
+    m.add(Box::new(Fs::new(&tag, &x.root.path, rules(x, &home, sock.as_deref()), queues)?));
   }
 
   if let Some(x) = rosetta {
@@ -172,6 +199,48 @@ pub fn serve() -> io::Result<()> {
   }
 
   Ok(())
+}
+
+/// A shared folder's rules, and Docker's socket when it is in the folder, for the guest to put a
+/// link to its own there (containers mount the path DOCKER_HOST names): only its name shows,
+/// read-only, and the folders on the way, hidden ones too, are walked through, with each link
+/// the guest follows on the way.
+fn rules(dev: &share::Device, home: &Path, sock: Option<&Path>) -> Rules {
+  let mut r = dev.rules(home);
+  let walk = sock.map(|x| lodka_proto::walk(x, |x| fs::read_link(x).ok()));
+  for (x, shown) in walk.unwrap_or_default() {
+    match x.strip_prefix(&dev.root.path) {
+      Ok(rel) if shown => r.add(rel, true),
+      Ok(rel) => r.way(rel),
+      Err(_) => {}
+    }
+  }
+
+  r
+}
+
+/// Whether the folder Docker's socket is in, as its links lead, is a shared folder or holds one,
+/// which a tmpfs over it in the guest would hide; the guest can't tell, as a folder shared inside
+/// another is a rule of its device.
+fn holds_a_share(shares: &[share::Device], sock: &Path) -> bool {
+  let end = lodka_proto::walk(sock, |x| fs::read_link(x).ok()).pop();
+  let Some(dir) = end.as_ref().and_then(|x| x.0.parent()) else { return false };
+  folders(shares).any(|x| x.path.starts_with(dir))
+}
+
+/// Each shared folder: the devices' and those inside them.
+fn folders(shares: &[share::Device]) -> impl Iterator<Item = &share::Folder> {
+  shares.iter().flat_map(|x| std::iter::once(&x.root).chain(&x.inner))
+}
+
+/// The Mac's time zone, its IANA name, from where /etc/localtime links to among the zone files:
+/// `/var/db/timezone/zoneinfo/Europe/Berlin`.
+fn zone() -> Option<String> {
+  zone_of(&fs::read_link("/etc/localtime").ok()?).map(String::from)
+}
+
+fn zone_of(link: &Path) -> Option<&str> {
+  link.to_str()?.rsplit_once("/zoneinfo/").map(|x| x.1)
 }
 
 /// Rosetta's folder for the guest, which runs x86-64 images through it, and how `lodka status`
@@ -426,8 +495,7 @@ fn block_signals() -> libc::sigset_t {
   }
 }
 
-/// The first signal asks the guest to power off and stops the VM if it hasn't in a while; a
-/// second one stops it at once.
+/// The first signal asks the guest to power off and stops the VM if it hasn't in a while.
 fn watch_signals(set: libc::sigset_t, ctl: Arc<Control>, stopper: Stopper) -> io::Result<()> {
   let run = move || {
     let mut asked = false;
@@ -435,18 +503,20 @@ fn watch_signals(set: libc::sigset_t, ctl: Arc<Control>, stopper: Stopper) -> io
       let mut sig = 0;
       // SAFETY: waits for one of the signals in `set`, blocked in every thread.
       unsafe { libc::sigwait(&set, &mut sig) };
-      if asked || !ctl.send(&Ctl::Poweroff) {
-        stopper.stop(Stop::Poweroff);
-        continue;
-      }
 
-      asked = true;
-      let stopper = stopper.clone();
-      thread::spawn(move || {
-        thread::sleep(POWEROFF_WAIT);
-        eprintln!("lodka: the guest did not power off, stopping it");
-        stopper.stop(Stop::Poweroff);
-      });
+      match step(asked, || ctl.send(&Ctl::Poweroff)) {
+        Step::Wait => eprintln!("lodka: stopping already"),
+        Step::Stop => stopper.stop(Stop::Poweroff),
+        Step::Asked => {
+          asked = true;
+          let stopper = stopper.clone();
+          thread::spawn(move || {
+            thread::sleep(POWEROFF_WAIT);
+            eprintln!("lodka: the guest did not power off, stopping it");
+            stopper.stop(Stop::Poweroff);
+          });
+        }
+      }
     }
   };
 
@@ -454,14 +524,128 @@ fn watch_signals(set: libc::sigset_t, ctl: Arc<Control>, stopper: Stopper) -> io
   Ok(())
 }
 
+#[derive(Debug, PartialEq)]
+enum Step {
+  Asked,
+  Stop,
+  Wait,
+}
+
+/// What a signal does: asks the guest to power off, or stops the VM when it can't be asked. One
+/// after the guest was asked waits for it, so a second `lodka stop`, or `lodka delete`, doesn't
+/// kill the containers in their stop timeouts: only `lodka stop --force`'s SIGKILL cuts it short.
+fn step(asked: bool, ask: impl FnOnce() -> bool) -> Step {
+  if asked {
+    return Step::Wait;
+  }
+
+  if ask() { Step::Asked } else { Step::Stop }
+}
+
 #[cfg(test)]
 mod tests {
   use std::net::{TcpListener, TcpStream};
 
+  use lodka_vmm::fs::Class;
+
   use super::*;
+  use crate::share::{Device, Folder};
+
+  #[test]
+  fn the_socket_keeps_off_a_shared_folder() {
+    let home = Path::new("/Users/me");
+    let sock = Path::new("/Users/me/.local/state/lodka/docker.sock");
+    let dev = |root: &str, inner: &[&str]| Device {
+      root: Folder { path: home.join(root), ro: false },
+      inner: inner.iter().map(|x| Folder { path: home.join(x), ro: false }).collect(),
+    };
+    for x in [".local/state/lodka", ".local/state/lodka/x"] {
+      assert!(holds_a_share(&[dev("", &[x])], sock), "{x}");
+      assert!(holds_a_share(&[dev("", &[]), dev(x, &[])], sock), "{x}");
+    }
+
+    for x in [".local/state", ".local/state/lodka2", "Code"] {
+      assert!(!holds_a_share(&[dev("", &[x])], sock), "{x}");
+    }
+
+    assert!(!holds_a_share(&[dev("", &[])], sock));
+  }
+
+  #[test]
+  fn a_second_signal_waits_for_the_first() {
+    assert_eq!(step(false, || true), Step::Asked);
+    assert_eq!(step(false, || false), Step::Stop);
+    assert_eq!(step(true, || panic!("asked again")), Step::Wait);
+  }
+
+  #[test]
+  fn the_socket_shows_in_a_shared_home() {
+    let home = Path::new("/Users/me");
+    let dev = Device { root: Folder { path: home.into(), ro: false }, inner: vec![] };
+    let r = rules(&dev, home, Some(Path::new("/Users/me/.local/state/lodka/docker.sock")));
+    let class = |x: &str| r.path(x.as_bytes()).class;
+    for x in [".local", ".local/state", ".local/state/lodka"] {
+      assert_eq!(class(x), Class::Traverse, "{x}");
+    }
+
+    assert_eq!(class(".local/state/lodka/docker.sock"), Class::Ro);
+    for x in [".local/state/lodka/lodka.log", ".local/share", ".ssh", "Library"] {
+      assert_eq!(class(x), Class::Hidden, "{x}");
+    }
+
+    assert_eq!(class("Code"), Class::Rw);
+
+    // Elsewhere: the share as it was.
+    for x in ["/private/tmp/x/lodka/docker.sock", "/Users/me2/.local/lodka/docker.sock"] {
+      assert_eq!(rules(&dev, home, Some(Path::new(x))).path(b".local").class, Class::Hidden, "{x}");
+    }
+  }
+
+  /// Links on the way, `~/.local` to `~/.middle` to `~/.final/x/..`: each one shows.
+  #[test]
+  fn the_socket_shows_through_links() {
+    let tmp = env::temp_dir().join(format!("lodka-vm-{}", std::process::id()));
+    fs::create_dir_all(tmp.join(".final/x")).unwrap();
+    fs::create_dir_all(tmp.join(".final/state/lodka")).unwrap();
+    std::os::unix::fs::symlink(".final/x/..", tmp.join(".middle")).unwrap();
+    std::os::unix::fs::symlink(tmp.join(".middle"), tmp.join(".local")).unwrap();
+    let home = tmp.canonicalize().unwrap();
+    let dev = Device { root: Folder { path: home.clone(), ro: false }, inner: vec![] };
+    let r = rules(&dev, &home, Some(&tmp.join(".local/state/lodka/docker.sock")));
+    let class = |x: &str| r.path(x.as_bytes()).class;
+    for x in [".local", ".middle", ".final/state/lodka/docker.sock"] {
+      assert_eq!(class(x), Class::Ro, "{x}");
+    }
+
+    for x in [".final", ".final/x", ".final/state/lodka"] {
+      assert_eq!(class(x), Class::Traverse, "{x}");
+    }
+
+    for x in [".final/other", ".final/x/y", ".other"] {
+      assert_eq!(class(x), Class::Hidden, "{x}");
+    }
+
+    fs::remove_dir_all(&tmp).unwrap();
+  }
+
+  #[test]
+  fn the_zone_from_its_file() {
+    for (link, want) in [
+      ("/var/db/timezone/zoneinfo/Europe/Berlin", Some("Europe/Berlin")),
+      (
+        "/usr/share/zoneinfo/America/Argentina/Buenos_Aires",
+        Some("America/Argentina/Buenos_Aires"),
+      ),
+      ("/var/db/timezone/zoneinfo/UTC", Some("UTC")),
+      ("/etc/zone", None),
+    ] {
+      assert_eq!(zone_of(Path::new(link)), want, "{link}");
+    }
+  }
 
   #[test]
   fn answers_a_bind_once_the_port_listens() {
+    let _lock = crate::tests::binding();
     let dial: Dial = Arc::new(|_| Ok(UnixStream::pair()?.0));
     let ctl = Arc::new(Control {
       cur: Mutex::default(),

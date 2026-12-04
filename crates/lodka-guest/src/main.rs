@@ -1,8 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! PID 1 of lodka's VM: mounts the file systems (a read-only erofs root, the data disk at
-//! /var/lib), starts the network, sshd and dockerd and keeps them running, reaps orphans, and
-//! talks to lodka on the Mac over vsock. Trims its page cache when idle, and powers the VM off
-//! when lodka asks. Run by dockerd, it is its userland proxy for a published port (proxy.rs).
+//! /var/lib), sets the Mac's time zone, starts the network, sshd and dockerd and keeps them
+//! running, reaps orphans, and talks to lodka on the Mac over vsock. Trims its page cache when
+//! idle, and powers the VM off when lodka asks. Run by dockerd, it is its userland proxy for a
+//! published port (proxy.rs).
 
 mod agent;
 mod proxy;
@@ -11,12 +12,14 @@ mod trim;
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
+use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
+use lodka_proto::{DOCKERD_STOP_WAIT, POWEROFF_WAIT};
 use sys::mount;
 
 const DATA_DEV: &str = "/dev/vdb";
@@ -32,10 +35,16 @@ const FILES: u64 = 1 << 20;
 static FIRST_FILES: OnceLock<libc::rlimit> = OnceLock::new();
 /// Set once the VM powers off: services that exit are no longer started again.
 pub static STOPPING: AtomicBool = AtomicBool::new(false);
-/// How long containers get to stop when the VM powers off; lodka waits a bit longer.
-const STOP_WAIT: Duration = Duration::from_secs(12);
+/// How long the processes left after dockerd get to end when the VM powers off.
+const REST_WAIT: Duration = Duration::from_secs(5);
 /// How long the processes killed then get to end and close their files.
 const KILL_WAIT: Duration = Duration::from_secs(2);
+// The guest powers off within the time lodka gives it.
+const _: () = assert!(
+  DOCKERD_STOP_WAIT.as_secs() + REST_WAIT.as_secs() + KILL_WAIT.as_secs() < POWEROFF_WAIT.as_secs()
+);
+/// The zone files, from Alpine's tzdata.
+const ZONEINFO: &str = "/usr/share/zoneinfo";
 
 macro_rules! log {
   ($($arg:tt)*) => { eprintln!("lodka-guest: {}", format!($($arg)*)) };
@@ -115,6 +124,9 @@ fn boot() -> io::Result<()> {
   fs::write("/etc/hostname", "lodka\n")?;
   let hosts = fs::read_to_string("/etc/hosts").unwrap_or_default();
   fs::write("/etc/hosts", format!("{hosts}127.0.1.1\tlodka\n"))?;
+  if let Err(e) = zone() {
+    log!("time zone: {e}");
+  }
 
   for (key, value) in SYSCTLS {
     if let Err(e) = fs::write(format!("/proc/sys/{}", key.replace('.', "/")), value) {
@@ -124,6 +136,7 @@ fn boot() -> io::Result<()> {
 
   var()?;
   shares();
+  docker_link();
   rosetta();
   host_key()?;
   run("ip", &["link", "set", "lo", "up"])?;
@@ -175,7 +188,7 @@ fn var() -> io::Result<()> {
 /// user (`caller_owns`, guest/patches); no setuid file there runs as root. Readahead past the
 /// kernel's 128 KiB, which halves a sequential read's speed: four 1 MiB requests in flight.
 fn shares() {
-  let paths = lodka_proto::shares(&fs::read_to_string("/proc/cmdline").unwrap_or_default());
+  let paths = lodka_proto::shares(&cmdline());
   for top in ["/Users", "/Volumes"] {
     if !paths.iter().any(|x| x.starts_with(&format!("{top}/"))) {
       continue;
@@ -244,6 +257,96 @@ fn rosetta() {
   }
 }
 
+/// The Mac's time zone, which lodka names at boot, as Docker Desktop's VM has it: /etc/localtime
+/// a link to its file and /etc/timezone its name, as Alpine's setup-timezone makes them, there
+/// before dockerd starts a container that mounts them. UTC when lodka names no zone tzdata has.
+fn zone() -> io::Result<()> {
+  let cmdline = cmdline();
+  let zone = match lodka_proto::zone(&cmdline) {
+    Some(x) if Path::new(ZONEINFO).join(x).is_file() => x,
+    Some(x) => {
+      log!("time zone {x}: not in {ZONEINFO}, UTC instead");
+      "UTC"
+    }
+    None => "UTC",
+  };
+
+  let _ = fs::remove_file("/etc/localtime");
+  symlink(format!("{ZONEINFO}/{zone}"), "/etc/localtime")?;
+  fs::write("/etc/timezone", format!("{zone}\n"))
+}
+
+/// Docker's socket on the Mac at its path in the guest too, a link to dockerd's: a container that
+/// mounts the path DOCKER_HOST names (Testcontainers' Ryuk) gets the VM's Docker. A link, as a
+/// restarted dockerd makes its socket anew.
+fn docker_link() {
+  let Some(path) = lodka_proto::sock(&cmdline()) else { return };
+  if let Err(e) = link_sock(Path::new(&path), Path::new(agent::DOCKER_SOCK)) {
+    log!("{path}: {e}");
+  }
+}
+
+/// A link at `path` to `to`, in its folder as the Mac's links lead, made the guest's own: a tmpfs
+/// over the Mac's one lodka shows in a share, or folders made on the guest's file systems, with a
+/// tmpfs over an empty read-only one (/private, /Users with nothing shared).
+fn link_sock(path: &Path, to: &Path) -> io::Result<()> {
+  let normal = path.components().skip(1).all(|x| matches!(x, Component::Normal(_)));
+  let name = path.file_name().filter(|_| path.is_absolute() && normal);
+  let dir = path.parent().filter(|x| *x != Path::new("/"));
+  let (Some(name), Some(dir)) = (name, dir) else {
+    return Err(io::Error::other("not a socket's path"));
+  };
+
+  // The kernel looks up a folder the path leaves by `..` too: it must be there.
+  let mut walk = lodka_proto::walk(dir, |x| fs::read_link(x).ok());
+  if let Some((x, _)) = walk.iter().find(|x| !x.1 && !x.0.is_dir()) {
+    return Err(io::Error::other(format!("{}: no such folder on the way", x.display())));
+  }
+
+  let dir = walk.pop().map_or(dir.into(), |x| x.0);
+  let mut top = dir.as_path();
+  while !top.is_dir() {
+    top = top.parent().unwrap_or(Path::new("/"));
+  }
+
+  let opts = "mode=0755,size=64k";
+  let tmpfs = |x: &Path| mount("tmpfs", &x.to_string_lossy(), "tmpfs", NOSUID | NODEV, opts);
+  let (mac, ro) = sys::mac_or_ro(&top.to_string_lossy())?;
+  if mac {
+    let dev = |x: &Path| fs::metadata(x).map(|x| x.dev());
+    if top != dir {
+      return Err(io::Error::other("lodka shows no such folder of the Mac's"));
+    }
+
+    if dev(&dir)? != dev(dir.parent().unwrap_or(&dir))? {
+      return Err(io::Error::other(format!("{} is a shared folder", dir.display())));
+    }
+
+    tmpfs(&dir)?;
+  } else if ro {
+    if fs::read_dir(top)?.next().is_some() {
+      return Err(io::Error::other(format!("{} is read-only", top.display())));
+    }
+
+    tmpfs(top)?;
+  }
+
+  // A link left from a boot before, on the data disk at /var/lib, goes; nothing else does.
+  let at = dir.join(name);
+  fs::create_dir_all(&dir)?;
+  if fs::symlink_metadata(&at).is_ok_and(|x| x.is_symlink()) {
+    fs::remove_file(&at)?;
+  }
+
+  symlink(to, &at)?;
+  if fs::read_link(path).is_ok_and(|x| x == to) {
+    return Ok(());
+  }
+
+  let _ = fs::remove_file(&at);
+  Err(io::Error::other(format!("made at {}, not found here", at.display())))
+}
+
 /// Whether lodka says the data disk is blank, none of it on the Mac yet: a disk only gets a file
 /// system then, as one with a damaged file system may still hold data.
 fn blank_disk() -> bool {
@@ -252,8 +355,11 @@ fn blank_disk() -> bool {
 
 /// Whether the kernel command line has this word, a flag lodka sets.
 fn flag(x: &str) -> bool {
-  let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
-  cmdline.split_whitespace().any(|w| w == x)
+  cmdline().split_whitespace().any(|w| w == x)
+}
+
+fn cmdline() -> String {
+  fs::read_to_string("/proc/cmdline").unwrap_or_default()
 }
 
 /// sshd's host key, made on the first boot and synced at once: a VM stopped before the guest
@@ -436,9 +542,9 @@ fn watch_signals() {
   });
 }
 
-/// Stops every process, gives them STOP_WAIT to exit, then powers the VM off or restarts it.
-/// dockerd goes first, alone: it stops the containers, then containerd and its shims, which
-/// outlive a SIGTERM of their own.
+/// Stops every process, then powers the VM off or restarts it. dockerd goes first, alone, and
+/// gets DOCKERD_STOP_WAIT: it stops the containers, each within its own stop timeout, then
+/// containerd and its shims, which outlive a SIGTERM of their own. The rest get REST_WAIT.
 pub fn shutdown(restart: bool) -> ! {
   STOPPING.store(true, Ordering::Release);
   log!("{}", if restart { "rebooting" } else { "powering off" });
@@ -449,19 +555,20 @@ pub fn shutdown(restart: bool) -> ! {
     unsafe { libc::kill(pid as i32, libc::SIGTERM) };
   }
 
-  while t0.elapsed() < STOP_WAIT && running("dockerd").is_some() {
+  while t0.elapsed() < DOCKERD_STOP_WAIT && running("dockerd").is_some() {
     thread::sleep(Duration::from_millis(50));
   }
 
   // SAFETY: signals every process but PID 1.
   unsafe { libc::kill(-1, libc::SIGTERM) };
-  while t0.elapsed() < STOP_WAIT && !sys::others().is_empty() {
+  let t1 = Instant::now();
+  while t1.elapsed() < REST_WAIT && !sys::others().is_empty() {
     thread::sleep(Duration::from_millis(50));
   }
 
   let left = sys::others();
   if !left.is_empty() {
-    log!("still running after {}s, killed: {}", STOP_WAIT.as_secs(), left.join(", "));
+    log!("still running after {:.0}s, killed: {}", t0.elapsed().as_secs_f32(), left.join(", "));
   }
 
   // SAFETY: as above.
@@ -536,6 +643,29 @@ mod tests {
     let (magic, mask) = (bytes(fields[4]), bytes(fields[5]));
     assert_eq!((magic.len(), mask.len()), (20, 20));
     (0..20).all(|i| (header[i] ^ magic[i]) & mask[i] == 0)
+  }
+
+  /// On the guest's own file systems: the folders made, the link to the socket. Runs in the VM.
+  #[test]
+  fn the_socket_links_in_the_guests_folders() {
+    let tmp = std::env::temp_dir().join(format!("lodka-sock-{}", std::process::id()));
+    let path = tmp.join("it's a dir ж/lodka/docker.sock");
+    link_sock(&path, Path::new("/run/docker.sock")).unwrap();
+    assert_eq!(fs::read_link(&path).unwrap(), Path::new("/run/docker.sock"));
+
+    // Through a link to a folder that isn't there: made where it leads.
+    symlink(tmp.join("away"), tmp.join("link")).unwrap();
+    link_sock(&tmp.join("link/lodka/docker.sock"), Path::new("/run/docker.sock")).unwrap();
+    let made = tmp.join("away/lodka/docker.sock");
+    assert_eq!(fs::read_link(made).unwrap(), Path::new("/run/docker.sock"));
+    // A folder left by `..` that isn't there: the kernel finds nothing past it.
+    symlink("missing/../away2", tmp.join("link2")).unwrap();
+    assert!(link_sock(&tmp.join("link2/docker.sock"), Path::new("/run/docker.sock")).is_err());
+    for x in ["", "docker.sock", "/", "/x/../docker.sock", "/docker.sock"] {
+      assert!(link_sock(Path::new(x), Path::new("/run/docker.sock")).is_err(), "{x}");
+    }
+
+    fs::remove_dir_all(&tmp).unwrap();
   }
 
   #[test]
