@@ -1,15 +1,18 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! The guest's side of the link to lodka on the Mac: the control channel (the clock, the SSH
-//! key, power off; the guest's address, Docker's state and its listening ports back), and the
-//! connections lodka opens: Docker's API, joined to dockerd's socket, and the forwarded ports.
+//! key, power off; the guest's address, Docker's state and its listening ports back, and the
+//! ports dockerd's proxies ask for), and the connections lodka opens: Docker's API, joined to
+//! dockerd's socket, and the forwarded ports.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
 use std::os::fd::OwnedFd;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Mutex;
-use std::thread;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
+use std::{fs, thread};
 
 use lodka_proto::{CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_PORT};
 
@@ -21,6 +24,10 @@ const AUTHORIZED_KEYS: &str = "/run/lodka/authorized_keys";
 const OWN_PORTS: &[u16] = &[22];
 /// The ports are told again this often unchanged, so lodka tries again those it couldn't take.
 const PORTS_AGAIN: Duration = Duration::from_secs(10);
+/// Where dockerd's proxies (proxy.rs) ask for their ports.
+pub const PROXY_SOCK: &str = "/run/lodka/proxy.sock";
+/// How long a proxy's port waits for lodka's answer; dockerd gives a proxy 16 s to start.
+const BIND_WAIT: Duration = Duration::from_secs(5);
 
 /// The current control connection and what it was last told.
 struct Link {
@@ -29,11 +36,13 @@ struct Link {
   docker: bool,
   ports: Option<Vec<u16>>,
   ports_told: Option<Instant>,
+  /// The `bind` lines waiting for lodka's answer: an id, the port, where the answer goes.
+  asked: Vec<(u64, u16, mpsc::Sender<Option<String>>)>,
 }
 
 impl Link {
   const fn new(out: Option<UnixStream>) -> Link {
-    Link { out, addr: None, docker: false, ports: None, ports_told: None }
+    Link { out, addr: None, docker: false, ports: None, ports_told: None, asked: Vec::new() }
   }
 
   /// Sends a line to lodka; false when it isn't connected.
@@ -50,10 +59,13 @@ impl Link {
 }
 
 static LINK: Mutex<Link> = Mutex::new(Link::new(None));
+/// The `bind` lines sent, for each one's id.
+static BINDS: AtomicU64 = AtomicU64::new(0);
 
 pub fn start() {
   spawn("control", control);
   spawn("report", report);
+  spawn("proxies", proxies);
   spawn("docker", || listen(DOCKER_PORT, docker));
   spawn("forward", || listen(FORWARD_PORT, forward));
 }
@@ -96,6 +108,7 @@ fn serve(stream: UnixStream) -> io::Result<()> {
         std::fs::write(AUTHORIZED_KEYS, format!("{key}\n"))?;
       }
       Some(Ctl::Poweroff) => shutdown(false),
+      Some(Ctl::Bound { port, error }) => answered(port, error),
       _ => log!("control: unexpected {line:?}"),
     }
   }
@@ -114,8 +127,7 @@ fn report() {
 /// Tells lodka what changed: the address, Docker coming up, the ports.
 fn tell() {
   let addr = sys::ipv4("eth0").map(|x| x.to_string());
-  let ports: Vec<u16> =
-    sys::listening_ports().into_iter().filter(|x| !OWN_PORTS.contains(x)).collect();
+  let up = !LINK.lock().unwrap().docker && docker_up();
   let mut link = LINK.lock().unwrap();
   if link.out.is_none() {
     return;
@@ -128,10 +140,14 @@ fn tell() {
     link.addr = addr;
   }
 
-  if !link.docker && docker_up() && link.send(&Ctl::Docker) {
+  if up && link.send(&Ctl::Docker) {
     link.docker = true;
   }
 
+  // Under the lock `bind` sends with: dockerd listens on a port before it starts its proxy, so
+  // a `ports` line after the proxy's `bind` lists the port, and lodka keeps it open.
+  let ports: Vec<u16> =
+    sys::listening_ports().into_iter().filter(|x| !OWN_PORTS.contains(x)).collect();
   let stale = link.ports_told.is_none_or(|x| x.elapsed() >= PORTS_AGAIN);
   if (stale || link.ports.as_ref() != Some(&ports)) && link.send(&Ctl::Ports(ports.clone())) {
     link.ports = Some(ports);
@@ -150,6 +166,87 @@ fn docker_up() -> bool {
   };
 
   ping().unwrap_or(false)
+}
+
+// MARK: Proxies
+
+/// Answers dockerd's proxies, each on a thread of its own: a `bind` line in, lodka's `bound`
+/// line out.
+fn proxies() {
+  let _ = fs::remove_file(PROXY_SOCK);
+  let l = match fs::create_dir_all("/run/lodka").and_then(|()| UnixListener::bind(PROXY_SOCK)) {
+    Ok(x) => x,
+    Err(e) => return log!("{PROXY_SOCK}: {e}"),
+  };
+
+  for x in l.incoming() {
+    let x = match x {
+      Ok(x) => x,
+      Err(e) => {
+        log!("{PROXY_SOCK}: {e}");
+        thread::sleep(Duration::from_millis(100));
+        continue;
+      }
+    };
+
+    let run = move || {
+      if let Err(e) = proxy(x) {
+        log!("{PROXY_SOCK}: {e}");
+      }
+    };
+    // Out of threads, the connection closes as `run` drops: the proxy goes on without lodka.
+    if let Err(e) = thread::Builder::new().spawn(run) {
+      log!("{PROXY_SOCK}: {e}");
+    }
+  }
+}
+
+fn proxy(x: UnixStream) -> io::Result<()> {
+  let mut line = String::new();
+  BufReader::new(&x).read_line(&mut line)?;
+  let Some(Ctl::Bind(port)) = Ctl::parse(&line) else {
+    return Err(io::Error::other(format!("unexpected {line:?}")));
+  };
+
+  writeln!(&x, "{}", Ctl::Bound { port, error: bind(port) })
+}
+
+/// Asks lodka to listen on a port dockerd publishes, before the container starts: None once it
+/// does, or when it isn't connected or doesn't answer within BIND_WAIT (one older than this
+/// guest doesn't): the port then reaches the Mac with the next scan, as any other.
+fn bind(port: u16) -> Option<String> {
+  let id = BINDS.fetch_add(1, Ordering::Relaxed);
+  let (tx, rx) = mpsc::channel();
+  {
+    let mut link = LINK.lock().unwrap();
+    if !link.send(&Ctl::Bind(port)) {
+      return None;
+    }
+
+    link.asked.push((id, port, tx));
+    // lodka listens on the port whatever the last `ports` line said: the next one goes even
+    // unchanged, so a container gone before a scan saw its port doesn't leave it open.
+    link.ports = None;
+  }
+
+  let answer = rx.recv_timeout(BIND_WAIT);
+  LINK.lock().unwrap().asked.retain(|x| x.0 != id);
+  match answer {
+    Ok(x) => x,
+    Err(RecvTimeoutError::Timeout) => {
+      log!("port {port}: no answer from lodka in {}s", BIND_WAIT.as_secs());
+      None
+    }
+    Err(RecvTimeoutError::Disconnected) => None, // a new control connection
+  }
+}
+
+/// lodka's answer about a port, for each `bind` of it waiting.
+fn answered(port: u16, error: Option<String>) {
+  let link = LINK.lock().unwrap();
+  for (_, _, tx) in link.asked.iter().filter(|x| x.1 == port) {
+    let _ = tx.send(error.clone());
+  }
 }
 
 // MARK: Connections
@@ -244,5 +341,38 @@ fn copy(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
       Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
       Err(e) => return Err(e),
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn a_proxy_waits_for_lodka() {
+    let (guest, mac) = UnixStream::pair().unwrap();
+    *LINK.lock().unwrap() = Link::new(Some(guest));
+    LINK.lock().unwrap().ports = Some(Vec::new());
+    let (proxy_end, ours) = UnixStream::pair().unwrap();
+    let served = thread::spawn(move || proxy(ours));
+    writeln!(&proxy_end, "{}", Ctl::Bind(8080)).unwrap();
+
+    // lodka gets the port and answers; another port's answer isn't this one's.
+    let mut line = String::new();
+    BufReader::new(&mac).read_line(&mut line).unwrap();
+    assert_eq!(Ctl::parse(&line), Some(Ctl::Bind(8080)));
+    answered(80, None);
+    answered(8080, Some("the Mac's 127.0.0.1:8080: Address in use".into()));
+    served.join().unwrap().unwrap();
+    let mut line = String::new();
+    BufReader::new(&proxy_end).read_line(&mut line).unwrap();
+    let error = Some("the Mac's 127.0.0.1:8080: Address in use".into());
+    assert_eq!(Ctl::parse(&line), Some(Ctl::Bound { port: 8080, error }));
+    assert!(LINK.lock().unwrap().asked.is_empty());
+    assert_eq!(LINK.lock().unwrap().ports, None, "the ports told again");
+
+    // Not connected: the proxy goes on without lodka.
+    *LINK.lock().unwrap() = Link::new(None);
+    assert_eq!(bind(8080), None);
   }
 }

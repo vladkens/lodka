@@ -1,8 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! The guest's TCP ports on the Mac's localhost: what a container publishes on 8080 answers at
-//! localhost:8080. The guest reports the ports it listens on; each gets a listener on 127.0.0.1
-//! and ::1 whose connections go into the guest over vsock, not to its address on the shared
-//! network: macOS lets a process reach that address only with the Local Network permission.
+//! localhost:8080. The guest asks for each port Docker publishes before the container starts,
+//! and reports the ports it listens on; each gets a listener on 127.0.0.1 and ::1 whose
+//! connections go into the guest over vsock, not to its address on the shared network: macOS
+//! lets a process reach that address only with the Local Network permission.
 //! A port below 1024 listens on every address instead, for the Mac's own connections only: macOS
 //! lets a process that isn't root take such a port only on every address (since 10.14).
 //! With the Mac's firewall on, macOS then asks whether lodka may take connections from the
@@ -28,14 +29,22 @@ const RECHECK: Duration = Duration::from_millis(250);
 /// How long a listener waits after it fails to take a connection: out of files, it would spin.
 pub const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
 
+/// How long the check for a server on the Mac waits for it to answer: on the loopback a port
+/// nothing listens on refuses at once.
+const PROBE_WAIT: Duration = Duration::from_millis(500);
+
+/// How long closing a port waits for its listener to close.
+const STOP_WAIT: Duration = Duration::from_secs(1);
+
 /// Where each port listens on the Mac.
 const LOCAL: [IpAddr; 2] = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
 
 pub struct Ports {
   dial: Dial,
-  open: HashMap<SocketAddr, Fwd>,
+  /// Each port's listeners, one for each address of LOCAL the Mac has.
+  open: HashMap<u16, Vec<Fwd>>,
   /// Those that couldn't be listened on, logged once.
-  failed: HashSet<SocketAddr>,
+  failed: HashSet<u16>,
 }
 
 impl Ports {
@@ -44,25 +53,61 @@ impl Ports {
   }
 
   /// The ports the guest listens on now. The guest tells them again every few seconds, so a port
-  /// taken on the Mac gets its listener once it is free.
+  /// taken on the Mac gets its listeners once it is free.
   pub fn update(&mut self, ports: &[u16]) {
-    self.open.retain(|x, _| ports.contains(&x.port()));
-    self.failed.retain(|x| ports.contains(&x.port()));
-    for addr in ports.iter().flat_map(|&port| LOCAL.map(|ip| SocketAddr::new(ip, port))) {
-      if self.open.contains_key(&addr) {
+    self.open.retain(|x, _| ports.contains(x));
+    self.failed.retain(|x| ports.contains(x));
+    for &port in ports {
+      if self.open.contains_key(&port) {
         continue;
       }
 
-      match Fwd::open(addr, &self.dial) {
-        Ok(x) => {
-          self.failed.remove(&addr);
-          self.open.insert(addr, x);
-        }
-        Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => {} // a Mac without IPv6
-        Err(e) if self.failed.insert(addr) => eprintln!("lodka: port {addr}: {e}"),
-        Err(_) => {}
+      if let Err(e) = self.add(port)
+        && self.failed.insert(port)
+      {
+        eprintln!("lodka: port {e}");
       }
     }
+  }
+
+  /// A port Docker publishes, asked for before the container starts: listened on once this
+  /// returns, or the reason it can't be, which fails the container's start, as on Docker Desktop.
+  pub fn bind(&mut self, port: u16) -> Result<(), String> {
+    if self.open.contains_key(&port) {
+      return Ok(());
+    }
+
+    self.add(port).map_err(|e| {
+      eprintln!("lodka: port {e}");
+      self.failed.insert(port);
+      format!("the Mac's {e}")
+    })
+  }
+
+  /// Listens on the port at every address of LOCAL or at none: with one of them taken, localhost
+  /// would reach the Mac's server on one and the guest's port on the other. The listeners are
+  /// all bound before any is served, so a refused one leaves nothing open.
+  fn add(&mut self, port: u16) -> io::Result<()> {
+    let addrs = LOCAL.map(|ip| SocketAddr::new(ip, port));
+    if let Some(addr) = addrs.into_iter().find(|&x| answers(x)) {
+      let e = io::Error::from_raw_os_error(libc::EADDRINUSE);
+      return Err(io::Error::new(e.kind(), format!("{addr}: {e}")));
+    }
+
+    let mut bound = Vec::new();
+    for addr in addrs {
+      match listen(addr) {
+        Ok(x) => bound.push((x, addr)),
+        Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => {} // a Mac without IPv6
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{addr}: {e}"))),
+      }
+    }
+
+    let fwds = bound.into_iter().map(|(l, addr)| Fwd::start(l, addr, &self.dial));
+    let fwds = fwds.collect::<io::Result<Vec<_>>>()?;
+    self.failed.remove(&port);
+    self.open.insert(port, fwds);
+    Ok(())
   }
 }
 
@@ -70,26 +115,39 @@ impl Ports {
 struct Fwd {
   stop: Arc<AtomicBool>,
   addr: SocketAddr,
+  /// Ends as the thread in `accept`, which owns the listener, returns.
+  done: Receiver<()>,
 }
 
 impl Fwd {
-  fn open(addr: SocketAddr, dial: &Dial) -> io::Result<Fwd> {
-    let l = listen(addr)?;
+  fn start(l: TcpListener, addr: SocketAddr, dial: &Dial) -> io::Result<Fwd> {
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let (dial, s) = (dial.clone(), stop.clone());
     let name = format!("port-{}", addr.port());
     thread::Builder::new().name(name.clone()).spawn(move || serve(rx, addr, &dial))?;
     // Should this one fail, `serve` ends as `tx` drops.
-    thread::Builder::new().name(name).spawn(move || accept(l, addr, &tx, &s))?;
-    Ok(Fwd { stop, addr })
+    let (done_tx, done) = mpsc::channel();
+    let run = move || {
+      accept(l, addr, &tx, &s);
+      drop(done_tx);
+    };
+    thread::Builder::new().name(name).spawn(run)?;
+    Ok(Fwd { stop, addr, done })
   }
 }
 
 impl Drop for Fwd {
+  /// Returns with the listener closed: a container replaced on its port has its proxy ask for
+  /// the port again at once, and the old listener in the way failed its start.
   fn drop(&mut self) {
     self.stop.store(true, Ordering::Release);
-    let _ = TcpStream::connect(self.addr); // wakes `accept`, which sees `stop`
+    // Woken, `accept` sees `stop` and returns, which closes the listener. The wait ends: the
+    // wake-up can reach another listener on the port, as a root server's on 127.0.0.1 below
+    // 1024 where lodka listens on every address.
+    if TcpStream::connect(self.addr).is_ok() {
+      let _ = self.done.recv_timeout(STOP_WAIT);
+    }
   }
 }
 
@@ -103,6 +161,16 @@ fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
       TcpListener::bind(SocketAddr::new(any, addr.port()))
     }
     x => x,
+  }
+}
+
+/// Whether a server on the Mac answers at this address, asked before lodka listens: with
+/// SO_REUSEADDR, which a port's rebind past its TIME_WAIT needs, macOS lets 127.0.0.1 be bound
+/// beside a server on every address, and every address below 1024 beside one on 127.0.0.1.
+fn answers(addr: SocketAddr) -> bool {
+  match TcpStream::connect_timeout(&addr, PROBE_WAIT) {
+    Ok(_) => true,
+    Err(e) => e.kind() == io::ErrorKind::TimedOut, // a listener whose queue is full
   }
 }
 
@@ -214,7 +282,6 @@ mod tests {
     assert_eq!(&buf, b"ping");
 
     ports.update(&[]);
-    thread::sleep(std::time::Duration::from_millis(50));
     assert!(TcpListener::bind(("127.0.0.1", free)).is_ok());
   }
 
@@ -253,8 +320,11 @@ mod tests {
 
   #[test]
   fn forwards_a_low_port() {
-    // A port below 1024 free on every address: macOS refuses it on 127.0.0.1 to all but root.
-    let free = |p| TcpListener::bind((Ipv4Addr::UNSPECIFIED, p)).is_ok();
+    // A port below 1024 free on every address: macOS refuses it on 127.0.0.1 to all but root, so
+    // the loopback is checked by connecting. std binds with SO_REUSEADDR, which takes 0.0.0.0
+    // while a program holds 127.0.0.1 (a CI runner had 900).
+    let taken = |p| LOCAL.iter().any(|&ip| TcpStream::connect((ip, p)).is_ok());
+    let free = |p| TcpListener::bind((Ipv4Addr::UNSPECIFIED, p)).is_ok() && !taken(p);
     let port = (900..1024).find(|&p| free(p)).unwrap();
     let dial: Dial = Arc::new(|_| {
       let (a, mut b) = UnixStream::pair()?;
@@ -303,17 +373,86 @@ mod tests {
   }
 
   #[test]
-  fn retries_a_taken_address() {
+  fn retries_a_taken_port() {
+    // Taken on ::1: 127.0.0.1 stays closed too, then both open once it is free.
     let dial: Dial = Arc::new(|_| Ok(UnixStream::pair()?.0));
     let taken = TcpListener::bind("[::1]:0").unwrap();
     let port = taken.local_addr().unwrap().port();
     let mut ports = Ports::new(dial);
     ports.update(&[port]);
-    assert_eq!(ports.open.len(), 1);
+    assert!(ports.open.is_empty());
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
 
     drop(taken);
     ports.update(&[port]);
-    assert_eq!(ports.open.len(), 2);
+    assert_eq!(ports.open[&port].len(), 2);
     assert!(ports.failed.is_empty());
+  }
+
+  #[test]
+  fn rebinds_a_port_just_closed() {
+    // A container replaced on its port: the guest's scan drops the port, then the new
+    // container's proxy asks for it at once.
+    let dial: Dial = Arc::new(|_| Ok(UnixStream::pair()?.0));
+    let mut ports = Ports::new(dial);
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    for _ in 0..100 {
+      assert_eq!(ports.bind(port), Ok(()));
+      ports.update(&[]);
+    }
+  }
+
+  #[test]
+  fn stops_whatever_the_wake_up_reaches() {
+    // The wake-up reaches another listener, which never lets `accept` know: closing returns.
+    let dial: Dial = Arc::new(|_| Ok(UnixStream::pair()?.0));
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fwd = Fwd::start(l, other.local_addr().unwrap(), &dial).unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+      drop(fwd);
+      tx.send(()).unwrap();
+    });
+    assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+  }
+
+  #[test]
+  fn refuses_a_port_the_mac_serves_everywhere() {
+    // A server on every address (`python3 -m http.server`, node's `listen(8080)`): macOS lets
+    // 127.0.0.1 and ::1 be bound beside it, which would take localhost from it.
+    let dial: Dial = Arc::new(|_| Ok(UnixStream::pair()?.0));
+    let mut ports = Ports::new(dial);
+    for any in ["0.0.0.0:0", "[::]:0"] {
+      let server = TcpListener::bind(any).unwrap();
+      let port = server.local_addr().unwrap().port();
+      let e = ports.bind(port).unwrap_err();
+      assert!(e.starts_with("the Mac's ") && e.contains("Address already in use"), "{e}");
+      assert!(!ports.open.contains_key(&port), "{any}");
+    }
+  }
+
+  #[test]
+  fn binds_a_published_port() {
+    let dial: Dial = Arc::new(|_| Ok(UnixStream::pair()?.0));
+    let mut ports = Ports::new(dial);
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    assert_eq!(ports.bind(port), Ok(()));
+    for ip in LOCAL {
+      assert!(TcpStream::connect((ip, port)).is_ok(), "{ip}");
+    }
+
+    // Asked again, by dockerd's proxy for the other family: the same listeners.
+    assert_eq!(ports.bind(port), Ok(()));
+    ports.update(&[port]);
+    assert_eq!(ports.open[&port].len(), 2);
+
+    // Taken on 127.0.0.1, as by a server on the Mac: refused, and ::1 not taken either.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let e = ports.bind(port).unwrap_err();
+    assert!(e.starts_with(&format!("the Mac's 127.0.0.1:{port}: ")), "{e}");
+    assert!(TcpStream::connect(("::1", port)).is_err());
+    assert!(!ports.open.contains_key(&port));
   }
 }

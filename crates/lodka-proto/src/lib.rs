@@ -13,8 +13,8 @@ pub const DOCKER_PORT: u32 = 1025;
 /// loopback of the same family, else the other one's.
 pub const FORWARD_PORT: u32 = 1026;
 
-/// One line on the control channel. Host to guest: `Time`, `Key`, `Poweroff`; guest to
-/// host: `Hello`, `Addr`, `Docker`, `Ports`.
+/// One line on the control channel. Host to guest: `Time`, `Key`, `Poweroff`, `Bound`; guest
+/// to host: `Hello`, `Addr`, `Docker`, `Ports`, `Bind`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ctl {
   /// The Mac's clock, as seconds and nanoseconds since the epoch.
@@ -32,8 +32,15 @@ pub enum Ctl {
   Addr(String),
   /// dockerd answers on its socket.
   Docker,
-  /// The TCP ports the guest listens on for every address, sorted.
+  /// The TCP ports the guest listens on for every address or the loopback, sorted.
   Ports(Vec<u16>),
+  /// A port dockerd publishes, before it starts the container: the Mac listens on it now.
+  Bind(u16),
+  /// The answer to `Bind`: no error once the Mac listens on the port, else why it can't.
+  Bound {
+    port: u16,
+    error: Option<String>,
+  },
 }
 
 impl Ctl {
@@ -57,6 +64,12 @@ impl Ctl {
       "addr" if !arg.is_empty() => Ctl::Addr(arg.to_string()),
       "docker" => Ctl::Docker,
       "ports" => Ctl::Ports(arg.split_whitespace().map(|x| x.parse().ok()).collect::<Option<_>>()?),
+      "bind" => Ctl::Bind(arg.parse().ok()?),
+      "bound" => {
+        let (port, error) = arg.split_once(' ').unwrap_or((arg, ""));
+        let error = (!error.is_empty()).then(|| error.to_string());
+        Ctl::Bound { port: port.parse().ok()?, error }
+      }
       _ => return None,
     };
 
@@ -77,6 +90,10 @@ impl std::fmt::Display for Ctl {
         let ports: Vec<_> = ports.iter().map(|x| x.to_string()).collect();
         write!(f, "ports {}", ports.join(" "))
       }
+      Ctl::Bind(port) => write!(f, "bind {port}"),
+      Ctl::Bound { port, error: None } => write!(f, "bound {port}"),
+      // One line, whatever the error says.
+      Ctl::Bound { port, error: Some(e) } => write!(f, "bound {port} {}", e.replace('\n', " ")),
     }
   }
 }
@@ -151,6 +168,9 @@ mod tests {
       Ctl::Docker,
       Ctl::Ports(vec![80, 443, 8080]),
       Ctl::Ports(vec![]),
+      Ctl::Bind(8080),
+      Ctl::Bound { port: 8080, error: None },
+      Ctl::Bound { port: 80, error: Some("the Mac's 127.0.0.1:80: Address in use".into()) },
     ];
     for x in cases {
       assert_eq!(Ctl::parse(&format!("{x}\n")), Some(x));
@@ -159,7 +179,7 @@ mod tests {
 
   #[test]
   fn ctl_rejects_garbage() {
-    for x in ["", "nope", "addr", "time 12", "ports 80 http"] {
+    for x in ["", "nope", "addr", "time 12", "ports 80 http", "bind", "bind 70000", "bound x"] {
       assert_eq!(Ctl::parse(x), None, "{x}");
     }
   }

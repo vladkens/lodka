@@ -16,8 +16,12 @@
   guest, to dockerd's socket or the port on the guest's loopback.
 - In the guest, `lodka-guest` is PID 1: it mounts the file systems, starts DHCP, sshd and dockerd
   and keeps them running, and tells lodka the guest's address and listening ports.
+- `lodka-guest` is also dockerd's userland proxy, in place of docker-proxy: for each port Docker
+  publishes, lodka listens on the Mac before the container starts, or `docker run` fails with
+  why, as on Docker Desktop. Idle, a proxy is one thread and about 0.3 MB of the VM's memory,
+  docker-proxy 4.5 MB.
 - Out of memory in the guest, the kernel kills any container's or `lodka ssh` session's process
-  before dockerd and what it starts (containerd, the shims, docker-proxy, a build's RUN steps):
+  before dockerd and what it starts (containerd, the shims, the proxies, a build's RUN steps):
   those run at oom_score_adj -500, as Docker's packages set it; udhcpc and sshd's listener at
   -1000; PID 1 it never kills.
 

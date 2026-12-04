@@ -2,9 +2,10 @@
 //! PID 1 of lodka's VM: mounts the file systems (a read-only erofs root, the data disk at
 //! /var/lib), starts the network, sshd and dockerd and keeps them running, reaps orphans, and
 //! talks to lodka on the Mac over vsock. Trims its page cache when idle, and powers the VM off
-//! when lodka asks.
+//! when lodka asks. Run by dockerd, it is its userland proxy for a published port (proxy.rs).
 
 mod agent;
+mod proxy;
 mod sys;
 mod trim;
 
@@ -19,6 +20,8 @@ use std::{fs, io, thread};
 use sys::mount;
 
 const DATA_DEV: &str = "/dev/vdb";
+/// This binary, which dockerd runs as its userland proxy.
+const SELF: &str = "/sbin/lodka-guest";
 const HOST_KEY: &str = "/var/lib/lodka/ssh/ssh_host_ed25519_key";
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -41,8 +44,7 @@ pub(crate) use log;
 
 fn main() {
   if std::process::id() != 1 {
-    log!("runs as the VM's init only");
-    std::process::exit(2);
+    proxy::main();
   }
 
   // SAFETY: setting the environment before any thread starts.
@@ -315,9 +317,15 @@ const SERVICES: &[(&str, &[&str], Option<u64>, i32)] = &[
   ),
   // sshd lowers itself to -1000 and gives its sessions back their 0.
   ("sshd", &["/usr/sbin/sshd", "-D", "-e"], None, 0),
-  // As Docker's systemd unit, and so its containerd, shims and docker-proxy; containers get 0
-  // from dockerd.
-  ("dockerd", &["dockerd", "--log-level", "warn"], Some(1 << 20), -500),
+  // As Docker's systemd unit, and so its containerd, shims and proxies; containers get 0 from
+  // dockerd. lodka-guest is its userland proxy: the Mac listens on a port before its container
+  // starts.
+  (
+    "dockerd",
+    &["dockerd", "--log-level", "warn", "--userland-proxy-path", SELF],
+    Some(1 << 20),
+    -500,
+  ),
 ];
 
 fn start(name: &'static str, cmd: &[&str], files: Option<u64>, oom: i32) {
