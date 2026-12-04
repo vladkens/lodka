@@ -17,7 +17,7 @@ use lodka_proto::POWEROFF_WAIT;
 use lodka_vmm::fs::Class;
 
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir, running};
-use crate::share::Device;
+use crate::share::{Device, Folder};
 use crate::{bad, context, share, ui};
 
 const START_WAIT: Duration = Duration::from_secs(120);
@@ -258,19 +258,23 @@ pub fn ssh(cmd: &[String]) -> io::Result<()> {
 /// its home.
 fn in_vm(dir: &Path) -> Option<String> {
   let home = share::home().ok()?;
-  let s = Settings::parse(&fs::read_to_string(dirs::settings_file()).ok()?).ok()?;
-  let devs = share::devices(&s.shares, &home).ok()?;
-  if !visible(&devs, &home, dir) {
+  let folders = fs::read_to_string(dirs::folders_file()).ok()?;
+  let folders: Vec<PathBuf> = folders.lines().map(PathBuf::from).collect();
+  if !visible(&folders, &home, dir) {
     return None;
   }
 
   dir.to_str().map(String::from)
 }
 
-fn visible(devs: &[Device], home: &Path, dir: &Path) -> bool {
-  let Some(d) = devs.iter().find(|d| dir.starts_with(&d.root.path)) else { return false };
-  let rel = dir.strip_prefix(&d.root.path).unwrap_or(dir);
-  matches!(d.rules(home).path(rel.as_os_str().as_bytes()).class, Class::Rw | Class::Ro)
+/// Whether the guest sees `dir` in one of the shared `folders`: a folder inside another is a rule
+/// of it, which shows it whatever the outer one hides, as a folder of its own does.
+fn visible(folders: &[PathBuf], home: &Path, dir: &Path) -> bool {
+  folders.iter().any(|x| {
+    let dev = Device { root: Folder { path: x.clone(), ro: false }, inner: Vec::new() };
+    let class = dir.strip_prefix(x).map(|rel| dev.rules(home).path(rel.as_os_str().as_bytes()));
+    matches!(class.map(|x| x.class), Ok(Class::Rw | Class::Ro))
+  })
 }
 
 /// What ssh runs in the guest: a login shell, as `limactl shell` starts one, so the profile and
@@ -406,7 +410,6 @@ fn docker_ping() -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::share::Folder;
 
   #[test]
   fn stop_waits_for_the_containers() {
@@ -418,10 +421,9 @@ mod tests {
   #[test]
   fn ssh_opens_only_in_folders_the_vm_has() {
     let home = Path::new("/Users/me");
-    let gh = Folder { path: "/Users/me/.config/gh".into(), ro: true };
-    let devs = [Device { root: Folder { path: home.into(), ro: false }, inner: vec![gh] }];
+    let folders = [home.into(), PathBuf::from("/Users/me/.config/gh")];
     for x in ["/Users/me", "/Users/me/Code/a b", "/Users/me/.config/gh", "/Users/me/Code/.git"] {
-      assert!(visible(&devs, home, Path::new(x)), "{x}");
+      assert!(visible(&folders, home, Path::new(x)), "{x}");
     }
 
     for x in [
@@ -433,7 +435,7 @@ mod tests {
       "/usr/bin",
       "/",
     ] {
-      assert!(!visible(&devs, home, Path::new(x)), "{x}");
+      assert!(!visible(&folders, home, Path::new(x)), "{x}");
     }
   }
 

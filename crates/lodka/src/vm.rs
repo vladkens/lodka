@@ -12,7 +12,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -87,7 +87,9 @@ pub fn serve() -> io::Result<()> {
   let home = share::home()?;
   let shares = share::devices(&s.shares, &home)?;
   fs::write(dirs::shares_file(), share::describe(&s.shares, &home).join("\n") + "\n")?;
-  fs::write(dirs::settings_file(), s.to_string())?;
+  let folders = shares.iter().flat_map(|x| std::iter::once(&x.root).chain(&x.inner));
+  let folders: Vec<String> = folders.map(|x| x.path.display().to_string()).collect();
+  fs::write(dirs::folders_file(), folders.join("\n"))?;
   if !shares.is_empty() {
     cmdline += &format!(" {}", share::cmdline(&shares));
   }
@@ -192,19 +194,56 @@ pub fn serve() -> io::Result<()> {
 
 /// A shared folder's rules, and Docker's socket when it is in the folder, for the guest to put a
 /// link to its own there (containers mount the path DOCKER_HOST names): only its name shows,
-/// read-only, and the folders on the way, hidden ones too, are walked through. The path as
-/// written and as the Mac resolves it: the guest follows a symlink on the way.
+/// read-only, and the folders on the way, hidden ones too, are walked through, with each link
+/// the guest follows on the way.
 fn rules(dev: &share::Device, home: &Path, sock: &Path) -> Rules {
   let mut r = dev.rules(home);
-  let real = sock.parent().and_then(|x| x.canonicalize().ok());
-  let real = real.zip(sock.file_name()).map(|(dir, name)| dir.join(name));
-  for x in [Some(sock.to_path_buf()), real].into_iter().flatten() {
-    if let Ok(rel) = x.strip_prefix(&dev.root.path) {
-      r.add(rel, true);
+  for (x, shown) in walk(sock) {
+    match x.strip_prefix(&dev.root.path) {
+      Ok(rel) if shown => r.add(rel, true),
+      Ok(rel) => r.way(rel),
+      Err(_) => {}
     }
   }
 
   r
+}
+
+/// The paths a lookup of `path` meets, as the kernel walks it: each symlink on the way and where
+/// the walk ends, which it reads (true), and each folder it leaves by `..`, which it only walks.
+fn walk(path: &Path) -> Vec<(PathBuf, bool)> {
+  let part = |x: Component| PathBuf::from(x.as_os_str());
+  let mut left: Vec<PathBuf> = path.components().rev().map(part).collect();
+  let (mut out, mut at, mut hops) = (Vec::new(), PathBuf::from("/"), 0);
+  while let Some(x) = left.pop() {
+    let name = match x.components().next() {
+      Some(Component::Normal(x)) => x.to_owned(),
+      Some(Component::RootDir) => {
+        at = PathBuf::from("/");
+        continue;
+      }
+      Some(Component::ParentDir) => {
+        out.push((at.clone(), false));
+        at.pop();
+        continue;
+      }
+      _ => continue,
+    };
+
+    let next = at.join(name);
+    match fs::read_link(&next) {
+      // As Linux, which gives up after 40 links.
+      Ok(to) if hops < 40 => {
+        hops += 1;
+        left.extend(to.components().rev().map(part));
+        out.push((next, true));
+      }
+      _ => at = next,
+    }
+  }
+
+  out.push((at, true));
+  out
 }
 
 /// The Mac's time zone, its IANA name, from where /etc/localtime links to among the zone files:
@@ -519,22 +558,30 @@ mod tests {
     }
   }
 
-  /// A folder on the way a symlink, `~/.local` to `~/.state`: both walked through.
+  /// Links on the way, `~/.local` to `~/.middle` to `~/.final/x/..`: each one shows.
   #[test]
-  fn the_socket_shows_through_a_symlink() {
-    let tmp =
-      env::temp_dir().canonicalize().unwrap().join(format!("lodka-vm-{}", std::process::id()));
-    fs::create_dir_all(tmp.join(".state/state/lodka")).unwrap();
-    std::os::unix::fs::symlink(".state", tmp.join(".local")).unwrap();
-    let dev = Device { root: Folder { path: tmp.clone(), ro: false }, inner: vec![] };
-    let r = rules(&dev, &tmp, &tmp.join(".local/state/lodka/docker.sock"));
+  fn the_socket_shows_through_links() {
+    let tmp = env::temp_dir().join(format!("lodka-vm-{}", std::process::id()));
+    fs::create_dir_all(tmp.join(".final/x")).unwrap();
+    fs::create_dir_all(tmp.join(".final/state/lodka")).unwrap();
+    std::os::unix::fs::symlink(".final/x/..", tmp.join(".middle")).unwrap();
+    std::os::unix::fs::symlink(tmp.join(".middle"), tmp.join(".local")).unwrap();
+    let home = tmp.canonicalize().unwrap();
+    let dev = Device { root: Folder { path: home.clone(), ro: false }, inner: vec![] };
+    let r = rules(&dev, &home, &tmp.join(".local/state/lodka/docker.sock"));
     let class = |x: &str| r.path(x.as_bytes()).class;
-    for x in [".local", ".state", ".state/state/lodka"] {
+    for x in [".local", ".middle", ".final/state/lodka/docker.sock"] {
+      assert_eq!(class(x), Class::Ro, "{x}");
+    }
+
+    for x in [".final", ".final/x", ".final/state/lodka"] {
       assert_eq!(class(x), Class::Traverse, "{x}");
     }
 
-    assert_eq!(class(".state/state/lodka/docker.sock"), Class::Ro);
-    assert_eq!(class(".state/other"), Class::Hidden);
+    for x in [".final/other", ".final/x/y", ".other"] {
+      assert_eq!(class(x), Class::Hidden, "{x}");
+    }
+
     fs::remove_dir_all(&tmp).unwrap();
   }
 
