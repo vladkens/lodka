@@ -1435,17 +1435,15 @@ impl Server {
     }
 
     let (stored, st) = self.stat_at(dir.as_raw_fd(), name).map_err(err)?;
-    // As spelled: on a case-insensitive volume another case finds the file too, and the guest
-    // would see one inode under two names.
+    // Another spelling the volume finds the file by, as another case on a case-insensitive one,
+    // is the file, as on Docker Desktop, where the rules give it the same place.
     if !self.spelled(p.place, &stored, name.to_bytes()) {
       return Err(ENOENT);
     }
 
     // A node's path as the volume spells it, which any spelling of the guest's finds the same.
     let mut e = self.entry(&st, parent, &p, &stored, place)?;
-    // Asked again each time in neither normalization, where the Mac's notes of a removal miss it;
-    // as stored, they go by it on exFAT and FAT, and APFS keeps a name mixed only if made so.
-    if name.to_bytes() != stored && !noted(name.to_bytes()) {
+    if !reached(name.to_bytes(), &stored) {
       (e.entry_valid, e.entry_valid_nsec) = (0, 0);
     }
 
@@ -1476,13 +1474,11 @@ impl Server {
     Ok((mac::listed(dir, name.to_bytes()).unwrap_or(stored), st))
   }
 
-  /// Whether the guest's `name` in a folder at `parent` is the `stored` one: byte for byte, or but
-  /// for the normalization, which HFS+, exFAT and FAT decompose whatever Linux sent, where the
-  /// rules tell the two apart in nothing.
+  /// Whether the guest's `name` in a folder at `parent` stands for the `stored` one the volume
+  /// found by it: byte for byte, or where the rules give both one place, so either has its class
+  /// (another case on a case-insensitive volume, another normalization on HFS+, exFAT and FAT).
   fn spelled(&self, parent: Place, stored: &[u8], name: &[u8]) -> bool {
-    stored == name
-      || (mac::decomposed(stored) == mac::decomposed(name)
-        && self.rules.child(parent, stored) == self.rules.child(parent, name))
+    stored == name || self.rules.child(parent, stored) == self.rules.child(parent, name)
   }
 
   /// The entry for `st`, named `name` in the directory node `parent`, `p`.
@@ -1729,8 +1725,8 @@ impl Server {
   }
 
   /// The name the volume keeps for the guest's `name` in `dir`, a folder at `parent`: `name`
-  /// where there's no file; None for another case, as a lookup finds none. Another
-  /// normalization is the volume's own (`spelled`), which exFAT removes by alone.
+  /// where there's no file; None for one the rules tell apart, as a lookup finds none. Another
+  /// spelling is the volume's own (`spelled`), which exFAT removes by alone.
   fn stored(&self, parent: Place, dir: &OwnedFd, name: &CStr) -> Option<CString> {
     match self.stat_at(dir.as_raw_fd(), name) {
       Ok((x, _)) if x == name.to_bytes() => Some(name.to_owned()),
@@ -1808,7 +1804,8 @@ impl Server {
     let dir = self.dir(r.h.nodeid)?;
     let parent = self.node(r.h.nodeid)?.place;
     let (made, stored) = match self.stat_at(dir.as_raw_fd(), name) {
-      // Another spelling of the name would be opened, and maybe truncated, in its place.
+      // Another spelling, as another case, is the file it finds, opened as on Docker Desktop;
+      // one the rules tell apart would be opened, and maybe truncated, at the guest's class.
       Ok((stored, _)) if !self.spelled(parent, &stored, name.to_bytes()) => return Err(EEXIST),
       // A file the guest knows as read-only by another of its names.
       Ok((_, st)) if self.known_read_only(&st) => return Err(EROFS),
@@ -1841,6 +1838,10 @@ impl Server {
     let mut entry = self.entry(&st, r.h.nodeid, &p, &stored, place)?;
     self.told(entry.nodeid);
     // As in `entry_at`.
+    if !reached(name.to_bytes(), &stored) {
+      (entry.entry_valid, entry.entry_valid_nsec) = (0, 0);
+    }
+
     if self.mac_changes.load(Ordering::SeqCst) != changes {
       (entry.attr_valid, entry.attr_valid_nsec) = (0, 0);
     }
@@ -2105,20 +2106,23 @@ impl Server {
       self.may_make(from, &old, true)?;
     }
 
-    // The new name in another normalization is the volume's name for it. In another case it
-    // would replace another file, unless it is the file renamed: a change of case.
+    // The new name in another spelling: the volume's name, which a rename onto keeps (APFS: `x`
+    // onto `readme` beside `Readme` is `Readme`), unless it is the file renamed, a change of
+    // case; EEXIST where the rules tell the two apart.
     let place = self.node(to)?.place;
+    let renamed = |st: &Stat| {
+      mac::stat_at(a.as_raw_fd(), &old).is_ok_and(|(_, x)| (x.dev, x.ino) == (st.dev, st.ino))
+    };
     let new = match self.stat_at(b.as_raw_fd(), new) {
+      Ok((x, _)) if same_name(&x, new.to_bytes()) && self.spelled(place, &x, new.to_bytes()) => {
+        CString::new(x).map_err(|_| EINVAL)?
+      }
+      Ok((_, st)) if renamed(&st) => new.to_owned(),
       Ok((x, _)) if self.spelled(place, &x, new.to_bytes()) => {
         CString::new(x).map_err(|_| EINVAL)?
       }
-      Ok((_, st))
-        if mac::stat_at(a.as_raw_fd(), &old)
-          .map_or(true, |(_, x)| (x.dev, x.ino) != (st.dev, st.ino)) =>
-      {
-        return Err(EEXIST);
-      }
-      _ => new.to_owned(),
+      Ok(_) => return Err(EEXIST),
+      Err(_) => new.to_owned(),
     };
 
     // SAFETY: NUL-terminated names in open directories.
@@ -2420,6 +2424,13 @@ fn same_name(a: &[u8], b: &[u8]) -> bool {
 /// either normalization.
 fn noted(name: &[u8]) -> bool {
   name.is_ascii() || mac::composed(name) == name || mac::decomposed(name) == name
+}
+
+/// Whether the Mac's notes of the volume's name `stored` reach the guest's `name` for it, which
+/// a lookup may trust as long as a name: not in another case, nor mixed, as APFS keeps a name
+/// only if made so; as stored, they go by it on exFAT and FAT.
+fn reached(name: &[u8], stored: &[u8]) -> bool {
+  name == stored || noted(name) && same_name(name, stored)
 }
 
 /// `name` and its other normalizations, by each of which the guest finds the file.
@@ -2875,12 +2886,11 @@ mod tests {
   }
 
   #[test]
-  fn lookup_matches_names_byte_for_byte() {
+  fn lookup_finds_names_as_the_volume_does() {
     let mut t = T::new("lookup");
     std::fs::write(t.dir.join("README.md"), b"hi").unwrap();
     let e = t.lookup(abi::ROOT_ID, "README.md").unwrap();
     assert_eq!((e.attr.size, e.attr.mode & S_IFMT), (2, S_IFREG));
-    assert_eq!(t.lookup(abi::ROOT_ID, "readme.md").unwrap_err(), ENOENT);
     assert_eq!(t.lookup(abi::ROOT_ID, "nope").unwrap_err(), ENOENT);
     assert_eq!(t.lookup(abi::ROOT_ID, "..").unwrap_err(), EINVAL);
 
@@ -2889,10 +2899,20 @@ mod tests {
     std::fs::write(t.dir.join(&long), b"").unwrap();
     assert!(t.lookup(abi::ROOT_ID, &long).is_ok());
 
-    // The same file gets the same node; forgotten as often as looked up, it goes.
+    // The same file gets the same node, in another case too where the volume finds it so, asked
+    // again each time; forgotten as often as looked up, it goes.
     let again = t.lookup(abi::ROOT_ID, "README.md").unwrap();
     assert_eq!(again.nodeid, e.nodeid);
-    t.call(abi::FORGET, e.nodeid, abi::bytes(&abi::ForgetIn { nlookup: 2 }), 0);
+    let lower = t.lookup(abi::ROOT_ID, "readme.md");
+    if t.dir.join("readme.md").exists() {
+      let lower = lower.unwrap();
+      assert_eq!((lower.nodeid, lower.entry_valid, lower.entry_valid_nsec), (e.nodeid, 0, 0));
+    } else {
+      assert_eq!(lower.unwrap_err(), ENOENT);
+    }
+
+    let n = if t.dir.join("readme.md").exists() { 3 } else { 2 };
+    t.call(abi::FORGET, e.nodeid, abi::bytes(&abi::ForgetIn { nlookup: n }), 0);
     assert!(t.s.node(e.nodeid).is_err());
   }
 
@@ -2913,22 +2933,14 @@ mod tests {
     let (e, b) = t.call(abi::READ, entry.nodeid, abi::bytes(&rd), 100);
     assert_eq!((e, b.as_slice()), (0, &b"ello"[..]));
 
+    // A change of case.
     let rn = abi::RenameIn { newdir: abi::ROOT_ID };
     let (e, _) =
       t.call(abi::RENAME, abi::ROOT_ID, &cat(&[abi::bytes(&rn), &z("a.txt"), &z("A.txt")]), 0);
     assert_eq!(e, 0);
     assert_eq!(t.lookup(abi::ROOT_ID, "A.txt").unwrap().nodeid, entry.nodeid);
     assert_eq!(std::fs::read(t.dir.join("A.txt")).unwrap(), b"hello");
-
-    // a.txt is A.txt on this volume: neither made over it nor moved onto it.
-    let c = abi::CreateIn { flags: 0o1002, mode: 0o100644, ..Default::default() }; // O_TRUNC
-    let (e, _) = t.call(abi::CREATE, abi::ROOT_ID, &cat(&[abi::bytes(&c), &z("a.txt")]), 256);
-    assert_eq!(e, -EEXIST);
-    std::fs::write(t.dir.join("b"), b"").unwrap();
-    let (e, _) =
-      t.call(abi::RENAME, abi::ROOT_ID, &cat(&[abi::bytes(&rn), &z("b"), &z("a.txt")]), 0);
-    assert_eq!(e, -EEXIST);
-    assert_eq!(std::fs::read(t.dir.join("A.txt")).unwrap(), b"hello");
+    assert_eq!(t.list(abi::ROOT_ID), ["A.txt"]);
 
     let ga = abi::GetattrIn::default();
     let (e, b) = t.call(abi::GETATTR, entry.nodeid, abi::bytes(&ga), 256);
@@ -2939,6 +2951,62 @@ mod tests {
       abi::bytes(&abi::ReleaseIn { fh: open.fh, ..Default::default() }),
       0,
     );
+  }
+
+  /// A name in another case is the file the volume finds by it, as on Docker Desktop (compat.py's
+  /// F12): `echo > readme` beside `Readme`, a clone with `Makefile` and `makefile`, a rename onto
+  /// it. Never past the rules: hidden names stay so, and `ж` is not a read-only rule's `Ж`.
+  #[test]
+  fn names_in_another_case_are_the_files_they_find() {
+    let mut rules = Rules::new(false);
+    rules.home(Path::new(""));
+    rules.add(Path::new("\u{416}"), true);
+    let files = ["Readme", "Library/k", ".ssh/k", "\u{416}/f"];
+    let mut t = T::with("case", &files, rules);
+    if !t.dir.join("README").exists() {
+      return; // a case-sensitive volume
+    }
+
+    let readme = t.lookup(abi::ROOT_ID, "Readme").unwrap().nodeid;
+    let e = t.lookup(abi::ROOT_ID, "readme").unwrap();
+    assert_eq!((e.nodeid, e.entry_valid), (readme, 0));
+    let c = abi::CreateIn { flags: 0o1101, mode: 0o100644, ..Default::default() }; // O_TRUNC
+    let (e, b) = t.call(abi::CREATE, abi::ROOT_ID, &cat(&[abi::bytes(&c), &z("readme")]), 256);
+    assert_eq!(e, 0);
+    let e: abi::EntryOut = abi::read(&b).unwrap();
+    assert_eq!((e.nodeid, e.entry_valid), (readme, 0));
+    assert_eq!(std::fs::read(t.dir.join("Readme")).unwrap(), b"");
+    assert_eq!(t.list(abi::ROOT_ID), ["Readme", "\u{416}"]);
+
+    // git's checkout: lstat finds makefile, unlink removes it, O_EXCL makes it anew.
+    assert_eq!(t.call(abi::UNLINK, abi::ROOT_ID, &z("readme"), 0).0, 0);
+    let c = abi::CreateIn { flags: 0o301, mode: 0o100644, ..Default::default() }; // O_EXCL
+    let (e, _) = t.call(abi::CREATE, abi::ROOT_ID, &cat(&[abi::bytes(&c), &z("readme")]), 256);
+    assert_eq!(e, 0);
+    assert_eq!(t.list(abi::ROOT_ID), ["readme", "\u{416}"]);
+    let (e, _) = t.call(abi::CREATE, abi::ROOT_ID, &cat(&[abi::bytes(&c), &z("README")]), 256);
+    assert_eq!(e, -EEXIST);
+
+    // Renamed onto by the volume's name, as APFS keeps it.
+    std::fs::write(t.dir.join("x"), b"x").unwrap();
+    assert_eq!(t.rename(abi::ROOT_ID, "x", abi::ROOT_ID, "README"), 0);
+    assert_eq!(t.list(abi::ROOT_ID), ["readme", "\u{416}"]);
+    assert_eq!(std::fs::read(t.dir.join("readme")).unwrap(), b"x");
+
+    for x in ["library", "LIBRARY", ".SSH", "\u{436}"] {
+      assert_eq!(t.lookup(abi::ROOT_ID, x).unwrap_err(), ENOENT, "{x}");
+    }
+
+    let ro = t.lookup(abi::ROOT_ID, "\u{416}").unwrap().nodeid;
+    assert_eq!(t.lookup(ro, "F").unwrap().nodeid, t.lookup(ro, "f").unwrap().nodeid);
+    assert_eq!(t.make(abi::ROOT_ID, "\u{436}"), [-EROFS; 4]);
+    assert_eq!(t.make(ro, "F"), [-EROFS; 4]);
+    assert_eq!(t.call(abi::UNLINK, abi::ROOT_ID, &z("LIBRARY"), 0).0, -ENOENT);
+    assert_eq!(t.call(abi::RMDIR, abi::ROOT_ID, &z("\u{436}"), 0).0, -EROFS);
+    assert_eq!(t.call(abi::UNLINK, ro, &z("F"), 0).0, -EROFS);
+    assert_eq!(t.rename(abi::ROOT_ID, "readme", abi::ROOT_ID, "\u{436}"), -EROFS);
+    assert_eq!(t.rename(abi::ROOT_ID, "readme", abi::ROOT_ID, "library"), -EACCES);
+    assert_eq!(std::fs::read(t.dir.join("\u{416}/f")).unwrap(), b"secret");
   }
 
   #[test]
@@ -5147,8 +5215,8 @@ mod tests {
     std::fs::rename(t.dir.join("d"), t.dir.join("D")).unwrap();
     t.s.changed(&t.mac_path("d"), 0x800 | 0x20000);
     t.s.changed(&t.mac_path("D"), 0x800 | 0x20000);
-    assert_eq!(t.lookup(abi::ROOT_ID, "d").unwrap_err(), ENOENT);
     assert_eq!(t.lookup(abi::ROOT_ID, "D").unwrap().nodeid, d);
+    assert_eq!(t.lookup(abi::ROOT_ID, "d").unwrap().entry_valid, 0);
     assert_eq!(t.lookup(d, "x").unwrap().nodeid, x);
     assert_eq!(t.s.nodes.lock().unwrap().paths[&x][..], t.mac_path("D/x"));
     assert_eq!(t.call(abi::UNLINK, d, &z("x"), 0).0, 0);
