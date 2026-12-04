@@ -283,14 +283,19 @@ fn docker_link() {
   }
 }
 
-/// A link at `path` to `to`, in a folder of the guest's own, never the Mac's: a tmpfs over the
-/// Mac's one lodka shows in a share, or folders made on the guest's file systems, with a tmpfs
-/// over an empty read-only one (/private, /Users with nothing shared).
+/// A link at `path` to `to`, in its folder as the Mac's links lead, made the guest's own: a tmpfs
+/// over the Mac's one lodka shows in a share, or folders made on the guest's file systems, with a
+/// tmpfs over an empty read-only one (/private, /Users with nothing shared).
 fn link_sock(path: &Path, to: &Path) -> io::Result<()> {
   let normal = path.components().skip(1).all(|x| matches!(x, Component::Normal(_)));
-  let dir = path.parent().filter(|x| path.is_absolute() && normal && *x != Path::new("/"));
-  let dir = dir.ok_or_else(|| io::Error::other("not a socket's path"))?;
-  let mut top = dir;
+  let name = path.file_name().filter(|_| path.is_absolute() && normal);
+  let dir = path.parent().filter(|x| *x != Path::new("/"));
+  let (Some(name), Some(dir)) = (name, dir) else {
+    return Err(io::Error::other("not a socket's path"));
+  };
+
+  let dir = lodka_proto::walk(dir, |x| fs::read_link(x).ok()).pop().map_or(dir.into(), |x| x.0);
+  let mut top = dir.as_path();
   while !top.is_dir() {
     top = top.parent().unwrap_or(Path::new("/"));
   }
@@ -299,18 +304,16 @@ fn link_sock(path: &Path, to: &Path) -> io::Result<()> {
   let tmpfs = |x: &Path| mount("tmpfs", &x.to_string_lossy(), "tmpfs", NOSUID | NODEV, opts);
   let (mac, ro) = sys::mac_or_ro(&top.to_string_lossy())?;
   if mac {
+    let dev = |x: &Path| fs::metadata(x).map(|x| x.dev());
     if top != dir {
       return Err(io::Error::other("lodka shows no such folder of the Mac's"));
     }
 
-    // Where links lead, never over a shared folder itself.
-    let real = fs::canonicalize(dir)?;
-    let dev = |x: &Path| fs::metadata(x).map(|x| x.dev());
-    if dev(&real)? != dev(real.parent().unwrap_or(&real))? {
-      return Err(io::Error::other(format!("{} is a shared folder", real.display())));
+    if dev(&dir)? != dev(dir.parent().unwrap_or(&dir))? {
+      return Err(io::Error::other(format!("{} is a shared folder", dir.display())));
     }
 
-    tmpfs(&real)?;
+    tmpfs(&dir)?;
   } else if ro {
     if fs::read_dir(top)?.next().is_some() {
       return Err(io::Error::other(format!("{} is read-only", top.display())));
@@ -319,8 +322,8 @@ fn link_sock(path: &Path, to: &Path) -> io::Result<()> {
     tmpfs(top)?;
   }
 
-  fs::create_dir_all(dir)?;
-  symlink(to, path)
+  fs::create_dir_all(&dir)?;
+  symlink(to, dir.join(name))
 }
 
 /// Whether lodka says the data disk is blank, none of it on the Mac yet: a disk only gets a file
@@ -622,6 +625,12 @@ mod tests {
     let path = tmp.join("it's a dir ж/lodka/docker.sock");
     link_sock(&path, Path::new("/run/docker.sock")).unwrap();
     assert_eq!(fs::read_link(&path).unwrap(), Path::new("/run/docker.sock"));
+
+    // Through a link to a folder that isn't there: made where it leads.
+    symlink(tmp.join("away"), tmp.join("link")).unwrap();
+    link_sock(&tmp.join("link/lodka/docker.sock"), Path::new("/run/docker.sock")).unwrap();
+    let made = tmp.join("away/lodka/docker.sock");
+    assert_eq!(fs::read_link(made).unwrap(), Path::new("/run/docker.sock"));
     for x in ["", "docker.sock", "/", "/x/../docker.sock", "/docker.sock"] {
       assert!(link_sock(Path::new(x), Path::new("/run/docker.sock")).is_err(), "{x}");
     }

@@ -12,7 +12,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -198,7 +198,7 @@ pub fn serve() -> io::Result<()> {
 /// the guest follows on the way.
 fn rules(dev: &share::Device, home: &Path, sock: &Path) -> Rules {
   let mut r = dev.rules(home);
-  for (x, shown) in walk(sock) {
+  for (x, shown) in lodka_proto::walk(sock, |x| fs::read_link(x).ok()) {
     match x.strip_prefix(&dev.root.path) {
       Ok(rel) if shown => r.add(rel, true),
       Ok(rel) => r.way(rel),
@@ -207,43 +207,6 @@ fn rules(dev: &share::Device, home: &Path, sock: &Path) -> Rules {
   }
 
   r
-}
-
-/// The paths a lookup of `path` meets, as the kernel walks it: each symlink on the way and where
-/// the walk ends, which it reads (true), and each folder it leaves by `..`, which it only walks.
-fn walk(path: &Path) -> Vec<(PathBuf, bool)> {
-  let part = |x: Component| PathBuf::from(x.as_os_str());
-  let mut left: Vec<PathBuf> = path.components().rev().map(part).collect();
-  let (mut out, mut at, mut hops) = (Vec::new(), PathBuf::from("/"), 0);
-  while let Some(x) = left.pop() {
-    let name = match x.components().next() {
-      Some(Component::Normal(x)) => x.to_owned(),
-      Some(Component::RootDir) => {
-        at = PathBuf::from("/");
-        continue;
-      }
-      Some(Component::ParentDir) => {
-        out.push((at.clone(), false));
-        at.pop();
-        continue;
-      }
-      _ => continue,
-    };
-
-    let next = at.join(name);
-    match fs::read_link(&next) {
-      // As Linux, which gives up after 40 links.
-      Ok(to) if hops < 40 => {
-        hops += 1;
-        left.extend(to.components().rev().map(part));
-        out.push((next, true));
-      }
-      _ => at = next,
-    }
-  }
-
-  out.push((at, true));
-  out
 }
 
 /// The Mac's time zone, its IANA name, from where /etc/localtime links to among the zone files:

@@ -1,8 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! The wire between lodka on the Mac and lodka-guest in its VM: vsock ports, control lines, how
 //! long a power off takes, and what the kernel command line tells the guest: the shared folders,
-//! the Mac's time zone and the path of its Docker socket.
+//! the Mac's time zone and the path of its Docker socket, which both sides walk alike.
 
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The guest dials this at boot; control lines go both ways over it.
@@ -124,6 +125,44 @@ pub fn sock(cmdline: &str) -> Option<String> {
   cmdline.split_whitespace().find_map(|x| x.strip_prefix("lodka.sock=")).and_then(unhex)
 }
 
+/// The paths a lookup of `path` meets as Linux walks it, `link` reading a symlink: each symlink on
+/// the way and where the walk ends, which the lookup reads (true), and each folder it leaves by
+/// `..`, which it only walks through (false). The last one is where the path leads.
+pub fn walk(path: &Path, link: impl Fn(&Path) -> Option<PathBuf>) -> Vec<(PathBuf, bool)> {
+  let part = |x: Component| PathBuf::from(x.as_os_str());
+  let mut left: Vec<PathBuf> = path.components().rev().map(part).collect();
+  let (mut out, mut at, mut hops) = (Vec::new(), PathBuf::from("/"), 0);
+  while let Some(x) = left.pop() {
+    let name = match x.components().next() {
+      Some(Component::Normal(x)) => x.to_owned(),
+      Some(Component::RootDir) => {
+        at = PathBuf::from("/");
+        continue;
+      }
+      Some(Component::ParentDir) => {
+        out.push((at.clone(), false));
+        at.pop();
+        continue;
+      }
+      _ => continue,
+    };
+
+    let next = at.join(name);
+    match link(&next) {
+      // As Linux, which gives up after 40 links.
+      Some(to) if hops < 40 => {
+        hops += 1;
+        left.extend(to.components().rev().map(part));
+        out.push((next, true));
+      }
+      _ => at = next,
+    }
+  }
+
+  out.push((at, true));
+  out
+}
+
 /// The kernel command line's word with the Mac's time zone, an IANA name (`Europe/Berlin`);
 /// empty for a name that isn't one.
 pub fn zone_arg(zone: &str) -> String {
@@ -197,6 +236,45 @@ mod tests {
     for x in ["console=hvc0 quiet", "lodka.sock=", "lodka.sock=2f7", "lodka.sock=zz"] {
       assert_eq!(sock(x), None, "{x}");
     }
+  }
+
+  #[test]
+  fn walks_links_as_linux() {
+    let links = |x: &Path| {
+      let to = match x.to_str()? {
+        "/h/.local" => "/h/.middle",
+        "/h/.middle" => ".final/x/..",
+        "/h/.final/state" => "../.real",
+        "/h/away" => "/Volumes/X/away",
+        "/h/loop" => "loop",
+        _ => return None,
+      };
+
+      Some(PathBuf::from(to))
+    };
+
+    // Each path the walk meets, with a ! when it reads it.
+    let walk = |x: &str| {
+      let out = walk(Path::new(x), links).into_iter();
+      out
+        .map(|(x, read)| format!("{}{}", x.display(), if read { "!" } else { "" }))
+        .collect::<Vec<_>>()
+    };
+
+    assert_eq!(walk("/h/Code/x"), ["/h/Code/x!"]);
+    assert_eq!(
+      walk("/h/.local/state/lodka/docker.sock"),
+      [
+        "/h/.local!",
+        "/h/.middle!",
+        "/h/.final/x",
+        "/h/.final/state!",
+        "/h/.final",
+        "/h/.real/lodka/docker.sock!"
+      ]
+    );
+    assert_eq!(walk("/h/away/lodka"), ["/h/away!", "/Volumes/X/away/lodka!"]);
+    assert_eq!(walk("/h/loop/x").len(), 41, "40 links, then on as a name");
   }
 
   #[test]
