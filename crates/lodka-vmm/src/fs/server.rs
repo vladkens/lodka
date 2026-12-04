@@ -522,9 +522,9 @@ impl Server {
     self.changed(&[Event { path: path.to_vec(), flags, file: None }])
   }
 
-  /// Whether FSEvents' `a` and `b` are a rename's two events: one file's, each renamed, the file
-  /// at `b`'s path now, and both paths ones the guest may see. Out of the share or hidden, either
-  /// is told alone, as made or removed.
+  /// Whether FSEvents' `a` and `b` are a rename's two events: one file's, each renamed, at `b`'s
+  /// path and gone from `a`'s but in another case (not a hard link, as pnpm makes after a save),
+  /// both paths ones the guest may see. Else each is told alone, as made or removed.
   fn renamed_to(&self, a: &Event, b: &Event) -> bool {
     let seen = |x: &Event| {
       let path = x.path.strip_suffix(b"/").unwrap_or(&x.path);
@@ -540,6 +540,8 @@ impl Server {
       && seen(a)
       && seen(b)
       && lstat(&b.path).is_some_and(|st| Some(st.ino) == b.file)
+      && lstat(&a.path)
+        .is_none_or(|st| Some(st.ino) != a.file || mac::fold(&a.path) == mac::fold(&b.path))
   }
 
   /// The notifications for a file FSEvents saw renamed from `a`'s path to `b`'s: as for each
@@ -4983,7 +4985,8 @@ mod tests {
 
   /// A rename on the Mac, FSEvents' two events of one file, is one move, for inotify's
   /// IN_MOVED_FROM and IN_MOVED_TO (compat.py's F5): a save, a folder's, in another case or
-  /// normalization. One to or from a hidden name is told alone, never by that name.
+  /// normalization. One to or from a hidden name is told alone, never by that name; so are a
+  /// hard link's two names.
   #[test]
   fn mac_renames_are_moves() {
     let mut rules = Rules::new(false);
@@ -5034,6 +5037,11 @@ mod tests {
       notes(&n),
       [format!("inode {node}"), format!("entry {root} d"), format!("entry {root} e")]
     );
+
+    // A hard link made after a save, FSEvents' Renamed flag on both names: each alone.
+    std::fs::hard_link(t.dir.join("e"), t.dir.join("h")).unwrap();
+    let n = t.s.changed(&[event(&t, "e", 0x900, e), event(&t, "h", 0x900, e)]);
+    assert_eq!(notes(&n), [format!("entry {root} e"), format!("entry {root} h")]);
   }
 
   /// A file the Mac saves over stays its node, which a single-file bind mount holds for good
