@@ -19,7 +19,7 @@ use std::{fs, io, thread};
 use sys::mount;
 
 const DATA_DEV: &str = "/dev/vdb";
-/// The Mac's /tmp, which the guest's is when lodka shares it, and its /var/folders.
+/// The Mac's /tmp, which the guest's is, and its /var/folders.
 const MAC_TMP: &str = "/private/tmp";
 const VAR_FOLDERS: &str = "/var/folders";
 const HOST_KEY: &str = "/var/lib/lodka/ssh/ssh_host_ed25519_key";
@@ -190,15 +190,12 @@ fn shares() {
     }
   }
 
-  let mut mounted = Vec::new();
   for (i, path) in paths.iter().enumerate() {
     let tag = lodka_proto::share_tag(i);
     if let Err(e) = mount(&tag, path, "virtiofs", NOSUID | NODEV, "caller_owns") {
       log!("{path}: {e}");
       continue;
     }
-
-    mounted.push(path.as_str());
 
     // Readahead past the kernel's 128 KiB, which halves a sequential read's speed: four 1 MiB
     // requests in flight.
@@ -209,10 +206,12 @@ fn shares() {
     }
   }
 
-  // The Mac's /tmp and /var/folders are links into /private: so is /var/folders here, and /tmp
-  // is the Mac's when it is shared.
-  if mounted.contains(&MAC_TMP)
-    && let Err(e) = mount(MAC_TMP, "/tmp", "", libc::MS_BIND, "")
+  // The Mac's /tmp and /var/folders are links into /private, and so they lead there here: /tmp
+  // is the Mac's, or read-only with the folders shared in it, as a path outside the shares.
+  let tmp = || fs::create_dir_all(MAC_TMP);
+  let bind = || mount(MAC_TMP, "/tmp", "", libc::MS_BIND | libc::MS_REC, "");
+  if tops.contains(&"/private")
+    && let Err(e) = tmp().and_then(|_| bind())
   {
     log!("/tmp: {e}");
   }
