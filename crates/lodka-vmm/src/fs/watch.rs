@@ -98,13 +98,12 @@ struct Info {
 /// Watches `root` for the rest of the process's life, calling `f` on a queue of its own.
 pub fn start(root: &CStr, f: Handler) -> io::Result<()> {
   // The stream is never stopped, so its handler is never freed.
-  let info =
-    Box::into_raw(Box::new(Info { f, path: string_of(b"path"), file: string_of(b"fileID") }));
+  let info = Box::into_raw(Box::new(Info { f, path: cfstr(b"path"), file: cfstr(b"fileID") }));
   let flags = CF_TYPES | NO_DEFER | IGNORE_SELF | FILE_EVENTS | EXTENDED_DATA;
   // SAFETY: CoreFoundation and FSEvents calls on objects made here; the stream copies the
   // context and keeps the paths it needs.
   unsafe {
-    let path = string_of(root.to_bytes());
+    let path = cfstr(root.to_bytes());
     let paths = CFArrayCreate(null(), &path, 1, &raw const kCFTypeArrayCallBacks);
     let ctx = Context {
       version: 0,
@@ -148,7 +147,7 @@ extern "C" fn changed(
     let mut events = Vec::with_capacity(n);
     for (i, &flags) in flags.iter().enumerate() {
       let d = CFArrayGetValueAtIndex(paths.cast_const(), i as isize);
-      let Some(path) = string(CFDictionaryGetValue(d, info.path)) else { continue };
+      let Some(path) = utf8(CFDictionaryGetValue(d, info.path)) else { continue };
       let number = CFDictionaryGetValue(d, info.file);
       let mut file = 0i64;
       let got = !number.is_null() && CFNumberGetValue(number, SINT64, (&raw mut file).cast()) != 0;
@@ -160,13 +159,13 @@ extern "C" fn changed(
 }
 
 /// A CFString of UTF-8 bytes, to release.
-fn string_of(b: &[u8]) -> Ref {
+fn cfstr(b: &[u8]) -> Ref {
   // SAFETY: the bytes are read for their length.
   unsafe { CFStringCreateWithBytes(null(), b.as_ptr(), b.len() as isize, UTF8, 0) }
 }
 
 /// A CFString's UTF-8 bytes; None for none.
-fn string(s: Ref) -> Option<Vec<u8>> {
+fn utf8(s: Ref) -> Option<Vec<u8>> {
   if s.is_null() {
     return None;
   }
