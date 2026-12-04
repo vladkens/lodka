@@ -749,18 +749,20 @@ impl Server {
     (out, None)
   }
 
-  /// The node of the file numbered `file`, saved over on the Mac, or removed and made anew, as
-  /// `st` at `place`. A single-file bind mount holds it for good: it takes the new file, as on
-  /// Docker Desktop, once the old is gone, if both are regular and the new one has no node.
+  /// The node of the file numbered `file`, saved over on the Mac or made anew, as `st` at `place`:
+  /// a single-file bind mount holds it, so it takes the new file, as on Docker Desktop, if both are
+  /// regular, the new has no node and the old is gone and not open (an inode caches one's pages).
   fn replaced(&self, file: u64, st: &Stat, place: Place) -> Option<u64> {
     let id = self.nodes.lock().unwrap().keys.get(&(st.dev, file)).copied()?;
     let gone = matches!(mac::path(st.dev, file), Err(e) if e.raw_os_error() == Some(libc::ENOENT));
+    // Under the lock an open's handle, added before it checks the node's file, waits for.
     let mut n = self.nodes.lock().unwrap();
     let node = n.ids.get(&id)?;
     let follow = gone
       && (node.dev, node.ino, node.kind) == (st.dev, file, S_IFREG)
       && st.kind() == S_IFREG
-      && !n.keys.contains_key(&(st.dev, st.ino));
+      && !n.keys.contains_key(&(st.dev, st.ino))
+      && !self.handles.lock().unwrap().values().any(|x| x.node == id);
     if follow {
       n.numbered(id, st);
       // Its attributes are told anew at its next open, its pages dropped; its class is the
@@ -1979,6 +1981,7 @@ impl Server {
   fn add_handle(&self, node: u64, fd: OwnedFd) -> Result<u64, i32> {
     // Found by its descriptor at its first use: the node's class may be another file's.
     let class = self.node(node).map_or(Class::Hidden, |x| x.place.class);
+    let st = mac::fstat(fd.as_raw_fd()).map_err(err)?;
     let mut handles = self.handles.lock().unwrap();
     if handles.len() >= self.max_handles {
       return Err(ENFILE);
@@ -1986,6 +1989,15 @@ impl Server {
 
     let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
     handles.insert(fh, Arc::new(Handle { fd, node, place: Mutex::new((class, u64::MAX)) }));
+    drop(handles);
+
+    // A save over the file on the Mac gave the node the new one meanwhile (`replaced`): the guest
+    // looks it up again.
+    if self.node(node).is_ok_and(|x| !x.by_path && (x.dev, x.ino) != (st.dev, st.ino)) {
+      self.handles.lock().unwrap().remove(&fh);
+      return Err(ESTALE);
+    }
+
     Ok(fh)
   }
 
@@ -5338,6 +5350,51 @@ mod tests {
     let sa = abi::SetattrIn { valid: abi::FATTR_SIZE, ..Default::default() };
     assert_eq!(t.call(abi::SETATTR, a, abi::bytes(&sa), 256).0, -EROFS);
     assert_eq!(std::fs::read(t.dir.join("ro/f")).unwrap(), b"y");
+  }
+
+  /// A file the guest has open, or maps, keeps its node when the Mac saves over it, as on main:
+  /// the new file gets one of its own, so one inode never caches pages of both. An open that
+  /// found the old file as the node took the new is looked up again.
+  #[test]
+  fn files_open_when_saved_over_keep_their_nodes() {
+    let mut t = T::with("saved-over-open", &["conf"], Rules::new(false));
+    t.s.watched();
+    let root = abi::ROOT_ID;
+    let conf = t.lookup(root, "conf").unwrap().nodeid;
+    let fh = open_fh(&mut t, abi::OPEN, conf, 0).unwrap();
+    let old = ino(&t, "conf");
+    std::fs::write(t.dir.join("conf.tmp"), b"v2").unwrap();
+    let new = ino(&t, "conf.tmp");
+    std::fs::rename(t.dir.join("conf.tmp"), t.dir.join("conf")).unwrap();
+    let saved = [
+      event(&t, "conf.tmp", 0x1900, new),
+      event(&t, "conf", 0x800, new),
+      event(&t, "conf", 0x1900, old),
+    ];
+    t.s.changed(&saved);
+
+    let rd = abi::ReadIn { fh, offset: 0, size: 64, ..Default::default() };
+    assert_eq!(t.call(abi::READ, conf, abi::bytes(&rd), 64), (0, b"secret".to_vec()));
+    assert_eq!(getattr(&mut t, conf).unwrap().ino, old);
+    let v2 = t.lookup(root, "conf").unwrap().nodeid;
+    assert_ne!(v2, conf);
+    assert_eq!(read(&mut t, v2).unwrap(), b"v2");
+    t.call(abi::RELEASE, conf, abi::bytes(&abi::ReleaseIn { fh, ..Default::default() }), 0);
+
+    // An open that found the old file before the node took the new one adds no handle of it.
+    let fd = OwnedFd::from(std::fs::File::open(t.dir.join("conf")).unwrap());
+    std::fs::write(t.dir.join("conf.tmp"), b"v3").unwrap();
+    let v3 = ino(&t, "conf.tmp");
+    std::fs::rename(t.dir.join("conf.tmp"), t.dir.join("conf")).unwrap();
+    let saved = [
+      event(&t, "conf.tmp", 0x1900, v3),
+      event(&t, "conf", 0x800, v3),
+      event(&t, "conf", 0x1900, new),
+    ];
+    t.s.changed(&saved);
+    assert_eq!(getattr(&mut t, v2).unwrap().ino, v3);
+    assert_eq!(t.s.add_handle(v2, fd).unwrap_err(), ESTALE);
+    assert_eq!(read(&mut t, v2).unwrap(), b"v3");
   }
 
   /// What a container does in a shared folder (compat.py's F17): lists, reads, writes, makes,
