@@ -138,9 +138,9 @@ fn boot() -> io::Result<()> {
   }
 
   var()?;
-  let mut tops = shares();
+  let tops = shares();
   // On the tops while they can be written: the socket's folders where no share has them.
-  tops.extend(docker_link());
+  docker_link();
   seal(&tops);
   rosetta();
   host_key()?;
@@ -243,7 +243,7 @@ fn shares() -> Vec<String> {
   tops
 }
 
-/// The tmpfs tops of the shares and the socket's, read-only.
+/// Tmpfs mounts read-only: the shares' tops, the socket's.
 fn seal(tops: &[String]) {
   for top in tops {
     if let Err(e) =
@@ -331,19 +331,28 @@ fn zone() -> io::Result<()> {
 
 /// Docker's socket on the Mac at its path in the guest too, a link to dockerd's: a container that
 /// mounts the path DOCKER_HOST names (Testcontainers' Ryuk) gets the VM's Docker. A link, as a
-/// restarted dockerd makes its socket anew. The tmpfs it put over a read-only folder, if any.
-fn docker_link() -> Option<String> {
-  let path = lodka_proto::sock(&cmdline())?;
-  link_sock(Path::new(&path), Path::new(agent::DOCKER_SOCK)).unwrap_or_else(|e| {
+/// restarted dockerd makes its socket anew.
+fn docker_link() {
+  let Some(path) = lodka_proto::sock(&cmdline()) else { return };
+  if let Err(e) = link_sock(Path::new(&path), Path::new(agent::DOCKER_SOCK)) {
     log!("{path}: {e}");
-    None
-  })
+  }
+}
+
+/// A tmpfs made read-only as this drops, however what was made on it went.
+struct Sealed(String);
+
+impl Drop for Sealed {
+  fn drop(&mut self) {
+    seal(std::slice::from_ref(&self.0));
+  }
 }
 
 /// A link at `path` to `to`, in its folder as the Mac's links lead, made the guest's own: a tmpfs
 /// over the Mac's one lodka shows in a share, or folders made on the guest's file systems, with a
-/// tmpfs over an empty read-only one (/private, /Users with nothing shared), which it returns.
-fn link_sock(path: &Path, to: &Path) -> io::Result<Option<String>> {
+/// tmpfs over an empty read-only one (/private, /Users with nothing shared). Either tmpfs is
+/// read-only once the link is on it: a container's `-v` there fails, as elsewhere outside a share.
+fn link_sock(path: &Path, to: &Path) -> io::Result<()> {
   let normal = path.components().skip(1).all(|x| matches!(x, Component::Normal(_)));
   let name = path.file_name().filter(|_| path.is_absolute() && normal);
   let dir = path.parent().filter(|x| *x != Path::new("/"));
@@ -366,7 +375,7 @@ fn link_sock(path: &Path, to: &Path) -> io::Result<Option<String>> {
   let opts = "mode=0755,size=64k";
   let tmpfs = |x: &Path| mount("tmpfs", &x.to_string_lossy(), "tmpfs", NOSUID | NODEV, opts);
   let (mac, ro) = sys::mac_or_ro(&top.to_string_lossy())?;
-  let mut over = None;
+  let mut _sealed = None;
   if mac {
     let dev = |x: &Path| fs::metadata(x).map(|x| x.dev());
     if top != dir {
@@ -378,13 +387,14 @@ fn link_sock(path: &Path, to: &Path) -> io::Result<Option<String>> {
     }
 
     tmpfs(&dir)?;
+    _sealed = Some(Sealed(dir.to_string_lossy().into_owned()));
   } else if ro {
     if fs::read_dir(top)?.next().is_some() {
       return Err(io::Error::other(format!("{} is read-only", top.display())));
     }
 
     tmpfs(top)?;
-    over = Some(top.to_string_lossy().into_owned());
+    _sealed = Some(Sealed(top.to_string_lossy().into_owned()));
   }
 
   // A link left from a boot before, on the data disk at /var/lib, goes; nothing else does.
@@ -396,7 +406,7 @@ fn link_sock(path: &Path, to: &Path) -> io::Result<Option<String>> {
 
   symlink(to, &at)?;
   if fs::read_link(path).is_ok_and(|x| x == to) {
-    return Ok(over);
+    return Ok(());
   }
 
   let _ = fs::remove_file(&at);
