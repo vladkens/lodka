@@ -20,8 +20,12 @@
   containers mount (Testcontainers). As the VM stops, dockerd gets up to 90 s, as systemd gives
   it, to stop the containers within their stop timeouts; a second `lodka stop` waits for the
   first, and only `--force` cuts it short.
+- `lodka-guest` is also dockerd's userland proxy, in place of docker-proxy: for each port Docker
+  publishes, lodka listens on the Mac before the container starts, or `docker run` fails with
+  why, as on Docker Desktop. Idle, a proxy is one thread and about 0.3 MB of the VM's memory,
+  docker-proxy 4.5 MB.
 - Out of memory in the guest, the kernel kills any container's or `lodka ssh` session's process
-  before dockerd and what it starts (containerd, the shims, docker-proxy, a build's RUN steps):
+  before dockerd and what it starts (containerd, the shims, the proxies, a build's RUN steps):
   those run at oom_score_adj -500, as Docker's packages set it; udhcpc and sshd's listener at
   -1000; PID 1 it never kills.
 
