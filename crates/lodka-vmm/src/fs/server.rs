@@ -696,9 +696,12 @@ impl Server {
       && flags & MOVED != 0
       && self.nodes.lock().unwrap().vols.get(&st.dev) != Some(&true)
     {
+      // Its removal is news but where the guest made the file there itself (IGNORE_SELF).
+      let made = self.known(path, &st).is_some();
       out.extend(self.replaced(file, &st).map(|x| inval_inode(x, 0)));
       let names = spellings(name);
       if flags & REMOVED != 0
+        && !made
         && !moving
         && let Some(parent) = parent
       {
@@ -5232,6 +5235,14 @@ mod tests {
     let n = t.s.changed(&[event(&t, "d", 0x20200, folder)]);
     assert_eq!(notes(&n), [format!("inode {d}"), format!("delete {root} d dir")]);
     assert_eq!(getattr(&mut t, d).unwrap_err(), ESTALE);
+
+    // Removed on the Mac and made again by the guest before FSEvents told of it: no news.
+    std::fs::write(t.dir.join("g"), b"").unwrap();
+    let (g, old) = (t.lookup(root, "g").unwrap().nodeid, ino(&t, "g"));
+    std::fs::remove_file(t.dir.join("g")).unwrap();
+    let c = abi::CreateIn { flags: 0o102, mode: 0o100644, ..Default::default() };
+    assert_eq!(t.call(abi::CREATE, root, &cat(&[abi::bytes(&c), &z("g")]), 256).0, 0);
+    assert_eq!(notes(&t.s.changed(&[event(&t, "g", 0x200, old)])), [format!("inode {g}")]);
   }
 
   /// What a container does in a shared folder (compat.py's F17): lists, reads, writes, makes,
