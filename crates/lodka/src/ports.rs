@@ -16,7 +16,6 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::JoinHandle;
 use std::time::Duration;
 use std::{io, thread};
 
@@ -29,6 +28,9 @@ const RECHECK: Duration = Duration::from_millis(250);
 
 /// How long a listener waits after it fails to take a connection: out of files, it would spin.
 pub const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
+
+/// How long closing a port waits for its listener to close.
+const STOP_WAIT: Duration = Duration::from_secs(1);
 
 /// Where each port listens on the Mac.
 const LOCAL: [IpAddr; 2] = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
@@ -103,8 +105,8 @@ impl Ports {
 struct Fwd {
   stop: Arc<AtomicBool>,
   addr: SocketAddr,
-  /// The thread in `accept`, which owns the listener.
-  thread: Option<JoinHandle<()>>,
+  /// Ends as the thread in `accept`, which owns the listener, returns.
+  done: Receiver<()>,
 }
 
 impl Fwd {
@@ -115,8 +117,13 @@ impl Fwd {
     let name = format!("port-{}", addr.port());
     thread::Builder::new().name(name.clone()).spawn(move || serve(rx, addr, &dial))?;
     // Should this one fail, `serve` ends as `tx` drops.
-    let thread = thread::Builder::new().name(name).spawn(move || accept(l, addr, &tx, &s))?;
-    Ok(Fwd { stop, addr, thread: Some(thread) })
+    let (done_tx, done) = mpsc::channel();
+    let run = move || {
+      accept(l, addr, &tx, &s);
+      drop(done_tx);
+    };
+    thread::Builder::new().name(name).spawn(run)?;
+    Ok(Fwd { stop, addr, done })
   }
 }
 
@@ -125,11 +132,11 @@ impl Drop for Fwd {
   /// the port again at once, and the old listener in the way failed its start.
   fn drop(&mut self) {
     self.stop.store(true, Ordering::Release);
-    // Woken, `accept` sees `stop` and returns, which closes the listener.
-    if TcpStream::connect(self.addr).is_ok()
-      && let Some(x) = self.thread.take()
-    {
-      let _ = x.join();
+    // Woken, `accept` sees `stop` and returns, which closes the listener. The wait ends: the
+    // wake-up can reach another listener on the port, as a root server's on 127.0.0.1 below
+    // 1024 where lodka listens on every address.
+    if TcpStream::connect(self.addr).is_ok() {
+      let _ = self.done.recv_timeout(STOP_WAIT);
     }
   }
 }
@@ -370,6 +377,21 @@ mod tests {
       assert_eq!(ports.bind(port), Ok(()));
       ports.update(&[]);
     }
+  }
+
+  #[test]
+  fn stops_whatever_the_wake_up_reaches() {
+    // The wake-up reaches another listener, which never lets `accept` know: closing returns.
+    let dial: Dial = Arc::new(|_| Ok(UnixStream::pair()?.0));
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fwd = Fwd::start(l, other.local_addr().unwrap(), &dial).unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+      drop(fwd);
+      tx.send(()).unwrap();
+    });
+    assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
   }
 
   #[test]
