@@ -29,6 +29,10 @@ const RECHECK: Duration = Duration::from_millis(250);
 /// How long a listener waits after it fails to take a connection: out of files, it would spin.
 pub const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
 
+/// How long the check for a server on the Mac waits for it to answer: on the loopback a port
+/// nothing listens on refuses at once.
+const PROBE_WAIT: Duration = Duration::from_millis(500);
+
 /// How long closing a port waits for its listener to close.
 const STOP_WAIT: Duration = Duration::from_secs(1);
 
@@ -84,8 +88,14 @@ impl Ports {
   /// would reach the Mac's server on one and the guest's port on the other. The listeners are
   /// all bound before any is served, so a refused one leaves nothing open.
   fn add(&mut self, port: u16) -> io::Result<()> {
+    let addrs = LOCAL.map(|ip| SocketAddr::new(ip, port));
+    if let Some(addr) = addrs.into_iter().find(|&x| answers(x)) {
+      let e = io::Error::from_raw_os_error(libc::EADDRINUSE);
+      return Err(io::Error::new(e.kind(), format!("{addr}: {e}")));
+    }
+
     let mut bound = Vec::new();
-    for addr in LOCAL.map(|ip| SocketAddr::new(ip, port)) {
+    for addr in addrs {
       match listen(addr) {
         Ok(x) => bound.push((x, addr)),
         Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => {} // a Mac without IPv6
@@ -151,6 +161,16 @@ fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
       TcpListener::bind(SocketAddr::new(any, addr.port()))
     }
     x => x,
+  }
+}
+
+/// Whether a server on the Mac answers at this address, asked before lodka listens: with
+/// SO_REUSEADDR, which a port's rebind past its TIME_WAIT needs, macOS lets 127.0.0.1 be bound
+/// beside a server on every address, and every address below 1024 beside one on 127.0.0.1.
+fn answers(addr: SocketAddr) -> bool {
+  match TcpStream::connect_timeout(&addr, PROBE_WAIT) {
+    Ok(_) => true,
+    Err(e) => e.kind() == io::ErrorKind::TimedOut, // a listener whose queue is full
   }
 }
 
@@ -395,6 +415,21 @@ mod tests {
       tx.send(()).unwrap();
     });
     assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+  }
+
+  #[test]
+  fn refuses_a_port_the_mac_serves_everywhere() {
+    // A server on every address (`python3 -m http.server`, node's `listen(8080)`): macOS lets
+    // 127.0.0.1 and ::1 be bound beside it, which would take localhost from it.
+    let dial: Dial = Arc::new(|_| Ok(UnixStream::pair()?.0));
+    let mut ports = Ports::new(dial);
+    for any in ["0.0.0.0:0", "[::]:0"] {
+      let server = TcpListener::bind(any).unwrap();
+      let port = server.local_addr().unwrap().port();
+      let e = ports.bind(port).unwrap_err();
+      assert!(e.starts_with("the Mac's ") && e.contains("Address already in use"), "{e}");
+      assert!(!ports.open.contains_key(&port), "{any}");
+    }
   }
 
   #[test]
