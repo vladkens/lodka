@@ -87,6 +87,7 @@ pub fn serve() -> io::Result<()> {
   let home = share::home()?;
   let shares = share::devices(&s.shares, &home)?;
   fs::write(dirs::shares_file(), share::describe(&s.shares, &home).join("\n") + "\n")?;
+  fs::write(dirs::settings_file(), s.to_string())?;
   if !shares.is_empty() {
     cmdline += &format!(" {}", share::cmdline(&shares));
   }
@@ -191,11 +192,16 @@ pub fn serve() -> io::Result<()> {
 
 /// A shared folder's rules, and Docker's socket when it is in the folder, for the guest to put a
 /// link to its own there (containers mount the path DOCKER_HOST names): only its name shows,
-/// read-only, and the folders on the way, hidden ones too, are walked through.
+/// read-only, and the folders on the way, hidden ones too, are walked through. The path as
+/// written and as the Mac resolves it: the guest follows a symlink on the way.
 fn rules(dev: &share::Device, home: &Path, sock: &Path) -> Rules {
   let mut r = dev.rules(home);
-  if let Ok(rel) = sock.strip_prefix(&dev.root.path) {
-    r.add(rel, true);
+  let real = sock.parent().and_then(|x| x.canonicalize().ok());
+  let real = real.zip(sock.file_name()).map(|(dir, name)| dir.join(name));
+  for x in [Some(sock.to_path_buf()), real].into_iter().flatten() {
+    if let Ok(rel) = x.strip_prefix(&dev.root.path) {
+      r.add(rel, true);
+    }
   }
 
   r
@@ -511,6 +517,25 @@ mod tests {
     for x in ["/private/tmp/x/lodka/docker.sock", "/Users/me2/.local/lodka/docker.sock"] {
       assert_eq!(rules(&dev, home, Path::new(x)).path(b".local").class, Class::Hidden, "{x}");
     }
+  }
+
+  /// A folder on the way a symlink, `~/.local` to `~/.state`: both walked through.
+  #[test]
+  fn the_socket_shows_through_a_symlink() {
+    let tmp =
+      env::temp_dir().canonicalize().unwrap().join(format!("lodka-vm-{}", std::process::id()));
+    fs::create_dir_all(tmp.join(".state/state/lodka")).unwrap();
+    std::os::unix::fs::symlink(".state", tmp.join(".local")).unwrap();
+    let dev = Device { root: Folder { path: tmp.clone(), ro: false }, inner: vec![] };
+    let r = rules(&dev, &tmp, &tmp.join(".local/state/lodka/docker.sock"));
+    let class = |x: &str| r.path(x.as_bytes()).class;
+    for x in [".local", ".state", ".state/state/lodka"] {
+      assert_eq!(class(x), Class::Traverse, "{x}");
+    }
+
+    assert_eq!(class(".state/state/lodka/docker.sock"), Class::Ro);
+    assert_eq!(class(".state/other"), Class::Hidden);
+    fs::remove_dir_all(&tmp).unwrap();
   }
 
   #[test]

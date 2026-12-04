@@ -253,12 +253,13 @@ pub fn ssh(cmd: &[String]) -> io::Result<()> {
   Err(c.exec())
 }
 
-/// The Mac's folder `dir` when the VM has it at the same path: in a shared folder, and neither
-/// hidden there nor only walked through to a rule. The shares as lodka.conf has them, which the
-/// VM saved as it started; a folder the VM doesn't have after all leaves the shell in its home.
+/// The Mac's folder `dir` when the VM has it at the same path: in a folder the running VM shares,
+/// and neither hidden there nor only walked through to a rule. One gone since leaves the shell in
+/// its home.
 fn in_vm(dir: &Path) -> Option<String> {
   let home = share::home().ok()?;
-  let devs = share::devices(&Settings::load().ok()?.shares, &home).ok()?;
+  let s = Settings::parse(&fs::read_to_string(dirs::settings_file()).ok()?).ok()?;
+  let devs = share::devices(&s.shares, &home).ok()?;
   if !visible(&devs, &home, dir) {
     return None;
   }
