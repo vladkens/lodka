@@ -84,7 +84,7 @@ const NODES: usize = 4 << 20;
 /// Files made on the Mac that the guest heard of before it had nodes for them, kept for when it
 /// does: past this many, forgotten.
 const TOLD: usize = 16 << 10;
-/// Missing names the guest caches as long as a name, kept for when a file is made by another
+/// Missing names the guest caches as long as a name, kept for when the Mac makes a file by another
 /// spelling (`Misses`), some 100 bytes each: past this many, a miss is cached for no time.
 const MISSES: usize = 128 << 10;
 
@@ -167,8 +167,8 @@ struct Nodes {
 }
 
 /// Missing names the guest trusts for long, by folder node and the name folded as the volume
-/// compares names (`mac::fold`), for a file made by another spelling (`found`). Two generations,
-/// each a TTL long: the older goes as one begins, a TTL after the last of it was told.
+/// compares names (`mac::fold`), for a file the Mac makes by another spelling (`found`). Two
+/// generations, each a TTL long: the older goes as one begins, a TTL after the last of it was told.
 #[derive(Default)]
 struct Misses {
   new: HashMap<(u64, Vec<u8>), Vec<Vec<u8>>>,
@@ -1592,9 +1592,8 @@ impl Server {
   }
 
   /// Whether the guest may cache as long as a name that `name` is missing in the folder node
-  /// `parent`, as found since `changes`: FSEvents tells it when the name appears, in the
-  /// spellings it notes, so not one mixed (`é` and `o` with U+0308); in another case `found`
-  /// does, unless a change seen meanwhile made the file before the miss was kept.
+  /// `parent`, found since `changes`: FSEvents tells when it appears, `found` in another case;
+  /// not when the guest makes it, as Linux keeps the miss (MySQL's case check, compat.py's F8).
   fn missing(&self, parent: u64, name: &[u8], changes: u64) -> bool {
     self.watched.load(Ordering::Relaxed)
       && noted(name)
@@ -1604,7 +1603,7 @@ impl Server {
 
   /// Keeps that the guest was told `name` is missing in `parent` while it trusts that. False past
   /// MISSES or beside another case kept: git's checkout looks up `Makefile` and `makefile`, then
-  /// finds the first made by the second at once, before `found`'s notes may come.
+  /// finds the first it made by the second.
   fn missed(&self, parent: u64, name: &[u8]) -> bool {
     let key = (parent, mac::fold(name));
     let mut m = self.misses.lock().unwrap();
@@ -1630,9 +1629,9 @@ impl Server {
     true
   }
 
-  /// The guest's notes for `name`, now in the folder node `parent`: the names it was told are
-  /// missing there that the volume finds it by, in another case or normalization, but `told`,
-  /// each dropped with nothing told, as inotify hears of the file by its own name.
+  /// The guest's notes for `name`, made on the Mac in the folder node `parent`: the names it was
+  /// told are missing there that the volume finds it by, in another case or normalization, but
+  /// `told`, each dropped with nothing told, as inotify hears of the file by its own name.
   fn found(&self, parent: u64, name: &[u8], told: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let none = |m: &Misses| m.new.is_empty() && m.old.is_empty();
     if none(&self.misses.lock().unwrap()) {
@@ -1682,7 +1681,6 @@ impl Server {
 
     if made {
       self.told(e.nodeid);
-      self.tell(self.found(parent, name.to_bytes(), &[name.to_bytes().to_vec()]));
     }
 
     // A change counted between the stat and the node found no node to tell of it: the guest
@@ -2071,9 +2069,6 @@ impl Server {
     let p = self.node(r.h.nodeid)?;
     let mut entry = self.entry(&st, r.h.nodeid, &p, &stored, place)?;
     self.told(entry.nodeid);
-    if made {
-      self.tell(self.found(r.h.nodeid, name.to_bytes(), &[name.to_bytes().to_vec()]));
-    }
 
     // As in `entry_at`.
     if !reached(name.to_bytes(), &stored) {
@@ -2375,10 +2370,6 @@ impl Server {
     // The guest's kernel holds the volume's names by another case as other files'.
     let mut notes = unaliased(from, &old, asked.0);
     notes.extend(unaliased(to, &new, asked.1));
-    if flags & 2 == 0 {
-      notes.extend(self.found(to, asked.1.to_bytes(), &[asked.1.to_bytes().to_vec()]));
-    }
-
     self.tell(notes);
     Ok(Out::Bytes(Vec::new()))
   }
@@ -5181,8 +5172,9 @@ mod tests {
     assert_eq!(notes(&n), [format!("entry {root} e"), format!("entry {root} h")]);
   }
 
-  /// A missing name the guest trusts as long as a name goes when a file is made by another case
-  /// of it, on the Mac or by the guest, as the volume finds the file by it (compat.py's F12).
+  /// A missing name the guest trusts as long as a name goes when the Mac makes a file by another
+  /// case of it, as the volume finds the file by it (compat.py's F12); not when the guest does, as
+  /// Linux's cache keeps it (MySQL's check of its data folder, compat.py's F8).
   #[test]
   fn misses_go_when_another_case_is_made() {
     let mut t = T::new("misses");
@@ -5210,7 +5202,9 @@ mod tests {
     let m = abi::MkdirIn { mode: 0o755, umask: 0 };
     assert_eq!(t.call(abi::MKDIR, root, &cat(&[abi::bytes(&m), &z("DIR")]), 256).0, 0);
     assert_eq!(t.rename(root, "Notes", root, "NEW"), 0);
-    assert_eq!(notes(&told.lock().unwrap()), [quiet("notes"), quiet("dir"), quiet("new")]);
+    assert_eq!(notes(&told.lock().unwrap()), Vec::<String>::new());
+    // The Mac's change to one drops them.
+    assert!(notes(&t.s.changed_at(&t.mac_path("DIR"), 0x1000)).contains(&quiet("dir")));
 
     // Not cached where a change seen meanwhile may have made the file before it was kept.
     let changes = t.s.mac_changes.load(Ordering::SeqCst);
