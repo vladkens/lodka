@@ -392,11 +392,19 @@ impl Control {
             p.update(&x);
           }
         }
+        Some(Ctl::Bind(port)) => self.bind(port),
         _ => eprintln!("lodka: control: unexpected {line:?}"),
       }
     }
 
     Ok(())
+  }
+
+  /// Listens on a port Docker publishes and tells the guest whether it does: dockerd waits for
+  /// the answer before it starts the container.
+  fn bind(&self, port: u16) {
+    let error = self.ports.lock().unwrap().as_mut().and_then(|p| p.bind(port).err());
+    self.send(&Ctl::Bound { port, error });
   }
 }
 
@@ -444,4 +452,42 @@ fn watch_signals(set: libc::sigset_t, ctl: Arc<Control>, stopper: Stopper) -> io
 
   thread::Builder::new().name("signals".into()).spawn(run)?;
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use std::net::{TcpListener, TcpStream};
+
+  use super::*;
+
+  #[test]
+  fn answers_a_bind_once_the_port_listens() {
+    let dial: Dial = Arc::new(|_| Ok(UnixStream::pair()?.0));
+    let ctl = Arc::new(Control {
+      cur: Mutex::default(),
+      opened: AtomicU64::new(0),
+      ports: Mutex::new(Some(Ports::new(dial))),
+      key: "ssh-ed25519 AAAA lodka".into(),
+      t0: Instant::now(),
+    });
+    let (mac, guest) = UnixStream::pair().unwrap();
+    ctl.attach(mac).unwrap();
+    guest.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut lines = BufReader::new(guest.try_clone().unwrap()).lines();
+    let mut ask = |port| {
+      writeln!(&guest, "{}", Ctl::Bind(port)).unwrap();
+      let mut got = lines.by_ref().map(|x| Ctl::parse(&x.unwrap()));
+      got.find(|x| matches!(x, Some(Ctl::Bound { .. }))).flatten()
+    };
+
+    // The Mac's port takes connections by the time the answer comes.
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    assert_eq!(ask(port), Some(Ctl::Bound { port, error: None }));
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let Some(Ctl::Bound { error: Some(e), .. }) = ask(port) else { panic!("no refusal") };
+    assert!(e.contains("127.0.0.1"), "{e}");
+  }
 }

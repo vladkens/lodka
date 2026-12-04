@@ -1780,12 +1780,18 @@ def main_run(args):
                 {"id": c.id, "title": c.title, "kind": c.kind, "group": c.group} | asdict(r)
             )
     finally:
-        lab.tidy()
-        if not args.keep:
-            lab.stop()
-            lab.detach()
-            shutil.rmtree(WORK, ignore_errors=True)
-            shutil.rmtree(ROOT, ignore_errors=True)
+        # Each step even when the one before fails: a stop that raises (no lodka binary) left the
+        # disk images attached.
+        try:
+            lab.tidy()
+        finally:
+            if not args.keep:
+                try:
+                    lab.stop()
+                finally:
+                    lab.detach()
+                    shutil.rmtree(WORK, ignore_errors=True)
+                    shutil.rmtree(ROOT, ignore_errors=True)
 
     counts = {v: sum(r["verdict"] == v for r in results) for v in VERDICTS}
     took = (time.monotonic() - started) / 60
