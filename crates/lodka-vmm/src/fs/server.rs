@@ -698,7 +698,8 @@ impl Server {
     {
       // Its removal is news but where the guest made the file there itself (IGNORE_SELF).
       let made = self.known(path, &st).is_some();
-      out.extend(self.replaced(file, &st).map(|x| inval_inode(x, 0)));
+      let place = self.rules.path(&path[self.root.as_bytes().len()..]);
+      out.extend(self.replaced(file, &st, place).map(|x| inval_inode(x, 0)));
       let names = spellings(name);
       if flags & REMOVED != 0
         && !made
@@ -749,9 +750,9 @@ impl Server {
   }
 
   /// The node of the file numbered `file`, saved over on the Mac, or removed and made anew, as
-  /// `st`. A single-file bind mount holds it for good: it takes the new file, as on Docker
-  /// Desktop, once the old is gone, if both are regular and the new one has no node.
-  fn replaced(&self, file: u64, st: &Stat) -> Option<u64> {
+  /// `st` at `place`. A single-file bind mount holds it for good: it takes the new file, as on
+  /// Docker Desktop, once the old is gone, if both are regular and the new one has no node.
+  fn replaced(&self, file: u64, st: &Stat, place: Place) -> Option<u64> {
     let id = self.nodes.lock().unwrap().keys.get(&(st.dev, file)).copied()?;
     let gone = matches!(mac::path(st.dev, file), Err(e) if e.raw_os_error() == Some(libc::ENOENT));
     let mut n = self.nodes.lock().unwrap();
@@ -762,8 +763,11 @@ impl Server {
       && !n.keys.contains_key(&(st.dev, st.ino));
     if follow {
       n.numbered(id, st);
-      // Its attributes are told anew at its next open, its pages dropped.
-      n.ids.get_mut(&id)?.seen = None;
+      // Its attributes are told anew at its next open, its pages dropped; its class is the
+      // path's, never the old file's, a hard link's too, which `place_file` keeps.
+      let x = n.ids.get_mut(&id)?;
+      x.seen = None;
+      (x.place, x.placed) = (place, self.moves.load(Ordering::SeqCst));
     }
 
     Some(id)
@@ -5303,6 +5307,37 @@ mod tests {
     let c = abi::CreateIn { flags: 0o102, mode: 0o100644, ..Default::default() };
     assert_eq!(t.call(abi::CREATE, root, &cat(&[abi::bytes(&c), &z("g")]), 256).0, 0);
     assert_eq!(notes(&t.s.changed(&[event(&t, "g", 0x200, old)])), [format!("inode {g}")]);
+  }
+
+  /// A node that takes the file saved over its own takes the class of its path, never the old
+  /// file's: a file the guest could write, moved under a read-only rule, then saved over there
+  /// with a file of two names, which `place_file` leaves to the node.
+  #[test]
+  fn files_saved_over_take_their_paths_class() {
+    let mut rules = Rules::new(false);
+    rules.add(Path::new("ro"), true);
+    let mut t = T::with("saved-over-ro", &["a", "ro/"], rules);
+    t.s.watched();
+    let a = t.lookup(abi::ROOT_ID, "a").unwrap().nodeid;
+    let old = ino(&t, "a");
+    std::fs::rename(t.dir.join("a"), t.dir.join("ro/f")).unwrap();
+    t.s.changed(&[event(&t, "a", 0x800, old), event(&t, "ro/f", 0x800, old)]);
+
+    std::fs::write(t.dir.join("ro/f.tmp"), b"y").unwrap();
+    std::fs::hard_link(t.dir.join("ro/f.tmp"), t.dir.join("ro/y2")).unwrap();
+    let new = ino(&t, "ro/f.tmp");
+    std::fs::rename(t.dir.join("ro/f.tmp"), t.dir.join("ro/f")).unwrap();
+    let saved = [
+      event(&t, "ro/f.tmp", 0x1900, new),
+      event(&t, "ro/f", 0x800, new),
+      event(&t, "ro/f", 0x1900, old),
+    ];
+    t.s.changed(&saved);
+    assert_eq!(getattr(&mut t, a).unwrap().ino, new);
+    assert_eq!(open_fh(&mut t, abi::OPEN, a, 2).unwrap_err(), EROFS);
+    let sa = abi::SetattrIn { valid: abi::FATTR_SIZE, ..Default::default() };
+    assert_eq!(t.call(abi::SETATTR, a, abi::bytes(&sa), 256).0, -EROFS);
+    assert_eq!(std::fs::read(t.dir.join("ro/f")).unwrap(), b"y");
   }
 
   /// What a container does in a shared folder (compat.py's F17): lists, reads, writes, makes,
