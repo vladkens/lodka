@@ -1,0 +1,64 @@
+virtiofs: a rename's target found by another spelling is missing to it
+
+On a case-insensitive volume the server finds `README` as the file `readme`, as the Mac does, and
+marks such an entry VIRTIO_FS_ATTR_ALIAS. The VFS ends a rename of a file onto itself before the
+file system, so `mv readme README` did nothing and succeeded. A lookup for a rename's target
+(LOOKUP_RENAME_TARGET) now takes an alias as a missing name, uncached, and the server renames to
+it: a change of case, or onto the file the volume finds by the name.
+
+diff --git a/fs/fuse/dir.c b/fs/fuse/dir.c
+index 55ef716..c275bc7 100644
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -21,6 +21,7 @@
+ #include <linux/security.h>
+ #include <linux/types.h>
+ #include <linux/kernel.h>
++#include <linux/virtio_fs.h>
+ 
+ static bool __read_mostly allow_sys_admin_access;
+ module_param(allow_sys_admin_access, bool, 0644);
+@@ -244,7 +245,9 @@ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+ 		if (!ret) {
+ 			fi = get_fuse_inode(inode);
+ 			if (outarg.nodeid != get_node_id(inode) ||
+-			    (bool) IS_AUTOMOUNT(inode) != (bool) (outarg.attr.flags & FUSE_ATTR_SUBMOUNT)) {
++			    (bool) IS_AUTOMOUNT(inode) != (bool) (outarg.attr.flags & FUSE_ATTR_SUBMOUNT) ||
++			    ((flags & LOOKUP_RENAME_TARGET) &&
++			     (outarg.attr.flags & VIRTIO_FS_ATTR_ALIAS))) {
+ 				fuse_queue_forget(fm->fc, forget,
+ 						  outarg.nodeid, 1);
+ 				goto invalid;
+@@ -449,6 +452,14 @@ static struct dentry *fuse_lookup(struct inode *dir, struct dentry *entry,
+ 	if (inode && get_node_id(inode) == FUSE_ROOT_ID)
+ 		goto out_iput;
+ 
++	/* A rename's target found by another spelling is missing to it, uncached */
++	if (inode && (flags & LOOKUP_RENAME_TARGET) &&
++	    (outarg.attr.flags & VIRTIO_FS_ATTR_ALIAS)) {
++		iput(inode);
++		inode = NULL;
++		outarg_valid = false;
++	}
++
+ 	newent = d_splice_alias(inode, entry);
+ 	err = PTR_ERR(newent);
+ 	if (IS_ERR(newent))
+diff --git a/include/uapi/linux/virtio_fs.h b/include/uapi/linux/virtio_fs.h
+index c954006..955442b 100644
+--- a/include/uapi/linux/virtio_fs.h
++++ b/include/uapi/linux/virtio_fs.h
+@@ -71,6 +71,13 @@ struct virtio_fs_notify_move_out {
+ 	__u32	padding;
+ };
+ 
++/*
++ * In a fuse_attr's flags, lodka's: the server found the file by another spelling of the name
++ * looked up, as another case on a case-insensitive volume. To a rename the name is missing, so
++ * the server renames to it: a change of case, or onto the file it finds by it.
++ */
++#define VIRTIO_FS_ATTR_ALIAS		(1U << 30)
++
+ /* For the id field in virtio_pci_shm_cap */
+ #define VIRTIO_FS_SHMCAP_ID_CACHE 0
+ 

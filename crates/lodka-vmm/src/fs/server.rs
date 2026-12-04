@@ -1675,6 +1675,11 @@ impl Server {
       (e.entry_valid, e.entry_valid_nsec) = (0, 0);
     }
 
+    // To a rename, a name to rename to: `mv readme README` changes the case, as on the Mac.
+    if stored != name.to_bytes() {
+      e.attr.flags |= abi::ATTR_ALIAS;
+    }
+
     if made {
       self.told(e.nodeid);
       self.tell(self.found(parent, name.to_bytes(), &[name.to_bytes().to_vec()]));
@@ -2342,7 +2347,7 @@ impl Server {
 
     // The new name in another spelling: the volume's name, which a rename onto keeps (APFS: `x`
     // onto `readme` beside `Readme` is `Readme`), unless it is the file renamed, a change of
-    // case; EEXIST where the rules tell the two apart.
+    // case (with RENAME_EXCL too on APFS); EEXIST where the rules tell the two apart.
     let place = self.node(to)?.place;
     let renamed = |st: &Stat| {
       mac::stat_at(a.as_raw_fd(), &old).is_ok_and(|(_, x)| (x.dev, x.ino) == (st.dev, st.ino))
@@ -3261,6 +3266,16 @@ mod tests {
     assert_eq!(t.rename(abi::ROOT_ID, "x", abi::ROOT_ID, "README"), 0);
     assert_eq!(t.list(abi::ROOT_ID), ["readme", "\u{416}"]);
     assert_eq!(std::fs::read(t.dir.join("readme")).unwrap(), b"x");
+
+    // Another case of it is a name to rename to (ATTR_ALIAS, guest/patches): a change of case,
+    // as on the Mac, with RENAME_NOREPLACE too, as coreutils' mv tries first.
+    let alias = |t: &mut T, x| t.lookup(abi::ROOT_ID, x).unwrap().attr.flags & abi::ATTR_ALIAS;
+    assert_eq!((alias(&mut t, "README"), alias(&mut t, "readme")), (abi::ATTR_ALIAS, 0));
+    let rn = abi::Rename2In { newdir: abi::ROOT_ID, flags: 1, padding: 0 };
+    let args = cat(&[abi::bytes(&rn), &z("readme"), &z("README")]);
+    assert_eq!(t.call(abi::RENAME2, abi::ROOT_ID, &args, 0).0, 0);
+    assert_eq!(t.list(abi::ROOT_ID), ["README", "\u{416}"]);
+    assert_eq!(t.rename(abi::ROOT_ID, "README", abi::ROOT_ID, "readme"), 0);
 
     for x in ["library", "LIBRARY", ".SSH", "\u{436}"] {
       assert_eq!(t.lookup(abi::ROOT_ID, x).unwrap_err(), ENOENT, "{x}");

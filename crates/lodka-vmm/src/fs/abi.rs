@@ -134,6 +134,9 @@ pub const OPEN_KILL_SUIDGID: u32 = 1 << 0;
 // `Attr.flags`.
 /// The root of a submount.
 pub const ATTR_SUBMOUNT: u32 = 1 << 0;
+/// lodka's: the file was found by another spelling of the name, as another case, which is missing
+/// to a rename (guest/patches), so the server renames to it.
+pub const ATTR_ALIAS: u32 = 1 << 30;
 
 // MARK: Requests
 
