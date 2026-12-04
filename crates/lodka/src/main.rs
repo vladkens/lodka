@@ -12,6 +12,9 @@ mod share;
 mod ui;
 mod vm;
 
+#[cfg(test)]
+mod tests;
+
 use std::io;
 use std::process::ExitCode;
 

@@ -4,19 +4,28 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{env, thread};
+
+use lodka_proto::POWEROFF_WAIT;
+use lodka_vmm::fs::Class;
 
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir, running};
+use crate::share::{Device, Folder};
 use crate::{bad, context, share, ui};
 
 const START_WAIT: Duration = Duration::from_secs(120);
-const STOP_WAIT: Duration = Duration::from_secs(30);
+/// How long `stop` waits for the VM: the guest's power off, which waits for the containers' stop
+/// timeouts, then the VM's own end.
+const STOP_WAIT: Duration = Duration::from_secs(POWEROFF_WAIT.as_secs() + 10);
+/// How long a stop goes before `lodka stop` says what it waits for.
+const STOP_NOTE: Duration = Duration::from_secs(2);
 /// How long `ssh` waits for the guest's address: DHCP gives it a moment after Docker is up.
 const ADDR_WAIT: Duration = Duration::from_secs(10);
 
@@ -116,8 +125,15 @@ pub fn stop(force: bool) -> io::Result<()> {
     return Err(io::Error::last_os_error());
   }
 
+  // A second stop, or `lodka delete`, waits for the first: the VM ignores its SIGTERM.
   let t0 = Instant::now();
+  let mut told = force;
   while running().is_some() {
+    if !told && t0.elapsed() > STOP_NOTE {
+      ui::note("Waiting for the containers to stop; lodka stop --force kills the VM");
+      told = true;
+    }
+
     if t0.elapsed() > STOP_WAIT {
       let wait = STOP_WAIT.as_secs();
       return Err(bad(format!("the VM did not stop in {wait}s: lodka stop --force kills it")));
@@ -210,10 +226,13 @@ pub fn status() -> io::Result<()> {
   Ok(())
 }
 
+/// A login shell in the VM, or a command in one; in the Mac's current folder when the VM has it.
 pub fn ssh(cmd: &[String]) -> io::Result<()> {
   if running().is_none() {
     return Err(bad("lodka is not running: lodka start"));
   }
+
+  let dir = env::current_dir().ok().and_then(|x| in_vm(&x));
 
   let t0 = Instant::now();
   let ip = loop {
@@ -231,6 +250,7 @@ pub fn ssh(cmd: &[String]) -> io::Result<()> {
     "UserKnownHostsFile=/dev/null",
     "LogLevel=ERROR",
     "IdentitiesOnly=yes",
+    "AddKeysToAgent=no",
   ] {
     c.args(["-o", x]);
   }
@@ -239,12 +259,45 @@ pub fn ssh(cmd: &[String]) -> io::Result<()> {
     c.arg("-t");
   }
 
-  c.arg(format!("root@{}", ip.trim()));
-  if !cmd.is_empty() {
-    c.arg("--").args(cmd);
+  c.arg(format!("root@{}", ip.trim())).arg("--").arg(remote(dir.as_deref(), cmd));
+  Err(c.exec())
+}
+
+/// The Mac's folder `dir` when the VM has it at the same path: in a folder the running VM shares,
+/// and neither hidden there nor only walked through to a rule. One gone since leaves the shell in
+/// its home.
+fn in_vm(dir: &Path) -> Option<String> {
+  let home = share::home().ok()?;
+  let folders = fs::read_to_string(dirs::folders_file()).ok()?;
+  let folders: Vec<PathBuf> = folders.split_terminator('\0').map(PathBuf::from).collect();
+  if !visible(&folders, &home, dir) {
+    return None;
   }
 
-  Err(c.exec())
+  dir.to_str().map(String::from)
+}
+
+/// Whether the guest sees `dir` in one of the shared `folders`: a folder inside another is a rule
+/// of it, which shows it whatever the outer one hides, as a folder of its own does.
+fn visible(folders: &[PathBuf], home: &Path, dir: &Path) -> bool {
+  folders.iter().any(|x| {
+    let dev = Device { root: Folder { path: x.clone(), ro: false }, inner: Vec::new() };
+    let class = dir.strip_prefix(x).map(|rel| dev.rules(home).path(rel.as_os_str().as_bytes()));
+    matches!(class.map(|x| x.class), Ok(Class::Rw | Class::Ro))
+  })
+}
+
+/// What ssh runs in the guest: a login shell, as `limactl shell` starts one, so the profile and
+/// its aliases count for a command too (ssh joins its words with spaces); in `dir` if it's there.
+fn remote(dir: Option<&str>, cmd: &[String]) -> String {
+  let cd = dir.map(|x| format!("cd -- {} 2>/dev/null; ", quote(x))).unwrap_or_default();
+  let run = if cmd.is_empty() { String::new() } else { format!(" -c {}", quote(&cmd.join(" "))) };
+  format!(r#"{cd}exec "$SHELL" -l{run}"#)
+}
+
+/// A word for sh, in single quotes, which keep everything but a quote: that as '\''.
+fn quote(s: &str) -> String {
+  format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 pub fn delete(force: bool) -> io::Result<()> {
@@ -362,4 +415,72 @@ fn docker_ping() -> bool {
   };
 
   ping().unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn stop_waits_for_the_containers() {
+    // dockerd gets what systemd gives it on Linux; each waits longer than what it waits for.
+    assert!(lodka_proto::DOCKERD_STOP_WAIT >= Duration::from_secs(90));
+    assert!(POWEROFF_WAIT > lodka_proto::DOCKERD_STOP_WAIT && STOP_WAIT > POWEROFF_WAIT);
+  }
+
+  #[test]
+  fn ssh_opens_only_in_folders_the_vm_has() {
+    let home = Path::new("/Users/me");
+    let folders = [home.into(), PathBuf::from("/Users/me/.config/gh")];
+    for x in ["/Users/me", "/Users/me/Code/a b", "/Users/me/.config/gh", "/Users/me/Code/.git"] {
+      assert!(visible(&folders, home, Path::new(x)), "{x}");
+    }
+
+    for x in [
+      "/Users/me/Library/Caches",
+      "/Users/me/.ssh",
+      "/Users/me/.config",
+      "/Users/me2",
+      "/private/tmp",
+      "/usr/bin",
+      "/",
+    ] {
+      assert!(!visible(&folders, home, Path::new(x)), "{x}");
+    }
+  }
+
+  #[test]
+  fn ssh_quotes_for_sh() {
+    let _lock = crate::tests::spawning();
+    for x in ["plain", "it's", "a b", "Проекты", "$HOME `id` \\ \"q\" *", "two\nlines", ""] {
+      let out = Command::new("/bin/sh").arg("-c").arg(format!("printf %s {}", quote(x))).output();
+      assert_eq!(String::from_utf8(out.unwrap().stdout).unwrap(), x);
+    }
+
+    assert_eq!(remote(None, &[]), r#"exec "$SHELL" -l"#);
+    let cmd = ["ls".to_string(), "-l".into()];
+    let want = r#"cd -- '/Users/me/it'\''s' 2>/dev/null; exec "$SHELL" -l -c 'ls -l'"#;
+    assert_eq!(remote(Some("/Users/me/it's"), &cmd), want);
+  }
+
+  /// Run by sh as sshd runs it: in the folder when it's there, else where the shell started.
+  #[test]
+  fn ssh_runs_in_the_folder() {
+    let _lock = crate::tests::spawning();
+    let tmp =
+      env::temp_dir().canonicalize().unwrap().join(format!("lodka-ssh-{}", std::process::id()));
+    let dir = tmp.join("it's a dir ж");
+    fs::create_dir_all(&dir).unwrap();
+    let pwd = |at: &Path| {
+      let cmd = ["pwd".to_string()];
+      let mut c = Command::new("/bin/sh");
+      c.arg("-c").arg(remote(at.to_str(), &cmd)).current_dir(&tmp);
+      let out = c.env("SHELL", "/bin/sh").env("HOME", &tmp).output().unwrap();
+      String::from_utf8(out.stdout).unwrap()
+    };
+
+    assert_eq!(pwd(&dir), format!("{}\n", dir.display()));
+    assert_eq!(pwd(&tmp.join("gone")), format!("{}\n", tmp.display()));
+    fs::remove_dir_all(&tmp).unwrap();
+  }
 }

@@ -117,7 +117,7 @@ pub fn console_file() -> PathBuf {
 /// Removes what the last VM left behind: its address and the Docker socket. Called with the
 /// VM's lock held; the pid file stays, as the lock is on the file, not on its name.
 pub fn clear_state() {
-  for x in [ip_file(), docker_sock(), shares_file(), rosetta_file()] {
+  for x in [ip_file(), docker_sock(), shares_file(), folders_file(), rosetta_file()] {
     let _ = fs::remove_file(x);
   }
 }
@@ -125,6 +125,12 @@ pub fn clear_state() {
 /// What the running VM shares, as `lodka status` shows it: lodka.conf may have changed since.
 pub fn shares_file() -> PathBuf {
   state_dir().join("shares")
+}
+
+/// The Mac folders the running VM shares, as it found them, each ended by a NUL, which no path
+/// has: lodka.conf and links on the way may have changed since.
+pub fn folders_file() -> PathBuf {
+  state_dir().join("folders")
 }
 
 /// Whether the running VM has Rosetta, as `lodka status` shows it.

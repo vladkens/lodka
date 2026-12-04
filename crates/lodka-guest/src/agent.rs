@@ -18,7 +18,7 @@ use lodka_proto::{CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_PORT};
 
 use crate::{log, shutdown, sys};
 
-const DOCKER_SOCK: &str = "/run/docker.sock";
+pub const DOCKER_SOCK: &str = "/run/docker.sock";
 const AUTHORIZED_KEYS: &str = "/run/lodka/authorized_keys";
 /// The ports below aren't the containers': sshd's own.
 const OWN_PORTS: &[u16] = &[22];

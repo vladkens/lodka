@@ -15,7 +15,11 @@
 - Docker's socket and containers' ports on the Mac: each connection goes over vsock into the
   guest, to dockerd's socket or the port on the guest's loopback.
 - In the guest, `lodka-guest` is PID 1: it mounts the file systems, starts DHCP, sshd and dockerd
-  and keeps them running, and tells lodka the guest's address and listening ports.
+  and keeps them running, and tells lodka the guest's address and listening ports. At boot it
+  takes the Mac's time zone, and puts a link to dockerd's socket at the path of the Mac's, which
+  containers mount (Testcontainers). As the VM stops, dockerd gets up to 90 s, as systemd gives
+  it, to stop the containers within their stop timeouts; a second `lodka stop` waits for the
+  first, and only `--force` cuts it short.
 - `lodka-guest` is also dockerd's userland proxy, in place of docker-proxy: for each port Docker
   publishes, lodka listens on the Mac before the container starts, or `docker run` fails with
   why, as on Docker Desktop. Idle, a proxy is one thread and about 0.3 MB of the VM's memory,
