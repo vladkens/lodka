@@ -259,7 +259,7 @@ pub fn ssh(cmd: &[String]) -> io::Result<()> {
 fn in_vm(dir: &Path) -> Option<String> {
   let home = share::home().ok()?;
   let folders = fs::read_to_string(dirs::folders_file()).ok()?;
-  let folders: Vec<PathBuf> = folders.lines().map(PathBuf::from).collect();
+  let folders: Vec<PathBuf> = folders.split_terminator('\0').map(PathBuf::from).collect();
   if !visible(&folders, &home, dir) {
     return None;
   }

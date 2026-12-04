@@ -127,8 +127,8 @@ pub fn shares_file() -> PathBuf {
   state_dir().join("shares")
 }
 
-/// The Mac folders the running VM shares, as it found them, a line each: lodka.conf and links on
-/// the way may have changed since.
+/// The Mac folders the running VM shares, as it found them, each ended by a NUL, which no path
+/// has: lodka.conf and links on the way may have changed since.
 pub fn folders_file() -> PathBuf {
   state_dir().join("folders")
 }

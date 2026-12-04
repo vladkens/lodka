@@ -299,12 +299,18 @@ fn link_sock(path: &Path, to: &Path) -> io::Result<()> {
   let tmpfs = |x: &Path| mount("tmpfs", &x.to_string_lossy(), "tmpfs", NOSUID | NODEV, opts);
   let (mac, ro) = sys::mac_or_ro(&top.to_string_lossy())?;
   if mac {
-    let shared = |x: &Path| fs::metadata(x).map(|x| x.dev());
-    if top != dir || shared(dir)? != shared(dir.parent().unwrap_or(dir))? {
+    if top != dir {
       return Err(io::Error::other("lodka shows no such folder of the Mac's"));
     }
 
-    tmpfs(dir)?;
+    // Where links lead, never over a shared folder itself.
+    let real = fs::canonicalize(dir)?;
+    let dev = |x: &Path| fs::metadata(x).map(|x| x.dev());
+    if dev(&real)? != dev(real.parent().unwrap_or(&real))? {
+      return Err(io::Error::other(format!("{} is a shared folder", real.display())));
+    }
+
+    tmpfs(&real)?;
   } else if ro {
     if fs::read_dir(top)?.next().is_some() {
       return Err(io::Error::other(format!("{} is read-only", top.display())));

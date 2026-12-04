@@ -88,8 +88,8 @@ pub fn serve() -> io::Result<()> {
   let shares = share::devices(&s.shares, &home)?;
   fs::write(dirs::shares_file(), share::describe(&s.shares, &home).join("\n") + "\n")?;
   let folders = shares.iter().flat_map(|x| std::iter::once(&x.root).chain(&x.inner));
-  let folders: Vec<String> = folders.map(|x| x.path.display().to_string()).collect();
-  fs::write(dirs::folders_file(), folders.join("\n"))?;
+  let folders: String = folders.map(|x| format!("{}\0", x.path.display())).collect();
+  fs::write(dirs::folders_file(), folders)?;
   if !shares.is_empty() {
     cmdline += &format!(" {}", share::cmdline(&shares));
   }
