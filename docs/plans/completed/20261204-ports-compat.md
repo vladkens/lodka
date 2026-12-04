@@ -27,11 +27,12 @@ Three compat cases fail on main (`scripts/compat.py`), all from how a published 
 - [x] 4. On M2: the cases with the branch; the proxy's memory; a whole compat run.
 - [x] 5. The scan from sock_diag; unit tests; on M2: P11 and P11b with main and the branch in turns.
 - [x] 6. The review's findings: a closed port's listener gone before the next bind; a newer dockerd's flags to docker-proxy; unit tests.
+- [x] 7. The independent review: a port a Mac server answers on refused; a unit test; on M2, the final build: P3, P6, P10, a Mac server on every address, a container replaced and restarted on its port, the guest's tests.
 
 ## Checks
 
 - `make check`, `make test`; the guest's unit tests in the VM (they need Linux).
-- On M2: `scripts/compat.py run --cases P3,P6,P10,P1,P11,P11b` with main, then the branch (P12 too); P11 and P11b with main and the branch in turns, and the load taken apart (the VM process's CPU in windows after it, the guest's processes); a whole `compat.py run` with the branch, then main on the cases it didn't pass; the memory of 200 proxies, docker-proxy's and the branch's; `docker run`, `lodka ssh`, `lodka stop`.
+- On M2: `scripts/compat.py run --cases P3,P6,P10,P1,P11,P11b` with main, then the branch (P12 too); P11 and P11b with main and the branch in turns, and the load taken apart (the VM process's CPU in windows after it, the guest's processes); a whole `compat.py run` with the branch, then main on the cases it didn't pass; on the final build P3, P6, P10, a Mac server on every address, a container replaced on its port, the guest's tests; the memory of 200 proxies, docker-proxy's and the branch's; `docker run`, `lodka ssh`, `lodka stop`.
 
 ## Result
 
@@ -39,4 +40,6 @@ On M2, main (v0.2.0) against the branch. P3: a port answered 0.82 s after `docke
 
 P11b's "CPU after" (limit 5%), main and the branch in turns, three rounds each: before the scan from sock_diag main 5, 5, 5 (all just under) and the branch 6, 6, 5; after it main 4, 6, 5 and the branch 2, 3, 3, and 3 in two runs more. Taken apart 5-15 s after the load, with about 11 200 sockets in TIME_WAIT: the VM process used 3.3-3.7% on main and 0.5-0.9% on the branch, lodka-guest 30-34 ms a second on main and 1 ms on the branch; on main it fell to 0.4-0.7% once they expired. The 2-3% P11b still shows is the fresh VM it restarts just before: 20 s after start a VM idles at 2.1-2.3% on both, and P11, in a VM up longer, shows 1%.
 
-The whole compat run on the final build: pass 39, fail 7, missing 17, design 2, skip 1, manual 12, P11b among the passes at 3%. Every case it didn't pass has the same verdict on main, run on those cases the same day: the fails are folders (F1, F4, F5, F7, F12), the Mac's Docker socket in a container (S2) and a stop timeout (L3). `docker run`, `lodka ssh`, `lodka stop` (1.4 s, nothing killed in the console) and the guest's 13 unit tests in the VM. All of this on M2 ran before the review's two fixes, which have unit tests on the Mac; the guest's `picks_the_proxy` hasn't run in a VM.
+The whole compat run with the scan from sock_diag: pass 39, fail 7, missing 17, design 2, skip 1, manual 12, P11b among the passes at 3%. Every case it didn't pass has the same verdict on main, run on those cases the same day: the fails are folders (F1, F4, F5, F7, F12), the Mac's Docker socket in a container (S2) and a stop timeout (L3). `docker run`, `lodka ssh`, `lodka stop` (1.4 s, nothing killed in the console) and the guest's 13 unit tests in the VM.
+
+On the final build, after the reviews' fixes: P3, P6 and P10 pass (P10's `docker run` 7.9 s, the ports freed after `docker rm`). A Mac server on 0.0.0.0 or :: makes `docker run -p` of its port exit 125, "the Mac's 127.0.0.1:18096: Address already in use", and localhost stays the server's. A container replaced on its port ten times, 0-1.2 s between `docker rm -f` and `docker run`, started and answered each time, and restarted three times answered after each. The guest's 14 unit tests pass in the VM, `picks_the_proxy` among them; `lodka stop` took 1.3 s, nothing killed in the console.
