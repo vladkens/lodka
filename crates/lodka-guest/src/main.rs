@@ -138,8 +138,10 @@ fn boot() -> io::Result<()> {
   }
 
   var()?;
-  shares();
+  let tops = shares();
+  // On the tops while they can be written: the socket's folders where no share has them.
   docker_link();
+  seal(&tops);
   rosetta();
   host_key()?;
   run("ip", &["link", "set", "lo", "up"])?;
@@ -186,11 +188,11 @@ fn var() -> io::Result<()> {
 }
 
 /// The Mac's folders lodka shares, each at its Mac path from the kernel command line, over a
-/// small tmpfs on /Users, /Volumes and /private, read-only once they are mounted: Docker fails on
-/// a path outside them, where it made an empty folder. The Mac's side refuses what is hidden or
+/// small tmpfs on /Users, /Volumes and /private, which `seal` makes read-only: Docker fails on a
+/// path outside them, where it made an empty folder. The Mac's side refuses what is hidden or
 /// read-only, even to root here. Each file shows whoever asks as its owner, and macOS checks
 /// access as the Mac user (`caller_owns`, guest/patches); no setuid file there runs as root.
-fn shares() {
+fn shares() -> Vec<&'static str> {
   let paths = lodka_proto::shares(&cmdline());
   let within =
     |x: &[String], top: &str| x.iter().any(|x| x == top || x.starts_with(&format!("{top}/")));
@@ -238,6 +240,11 @@ fn shares() {
     log!("{VAR_FOLDERS}: {e}");
   }
 
+  tops
+}
+
+/// The tmpfs tops of the shares, read-only.
+fn seal(tops: &[&str]) {
   for top in tops {
     if let Err(e) =
       mount("tmpfs", top, "tmpfs", libc::MS_REMOUNT | libc::MS_RDONLY | NOSUID | NODEV, "")
