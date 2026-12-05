@@ -80,7 +80,8 @@ impl BoxCmd {
       let (flags, names): (Vec<&String>, Vec<&String>) =
         rest.iter().partition(|x| matches!(x.as_str(), "-f" | "--force"));
       let valid = |x: &str| {
-        !x.starts_with('-') && x.bytes().all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        let chars = x.bytes().all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-'));
+        chars && !x.is_empty() && !x.starts_with('-')
       };
 
       match names[..] {
@@ -229,6 +230,9 @@ mod tests {
     for x in bad.into_iter().chain(["box key", "box key a b", "box key ../x"]) {
       assert!(args(x).is_err(), "{x}");
     }
+
+    // An unset variable's: not every box.
+    assert!(Cmd::parse(["box", "delete", "", "-f"].map(String::from)).is_err());
   }
 
   #[test]
@@ -245,6 +249,9 @@ mod tests {
     {
       assert!(args(x).is_err(), "{x}");
     }
+
+    // An unset variable's: not every box.
+    assert!(Cmd::parse(["box", "delete", "", "-f"].map(String::from)).is_err());
   }
 
   #[test]

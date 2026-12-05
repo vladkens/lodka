@@ -32,10 +32,11 @@
   dockerd, and no network card, shares or ports. `lodka-guest` puts 10.0.2.2 on the loopback,
   which containers on Docker's bridge reach too, and joins TCP on ports 3128 and 3129 there to
   lodka on the Mac over vsock. On 3128 is an HTTP proxy, which takes names on its list only:
-  `CONNECT` to port 443, whose TLS hello must ask for the same name, never encrypted (a CDN's
-  address serves other sites too), and plain `http://` to port 80. It resolves them on the Mac and connects only when
-  every address is public and not the Mac's or its network's. The guest has no DNS: a program
-  that ignores the proxy reaches nothing. On 3129 is the key gateway: a request to `/NAME/...`
+  `CONNECT` to port 443, whose TLS hello must ask for the same name, never encrypted, unless
+  `allow = *` lets out any name (a CDN's address serves other sites too), and plain `http://` to
+  port 80. It resolves them on the Mac and connects only when every address is public and not
+  the Mac's or its network's. The guest has no DNS: a program that ignores the proxy reaches
+  nothing. On 3129 is the key gateway: a request to `/NAME/...`
   goes on over TLS (Network.framework) to the API NAME stands for, any key in its headers or
   query replaced with the user's, its body sent as its head frames it and no further. The agent
   runs in a container on the guest's network with the box's Docker socket; its code is a clone

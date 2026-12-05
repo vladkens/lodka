@@ -110,19 +110,23 @@ impl Egress {
       };
 
       w.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")?;
-      let (hello, msg) = hello(&mut r)?;
-      // A hello for another name reaches another site on a CDN of this one's address.
-      let want = name(host).unwrap_or_default();
-      match sni(&msg).map(|x| name(&x).unwrap_or(x)) {
-        Ok(x) if x == want => {}
-        x => {
-          let why = x.map_or_else(String::from, |x| format!("a TLS hello for {x}"));
-          eprintln!("lodka: egress: {want}: {why}, closed");
-          return Ok(());
+      // A hello for another name, or one that hides it, reaches another site on a CDN of this
+      // one's address: let out only when any site is.
+      if !self.allow.iter().any(|x| x == "*") {
+        let (hello, msg) = hello(&mut r)?;
+        let want = name(host).unwrap_or_default();
+        match sni(&msg).map(|x| name(&x).unwrap_or(x)) {
+          Ok(x) if x == want => {}
+          x => {
+            let why = x.map_or_else(String::from, |x| format!("a TLS hello for {x}"));
+            eprintln!("lodka: egress: {want}: {why}, closed");
+            return Ok(());
+          }
         }
+
+        (&tcp).write_all(&hello)?;
       }
 
-      (&tcp).write_all(&hello)?;
       (&tcp).write_all(r.buffer())?;
       return ports::relay(tcp, s);
     }
@@ -245,7 +249,9 @@ fn hello(r: &mut impl Read) -> io::Result<(Vec<u8>, Vec<u8>)> {
 fn sni(msg: &[u8]) -> Result<String, &'static str> {
   let (name, ech) = extensions(msg).ok_or("not a TLS hello")?;
   if ech {
-    return Err("an Encrypted Client Hello, whose site is hidden");
+    // Browsers send one, a fake if no real: Firefox stops with security.tls.ech.grease_probability
+    // = 0; Chromium, Playwright and Electron reach such a site with allow = * only.
+    return Err("an Encrypted Client Hello, whose site is hidden (allow = * lets it out)");
   }
 
   name.ok_or("a TLS hello with no name")

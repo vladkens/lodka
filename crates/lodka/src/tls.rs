@@ -19,6 +19,9 @@ const CONNECT_WAIT: Duration = Duration::from_secs(30);
 /// How long a read or a write may wait: a model may think long before its first byte, and a
 /// streamed answer sends pings in between.
 const IO_WAIT: Duration = Duration::from_secs(15 * 60);
+/// TCP keepalive's idle time, probes and their interval, in seconds: a server gone without a FIN
+/// (the Mac asleep, another network) fails a WebSocket, which waits forever, in two minutes.
+const KEEPALIVE: (u32, u32, u32) = (60, 4, 15);
 
 type Handle = *mut c_void;
 
@@ -36,7 +39,11 @@ unsafe extern "C" {
   static _nw_parameters_configure_protocol_default_configuration: Handle;
   static _nw_content_context_default_message: Handle;
   static _nw_content_context_final_send: Handle;
-  fn nw_parameters_create_secure_tcp(tls: Handle, tcp: Handle) -> Handle;
+  fn nw_parameters_create_secure_tcp(tls: Handle, tcp: &Block<dyn Fn(Handle)>) -> Handle;
+  fn nw_tcp_options_set_enable_keepalive(options: Handle, enable: bool);
+  fn nw_tcp_options_set_keepalive_idle_time(options: Handle, seconds: u32);
+  fn nw_tcp_options_set_keepalive_count(options: Handle, count: u32);
+  fn nw_tcp_options_set_keepalive_interval(options: Handle, seconds: u32);
   fn nw_endpoint_create_host(host: *const c_char, port: *const c_char) -> Handle;
   fn nw_connection_create(endpoint: Handle, parameters: Handle) -> Handle;
   fn nw_connection_set_queue(conn: Handle, queue: Handle);
@@ -101,12 +108,23 @@ impl Tls {
       let _ = tx.try_send(res);
     });
 
+    let tcp = RcBlock::new(|options: Handle| {
+      let (idle, count, interval) = KEEPALIVE;
+      // SAFETY: Network.framework calls this with the TCP options it is making the parameters of.
+      unsafe {
+        nw_tcp_options_set_enable_keepalive(options, true);
+        nw_tcp_options_set_keepalive_idle_time(options, idle);
+        nw_tcp_options_set_keepalive_count(options, count);
+        nw_tcp_options_set_keepalive_interval(options, interval);
+      }
+    });
+
     // SAFETY: each object made here is released once: the endpoint and parameters when the
     // connection holds them, the connection and its queue by Tls's drop.
     let tls = unsafe {
       let params = nw_parameters_create_secure_tcp(
         _nw_parameters_configure_protocol_default_configuration,
-        _nw_parameters_configure_protocol_default_configuration,
+        &tcp,
       );
       let endpoint = nw_endpoint_create_host(c_host.as_ptr(), c_port.as_ptr());
       if params.is_null() || endpoint.is_null() {
