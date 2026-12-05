@@ -66,8 +66,8 @@ pub enum Cmd {
 pub enum BoxCmd {
   Run(Vec<String>),
   Fetch,
-  Stop { force: bool },
-  Delete { force: bool },
+  Stop { name: Option<String>, force: bool },
+  Delete { name: Option<String>, force: bool },
   Key(String),
 }
 
@@ -75,11 +75,18 @@ impl BoxCmd {
   fn parse(mut args: Vec<String>) -> io::Result<Cmd> {
     let Some(first) = args.first().cloned() else { return Ok(Cmd::Box(BoxCmd::Run(args))) };
     let rest = args.split_off(1);
-    let force = |what: &str| -> io::Result<bool> {
-      match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        [] => Ok(false),
-        ["-f" | "--force"] => Ok(true),
-        _ => Err(bad(format!("box {what}: unexpected {}", rest.join(" ")))),
+    // A box by its name, as `lodka status` lists it, and --force.
+    let named = |what: &str| -> io::Result<(Option<String>, bool)> {
+      let (flags, names): (Vec<&String>, Vec<&String>) =
+        rest.iter().partition(|x| matches!(x.as_str(), "-f" | "--force"));
+      let valid = |x: &str| {
+        !x.starts_with('-') && x.bytes().all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+      };
+
+      match names[..] {
+        [] => Ok((None, !flags.is_empty())),
+        [x] if valid(x) => Ok((Some(x.clone()), !flags.is_empty())),
+        _ => Err(bad(format!("box {what} [NAME] [-f]: unexpected {}", rest.join(" ")))),
       }
     };
 
@@ -88,8 +95,14 @@ impl BoxCmd {
       "-h" | "--help" | "help" => return Ok(Cmd::Help),
       "fetch" if rest.is_empty() => BoxCmd::Fetch,
       "fetch" => return Err(bad(format!("box fetch: unexpected {}", rest.join(" ")))),
-      "stop" => BoxCmd::Stop { force: force("stop")? },
-      "delete" => BoxCmd::Delete { force: force("delete")? },
+      "stop" => {
+        let (name, force) = named("stop")?;
+        BoxCmd::Stop { name, force }
+      }
+      "delete" => {
+        let (name, force) = named("delete")?;
+        BoxCmd::Delete { name, force }
+      }
       "key" => match &rest[..] {
         [name] if crate::gateway::valid_name(name) => BoxCmd::Key(name.clone()),
         _ => return Err(bad("box key NAME: an API's name, the key from stdin")),
@@ -202,11 +215,18 @@ mod tests {
     assert_eq!(args("box -- stop -f").unwrap(), run(&["stop", "-f"]));
     assert_eq!(args("box ls -la").unwrap(), run(&["ls", "-la"]));
     assert_eq!(args("box fetch").unwrap(), Cmd::Box(BoxCmd::Fetch));
-    assert_eq!(args("box stop").unwrap(), Cmd::Box(BoxCmd::Stop { force: false }));
-    assert_eq!(args("box delete --force").unwrap(), Cmd::Box(BoxCmd::Delete { force: true }));
     assert_eq!(args("box key openai").unwrap(), Cmd::Box(BoxCmd::Key("openai".into())));
     assert_eq!(args("box --help").unwrap(), Cmd::Help);
-    for x in ["box fetch x", "box stop now", "box key", "box key a b", "box key ../x"] {
+
+    let stop =
+      |name: Option<&str>, force| Cmd::Box(BoxCmd::Stop { name: name.map(Into::into), force });
+    assert_eq!(args("box stop").unwrap(), stop(None, false));
+    assert_eq!(args("box stop lodka-1a2b3c4d -f").unwrap(), stop(Some("lodka-1a2b3c4d"), true));
+    let delete = Cmd::Box(BoxCmd::Delete { name: None, force: true });
+    assert_eq!(args("box delete --force").unwrap(), delete);
+
+    let bad = ["box fetch x", "box stop a b", "box stop ../x", "box delete A", "box stop -x"];
+    for x in bad.into_iter().chain(["box key", "box key a b", "box key ../x"]) {
       assert!(args(x).is_err(), "{x}");
     }
   }

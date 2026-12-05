@@ -12,13 +12,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs}
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+use crate::bad;
 use crate::http::{self, Head};
-use crate::{bad, ports};
+use crate::ports::{self, Patient};
 
 /// How long a connection to a host may take before the next address is tried.
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
-/// How long a tunnel waits for the client's TLS hello.
-const HELLO_WAIT: Duration = Duration::from_secs(30);
+/// How long a plain HTTP request's server may take over each read or write.
+const SERVER_WAIT: Duration = Duration::from_secs(5 * 60);
 /// The longest TLS record: 2^14 bytes and what compression or encryption may add.
 const RECORD_MAX: usize = (1 << 14) + 2048;
 /// The most a ClientHello's records may take: a post-quantum key share makes one of 2 KiB.
@@ -91,8 +92,7 @@ impl Egress {
 
   /// Serves one connection from the box: one request, then the tunnel or the response.
   pub fn serve(&self, s: UnixStream) -> io::Result<()> {
-    s.set_read_timeout(Some(http::REQUEST_WAIT))?;
-    let mut r = BufReader::new(s.try_clone()?);
+    let mut r = BufReader::new(Patient::new(s.try_clone()?, Some(http::REQUEST_WAIT))?);
     let mut w = s.try_clone()?;
     let Some(mut head) = Head::read(&mut r)? else { return Ok(()) };
     let (method, target, _) = head.request()?;
@@ -110,22 +110,20 @@ impl Egress {
       };
 
       w.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")?;
-      s.set_read_timeout(Some(HELLO_WAIT))?;
       let (hello, msg) = hello(&mut r)?;
       // A hello for another name reaches another site on a CDN of this one's address.
       let want = name(host).unwrap_or_default();
-      match sni(&msg).and_then(|x| name(&x).ok()) {
-        Some(x) if x == want => {}
+      match sni(&msg).map(|x| name(&x).unwrap_or(x)) {
+        Ok(x) if x == want => {}
         x => {
-          let x = x.unwrap_or_else(|| "no name".into());
-          eprintln!("lodka: egress: {want}: a TLS hello for {x}, closed");
+          let why = x.map_or_else(String::from, |x| format!("a TLS hello for {x}"));
+          eprintln!("lodka: egress: {want}: {why}, closed");
           return Ok(());
         }
       }
 
       (&tcp).write_all(&hello)?;
       (&tcp).write_all(r.buffer())?;
-      s.set_read_timeout(None)?;
       return ports::relay(tcp, s);
     }
 
@@ -146,6 +144,8 @@ impl Egress {
       Err(why) => return deny(&mut w, &why),
     };
 
+    tcp.set_read_timeout(Some(SERVER_WAIT))?;
+    tcp.set_write_timeout(Some(SERVER_WAIT))?;
     let framing = match head.framing() {
       Ok(x) => x,
       Err(e) => return http::refuse(&mut w, 400, "Bad Request", &e.to_string()),
@@ -240,8 +240,20 @@ fn hello(r: &mut impl Read) -> io::Result<(Vec<u8>, Vec<u8>)> {
 }
 
 /// The name a ClientHello's handshake message asks for, its server_name extension (RFC 6066,
-/// section 3): https://www.rfc-editor.org/rfc/rfc8446#section-4.1.2
-fn sni(msg: &[u8]) -> Option<String> {
+/// section 3). Never with Encrypted Client Hello (RFC 9849): it names one site outside and
+/// another inside, which the CDN serves.
+fn sni(msg: &[u8]) -> Result<String, &'static str> {
+  let (name, ech) = extensions(msg).ok_or("not a TLS hello")?;
+  if ech {
+    return Err("an Encrypted Client Hello, whose site is hidden");
+  }
+
+  name.ok_or("a TLS hello with no name")
+}
+
+/// A ClientHello's server name and whether it has encrypted_client_hello (0xfe0d):
+/// https://www.rfc-editor.org/rfc/rfc8446#section-4.1.2
+fn extensions(msg: &[u8]) -> Option<(Option<String>, bool)> {
   let mut hs = Bytes(msg);
   if hs.num(1)? != 1 {
     return None;
@@ -252,23 +264,25 @@ fn sni(msg: &[u8]) -> Option<String> {
   hello.vec(1)?; // session id
   hello.vec(2)?; // cipher suites
   hello.vec(1)?; // compression methods
+
   let mut exts = hello.vec(2)?;
+  let (mut name, mut ech) = (None, false);
   while !exts.0.is_empty() {
     let kind = exts.num(2)?;
     let mut data = exts.vec(2)?;
-    if kind != 0 {
-      continue;
+    match kind {
+      0 => {
+        let mut names = data.vec(2)?;
+        if names.num(1)? == 0 {
+          name = String::from_utf8(names.vec(2)?.0.to_vec()).ok();
+        }
+      }
+      0xfe0d => ech = true,
+      _ => {}
     }
-
-    let mut names = data.vec(2)?;
-    if names.num(1)? != 0 {
-      return None;
-    }
-
-    return String::from_utf8(names.vec(2)?.0.to_vec()).ok();
   }
 
-  None
+  Some((name, ech))
 }
 
 /// A cursor over TLS's bytes: big-endian numbers and vectors with a length before them.
@@ -610,7 +624,12 @@ mod tests {
 
   /// A ClientHello with one cipher suite, supported_versions and, if given, a server_name.
   fn client_hello(name: Option<&str>) -> Vec<u8> {
-    let mut exts = vec![0, 43, 0, 3, 2, 3, 4];
+    hello_with(name, &[0, 43, 0, 3, 2, 3, 4])
+  }
+
+  /// As client_hello, with these extensions before the name.
+  fn hello_with(name: Option<&str>, more: &[u8]) -> Vec<u8> {
+    let mut exts = more.to_vec();
     if let Some(n) = name.map(str::as_bytes) {
       let len = n.len() as u16;
       exts.extend([0, 0]);
@@ -640,11 +659,11 @@ mod tests {
     let x = client_hello(Some("GitHub.com"));
     let (raw, msg) = hello(&mut &x[..]).unwrap();
     assert_eq!((&raw, &msg[..]), (&x, &x[5..]));
-    assert_eq!(sni(&msg).as_deref(), Some("GitHub.com"));
+    assert_eq!(sni(&msg).as_deref(), Ok("GitHub.com"));
     let none = client_hello(None);
-    assert_eq!(sni(&none[5..]), None);
+    assert!(sni(&none[5..]).is_err());
     for n in 0..msg.len() {
-      assert_eq!(sni(&msg[..n]), None, "{n}");
+      assert!(sni(&msg[..n]).is_err(), "{n}");
     }
 
     // The hello in two records, then the next record left unread.
@@ -660,6 +679,10 @@ mod tests {
     let mut r = &[&two[..], &next].concat()[..];
     let (raw, got) = hello(&mut r).unwrap();
     assert_eq!((raw, got, r), (two, msg.clone(), &next[..]));
+
+    // Encrypted Client Hello, its outer name allowed.
+    let ech = hello_with(Some("github.com"), &[0xfe, 0x0d, 0, 2, 0, 0]);
+    assert!(sni(&ech[5..]).unwrap_err().contains("Encrypted Client Hello"));
 
     // An alert, a record too long.
     for (i, b) in [(0, 0x15), (3, 0xff)] {

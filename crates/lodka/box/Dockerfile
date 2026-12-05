@@ -8,6 +8,8 @@ RUN apt-get update \
     docker-cli docker-buildx docker-compose \
   && rm -rf /var/lib/apt/lists/* \
   && echo 'node ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/node \
+  && echo 'Defaults env_keep += "http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY"' \
+    >> /etc/sudoers.d/node \
   && mkdir -p /work /home/node/.docker \
   && echo '{"proxies":{"default":{"httpProxy":"http://10.0.2.2:3128","httpsProxy":"http://10.0.2.2:3128","noProxy":"localhost,127.0.0.1"}}}' \
     > /home/node/.docker/config.json \

@@ -47,8 +47,8 @@ fn run(cmd: Cmd) -> io::Result<()> {
     Cmd::Delete { force } => cli::delete(force)?,
     Cmd::Box(BoxCmd::Run(cmd)) => sandbox::run(&cmd)?,
     Cmd::Box(BoxCmd::Fetch) => sandbox::fetch()?,
-    Cmd::Box(BoxCmd::Stop { force }) => sandbox::stop(force)?,
-    Cmd::Box(BoxCmd::Delete { force }) => sandbox::delete(force)?,
+    Cmd::Box(BoxCmd::Stop { name, force }) => sandbox::stop(name.as_deref(), force)?,
+    Cmd::Box(BoxCmd::Delete { name, force }) => sandbox::delete(name.as_deref(), force)?,
     Cmd::Box(BoxCmd::Key(name)) => sandbox::key(&name)?,
     Cmd::Vm => {
       if let Ok(x) = std::env::var(dirs::BOX_VAR) {

@@ -74,10 +74,12 @@ pub struct Tls {
   conn: Handle,
   queue: Handle,
   eof: AtomicBool,
+  /// Reads wait as long as the server is quiet, not IO_WAIT: a WebSocket's.
+  forever: AtomicBool,
 }
 
 // SAFETY: a connection's functions may be called from any thread; its callbacks run on its
-// queue, and nothing here is changed but `eof`, an atomic.
+// queue, and nothing here is changed but `eof` and `forever`, atomics.
 unsafe impl Send for Tls {}
 // SAFETY: as for Send.
 unsafe impl Sync for Tls {}
@@ -122,7 +124,7 @@ impl Tls {
       nw_connection_set_queue(conn, queue);
       nw_connection_set_state_changed_handler(conn, &changed);
       nw_connection_start(conn);
-      Tls { conn, queue, eof: AtomicBool::new(false) }
+      Tls { conn, queue, eof: AtomicBool::new(false), forever: AtomicBool::new(false) }
     };
 
     match rx.recv_timeout(CONNECT_WAIT) {
@@ -130,6 +132,10 @@ impl Tls {
       Ok(Err(e)) => Err(io::Error::new(e.kind(), format!("{host}:{port}: {e}"))),
       Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, format!("{host}:{port}: timed out"))),
     }
+  }
+
+  pub fn wait_forever(&self) {
+    self.forever.store(true, Ordering::Relaxed);
   }
 
   /// Closes the sending side, a TCP FIN after TLS's close_notify; reads go on.
@@ -172,7 +178,11 @@ impl Read for &Tls {
     let max = buf.len().min(u32::MAX as usize) as u32;
     // SAFETY: the connection is open until dropped; the completion runs once, on its queue.
     unsafe { nw_connection_receive(self.conn, 1, max, &done) };
-    let (data, complete) = wait(rx)?;
+    // A receive that timed out would take the next bytes with it: the connection ends then.
+    let (data, complete) = match self.forever.load(Ordering::Relaxed) {
+      true => rx.recv().map_err(|_| io::Error::from(io::ErrorKind::ConnectionAborted))??,
+      false => wait(rx)?,
+    };
     // On a stream, complete is its end: the server's FIN.
     if complete {
       self.eof.store(true, Ordering::Relaxed);

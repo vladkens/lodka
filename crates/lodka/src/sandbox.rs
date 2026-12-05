@@ -125,14 +125,14 @@ fn in_box(args: &[&str]) -> io::Result<String> {
   output(c)
 }
 
-pub fn stop(force: bool) -> io::Result<()> {
-  enter()?;
+pub fn stop(name: Option<&str>, force: bool) -> io::Result<()> {
+  pick(name)?;
   cli::stop(force)
 }
 
 /// Deletes the box: its disk with the agent's work, its state.
-pub fn delete(force: bool) -> io::Result<()> {
-  let top = enter()?;
+pub fn delete(name: Option<&str>, force: bool) -> io::Result<()> {
+  let top = pick(name)?;
   let (data, state) = (dirs::data_dir(), dirs::state_dir());
   if !data.exists() && !state.exists() {
     ui::note("No box for this repository");
@@ -144,7 +144,8 @@ pub fn delete(force: bool) -> io::Result<()> {
       return Err(bad("box delete: this deletes the agent's work not fetched; add --force"));
     }
 
-    let ask = format!("Delete the box of {} with all in it?", ui::tilde(&top));
+    let name = dirs::boxed().unwrap_or_default();
+    let ask = format!("Delete the box {name} of {} with all in it?", ui::tilde(&top));
     print!("{} {} [y/N] ", ui::yellow("?"), ui::bold(ask));
     io::stdout().flush()?;
     let mut line = String::new();
@@ -238,6 +239,19 @@ fn enter() -> io::Result<PathBuf> {
   let top = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim_end_matches('\n'));
   dirs::set_box(&name(&top));
   Ok(top)
+}
+
+/// The box of this name, as `lodka status` lists it, or else the repository's here; its
+/// repository's top folder. Sets lodka's folders to the box's.
+fn pick(name: Option<&str>) -> io::Result<PathBuf> {
+  let Some(name) = name else { return enter() };
+  let dir = dirs::boxes_dir().join(name);
+  if !dir.is_dir() {
+    return Err(bad(format!("no box {name}: lodka status lists them")));
+  }
+
+  dirs::set_box(name);
+  Ok(PathBuf::from(fs::read_to_string(dir.join("repo")).unwrap_or_default()))
 }
 
 /// A box's name: its repository's folder's, and a hash of its path, which tells two of a name

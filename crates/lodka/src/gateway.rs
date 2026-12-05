@@ -12,6 +12,7 @@ use std::path::Path;
 use std::{fs, thread};
 
 use crate::http::{self, Head};
+use crate::ports::Patient;
 use crate::tls::Tls;
 
 /// What the agent holds in place of a key: anything would do.
@@ -152,8 +153,7 @@ pub fn key(dir: &Path, name: &str) -> Option<String> {
 /// Serves one connection from the box: one request to an API, with the key from `keys`, and its
 /// answer.
 pub fn serve(apis: &[Api], keys: &Path, s: UnixStream) -> io::Result<()> {
-  s.set_read_timeout(Some(http::REQUEST_WAIT))?;
-  let mut r = BufReader::new(s.try_clone()?);
+  let mut r = BufReader::new(Patient::new(s.try_clone()?, Some(http::REQUEST_WAIT))?);
   let mut w = s.try_clone()?;
   let Some(head) = Head::read(&mut r)? else { return Ok(()) };
   let continues = http::continues(&head);
@@ -196,7 +196,8 @@ pub fn serve(apis: &[Api], keys: &Path, s: UnixStream) -> io::Result<()> {
   }
 
   // A WebSocket: both ways until each side is done, however long it is quiet.
-  s.set_read_timeout(None)?;
+  r.get_mut().wait = None;
+  tls.wait_forever();
   w.write_all(down.buffer())?;
   let n = down.buffer().len();
   down.consume(n);

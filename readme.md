@@ -109,8 +109,8 @@ lodka box key anthropic              # an API key or `claude setup-token`'s, kep
 lodka box npm i -g @anthropic-ai/claude-code @openai/codex   # agents stay in the box
 lodka box claude                     # or codex, or any command; lodka box alone opens bash
 lodka box fetch                      # the box's branches here as box/*: git merge box/main
-lodka box stop
-lodka box delete                     # the box, with all in it
+lodka box stop                       # this repository's box, or any: lodka box stop NAME
+lodka box delete                     # the box, with all in it; NAME as for stop
 ```
 
 `lodka box key NAME` takes a key for `anthropic`, `openai` or `gemini` from stdin; the agent
