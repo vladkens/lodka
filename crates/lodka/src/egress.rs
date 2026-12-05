@@ -21,6 +21,8 @@ const CONNECT_WAIT: Duration = Duration::from_secs(10);
 const HELLO_WAIT: Duration = Duration::from_secs(30);
 /// The longest TLS record: 2^14 bytes and what compression or encryption may add.
 const RECORD_MAX: usize = (1 << 14) + 2048;
+/// The most a ClientHello's records may take: a post-quantum key share makes one of 2 KiB.
+const HELLO_MAX: usize = 64 * 1024;
 
 /// The hosts a box reaches with no `allow` line: registries, GitHub, Docker Hub, ghcr and quay
 /// with their blobs' CDNs (checked 2026-12-04), Debian, Ubuntu and Alpine mirrors. No cloud's
@@ -108,10 +110,10 @@ impl Egress {
 
       w.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")?;
       s.set_read_timeout(Some(HELLO_WAIT))?;
-      let hello = hello(&mut r)?;
+      let (hello, msg) = hello(&mut r)?;
       // A hello for another name reaches another site on a CDN of this one's address.
       let want = name(host).unwrap_or_default();
-      match sni(&hello).and_then(|x| name(&x).ok()) {
+      match sni(&msg).and_then(|x| name(&x).ok()) {
         Some(x) if x == want => {}
         x => {
           let x = x.unwrap_or_else(|| "no name".into());
@@ -205,30 +207,34 @@ fn deny(w: &mut impl Write, why: &str) -> io::Result<()> {
   http::refuse(w, 403, "Forbidden", why)
 }
 
-/// The first TLS record the client sends, its ClientHello as a rule, with its header.
-fn hello(r: &mut impl Read) -> io::Result<Vec<u8>> {
-  let mut x = vec![0u8; 5];
-  r.read_exact(&mut x)?;
-  let len = u16::from_be_bytes([x[3], x[4]]) as usize;
-  if len > RECORD_MAX {
-    return Err(bad("not a TLS hello"));
-  }
+/// The client's first TLS records, as sent, to the end of its ClientHello, and the hello's
+/// handshake message, which may span records: https://www.rfc-editor.org/rfc/rfc8446#section-5.1
+fn hello(r: &mut impl Read) -> io::Result<(Vec<u8>, Vec<u8>)> {
+  let (mut raw, mut msg) = (Vec::new(), Vec::new());
+  loop {
+    let mut head = [0u8; 5];
+    r.read_exact(&mut head)?;
+    let len = u16::from_be_bytes([head[3], head[4]]) as usize;
+    if head[0] != 0x16 || len > RECORD_MAX || raw.len() + len > HELLO_MAX {
+      return Err(bad("not a TLS hello"));
+    }
 
-  x.resize(5 + len, 0);
-  r.read_exact(&mut x[5..])?;
-  Ok(x)
+    let at = raw.len() + 5;
+    raw.extend(head);
+    raw.resize(at + len, 0);
+    r.read_exact(&mut raw[at..])?;
+    msg.extend_from_slice(&raw[at..]);
+    let need = msg.get(1..4).map(|x| 4 + Bytes(x).num(3).unwrap_or_default());
+    if need.is_some_and(|n| msg.len() >= n) {
+      return Ok((raw, msg));
+    }
+  }
 }
 
-/// The name a ClientHello asks for, its server_name extension (RFC 6066, section 3), when the
-/// hello is whole in its first record: https://www.rfc-editor.org/rfc/rfc8446#section-4.1.2
-fn sni(record: &[u8]) -> Option<String> {
-  let mut r = Bytes(record);
-  if r.num(1)? != 0x16 {
-    return None;
-  }
-
-  r.take(2)?;
-  let mut hs = r.vec(2)?;
+/// The name a ClientHello's handshake message asks for, its server_name extension (RFC 6066,
+/// section 3): https://www.rfc-editor.org/rfc/rfc8446#section-4.1.2
+fn sni(msg: &[u8]) -> Option<String> {
+  let mut hs = Bytes(msg);
   if hs.num(1)? != 1 {
     return None;
   }
@@ -597,19 +603,38 @@ mod tests {
   #[test]
   fn the_name_a_tls_hello_asks_for() {
     let x = client_hello(Some("GitHub.com"));
-    assert_eq!(sni(&x).as_deref(), Some("GitHub.com"));
-    assert_eq!(hello(&mut &x[..]).unwrap(), x);
-    assert_eq!(sni(&client_hello(None)), None);
-    for n in 0..x.len() {
-      assert_eq!(sni(&x[..n]), None, "{n}");
+    let (raw, msg) = hello(&mut &x[..]).unwrap();
+    assert_eq!((&raw, &msg[..]), (&x, &x[5..]));
+    assert_eq!(sni(&msg).as_deref(), Some("GitHub.com"));
+    let none = client_hello(None);
+    assert_eq!(sni(&none[5..]), None);
+    for n in 0..msg.len() {
+      assert_eq!(sni(&msg[..n]), None, "{n}");
     }
 
-    let mut alert = x.clone();
-    alert[0] = 0x15;
-    assert_eq!(sni(&alert), None);
-    let mut long = x.clone();
-    long[3..5].copy_from_slice(&u16::MAX.to_be_bytes());
-    assert!(hello(&mut &long[..]).is_err());
+    // The hello in two records, then the next record left unread.
+    let (a, b) = msg.split_at(40);
+    let mut two = Vec::new();
+    for part in [a, b] {
+      two.extend([0x16, 3, 1]);
+      two.extend((part.len() as u16).to_be_bytes());
+      two.extend(part);
+    }
+
+    let next = [0x14, 3, 3, 0, 1, 1];
+    let mut r = &[&two[..], &next].concat()[..];
+    let (raw, got) = hello(&mut r).unwrap();
+    assert_eq!((raw, got, r), (two, msg.clone(), &next[..]));
+
+    // An alert, a record too long.
+    for (i, b) in [(0, 0x15), (3, 0xff)] {
+      let mut x = client_hello(Some("a.com"));
+      x[i] = b;
+      assert!(hello(&mut &x[..]).is_err(), "{i}");
+    }
+
+    let truncated = &client_hello(Some("a.com"))[..20];
+    assert!(hello(&mut &truncated[..]).is_err());
   }
 
   /// The guest's side of a tunnel: a server lodka reached, as `dial` would have connected.
