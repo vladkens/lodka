@@ -44,6 +44,9 @@ const TIME_EVERY: Duration = Duration::from_secs(30);
 const SEND_WAIT: Duration = Duration::from_secs(1);
 /// The VM's lock, which a rebooted VM leaves open for the next one in its process.
 const LOCK_FD_VAR: &str = "LODKA_LOCK_FD";
+/// The most connections a box's proxy, or its gateway, serves at once: a browser opens 6 a
+/// host, a package manager 16 to 50.
+const BOX_CONNS: u64 = 512;
 /// The longest kernel command line: arm64's COMMAND_LINE_SIZE, less its NUL. The kernel cuts
 /// a longer one short.
 const CMDLINE_MAX: usize = 2047;
@@ -417,16 +420,32 @@ fn docker(conn: Connector) -> io::Result<()> {
   Ok(())
 }
 
-/// A listener whose connections are served each on a thread of its own: the vsock device's
-/// thread calls it, which must not wait.
+/// A listener whose connections are served each on a thread of its own, BOX_CONNS at most: the
+/// vsock device's thread calls it, which must not wait. One past them is closed at once.
 fn served(name: &'static str, serve: fn(UnixStream) -> io::Result<()>) -> Listener {
+  let open = Arc::new(AtomicU64::new(0));
   Box::new(move || {
     let (a, b) = vsock::pair()?;
-    thread::Builder::new().name(name.into()).spawn(move || {
+    if open.fetch_add(1, Ordering::Relaxed) >= BOX_CONNS {
+      open.fetch_sub(1, Ordering::Relaxed);
+      eprintln!("lodka: {name}: {BOX_CONNS} connections open, one more closed");
+      return Ok(b);
+    }
+
+    let done = open.clone();
+    let run = move || {
       if let Err(e) = serve(a) {
         eprintln!("lodka: {name}: {e}");
       }
-    })?;
+
+      done.fetch_sub(1, Ordering::Relaxed);
+    };
+
+    if let Err(e) = thread::Builder::new().name(name.into()).spawn(run) {
+      open.fetch_sub(1, Ordering::Relaxed);
+      return Err(e);
+    }
+
     Ok(b)
   })
 }

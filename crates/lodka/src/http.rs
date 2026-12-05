@@ -4,6 +4,7 @@
 //! https://www.rfc-editor.org/rfc/rfc9112
 
 use std::io::{self, BufRead, Read, Write};
+use std::time::Duration;
 
 use crate::bad;
 
@@ -11,6 +12,9 @@ use crate::bad;
 const HEAD_MAX: usize = 64 * 1024;
 /// The longest chunk-size line, with its extensions.
 const LINE_MAX: usize = 4096;
+/// How long a client of the box's may take over each read of its request: one that sends nothing
+/// holds a thread of lodka's.
+pub const REQUEST_WAIT: Duration = Duration::from_secs(60);
 
 /// A request's or response's head: its first line and its headers, in order, as sent.
 #[derive(Debug, Clone, PartialEq)]
@@ -265,6 +269,11 @@ pub fn response(from: &mut impl BufRead, to: &mut impl Write) -> io::Result<u16>
 
   to.flush()?;
   Ok(status)
+}
+
+/// Whether a request waits for `100 Continue` before it sends its body.
+pub fn continues(head: &Head) -> bool {
+  head.get("expect").is_some_and(|x| x.eq_ignore_ascii_case("100-continue"))
 }
 
 /// Answers a request lodka won't pass on, and why, in a body of plain text.

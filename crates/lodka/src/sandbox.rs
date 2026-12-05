@@ -159,7 +159,9 @@ pub fn delete(force: bool) -> io::Result<()> {
     cli::stop(false)?;
   }
 
-  // Under the disk's lock, as `lodka delete`: a box starting now waits, or finds no disk.
+  // Under the VM's lock and the disk's: a box starting now fails, or starts after, anew. The
+  // pid file, which holds the lock, goes last.
+  let lock = dirs::lock()?.ok_or_else(|| bad("box delete: the box started again"))?;
   if dirs::disk_file().exists() {
     let disk = OpenOptions::new().read(true).write(true).open(dirs::disk_file())?;
     if !dirs::lock_disk(&disk)? {
@@ -169,7 +171,14 @@ pub fn delete(force: bool) -> io::Result<()> {
     fs::remove_dir_all(&data)?;
   }
 
-  let _ = fs::remove_dir_all(&state);
+  for x in fs::read_dir(&state)?.flatten().filter(|x| x.path() != dirs::pid_file()) {
+    let path = x.path();
+    let _ = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+  }
+
+  fs::remove_file(dirs::pid_file())?;
+  let _ = fs::remove_dir(&state);
+  drop(lock);
   ui::ok("Deleted the box");
   Ok(())
 }

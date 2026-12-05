@@ -152,11 +152,11 @@ pub fn key(dir: &Path, name: &str) -> Option<String> {
 /// Serves one connection from the box: one request to an API, with the key from `keys`, and its
 /// answer.
 pub fn serve(apis: &[Api], keys: &Path, s: UnixStream) -> io::Result<()> {
+  s.set_read_timeout(Some(http::REQUEST_WAIT))?;
   let mut r = BufReader::new(s.try_clone()?);
   let mut w = s.try_clone()?;
   let Some(head) = Head::read(&mut r)? else { return Ok(()) };
-  // It waits for this before it sends its body.
-  let continues = head.get("expect").is_some_and(|x| x.eq_ignore_ascii_case("100-continue"));
+  let continues = http::continues(&head);
   let (api, head) = match request(apis, head, |x| key(keys, x)) {
     Ok(x) => x,
     Err((status, reason, why)) => {
@@ -195,7 +195,8 @@ pub fn serve(apis: &[Api], keys: &Path, s: UnixStream) -> io::Result<()> {
     return Ok(());
   }
 
-  // A WebSocket: both ways until each side is done.
+  // A WebSocket: both ways until each side is done, however long it is quiet.
+  s.set_read_timeout(None)?;
   w.write_all(down.buffer())?;
   let n = down.buffer().len();
   down.consume(n);

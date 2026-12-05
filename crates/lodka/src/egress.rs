@@ -91,6 +91,7 @@ impl Egress {
 
   /// Serves one connection from the box: one request, then the tunnel or the response.
   pub fn serve(&self, s: UnixStream) -> io::Result<()> {
+    s.set_read_timeout(Some(http::REQUEST_WAIT))?;
     let mut r = BufReader::new(s.try_clone()?);
     let mut w = s.try_clone()?;
     let Some(mut head) = Head::read(&mut r)? else { return Ok(()) };
@@ -152,12 +153,19 @@ impl Egress {
 
     // One request on the connection, in origin form, as the server takes it, for the host it
     // was let out to.
+    let continues = http::continues(&head);
     head.line = format!("{method} {path} HTTP/1.1");
-    head.remove(&["proxy-connection", "proxy-authorization", "connection", "keep-alive", "te"]);
+    let hop = ["proxy-connection", "proxy-authorization", "connection", "keep-alive", "te"];
+    head.remove(&[&hop[..], &["expect"]].concat());
     head.set("host", authority.strip_suffix(":80").unwrap_or(&authority));
     head.set("connection", "close");
     let mut up = &tcp;
     up.write_all(&head.bytes())?;
+    // The body comes once lodka says so, which it sends on whatever the server would say.
+    if continues {
+      w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+    }
+
     http::body(framing, &mut r, &mut up)?;
     http::response(&mut BufReader::new(&tcp), &mut w)?;
     Ok(())
@@ -184,7 +192,7 @@ impl Egress {
 
     // Every address is checked, not only the one connected to: a name that resolves anywhere
     // near the Mac is one an attacker's DNS answers.
-    let own = own_addrs();
+    let own = own_nets();
     if let Some(x) = addrs.iter().find(|x| !global(x.ip()) || near(x.ip(), &own)) {
       return Err(format!("{name} resolves to {}, not a public address", x.ip()));
     }
@@ -362,17 +370,24 @@ fn global4(x: Ipv4Addr) -> bool {
     || a >= 224)
 }
 
-/// Whether an address is the Mac's own or, for IPv6, on its network (the /64 of one of its own):
-/// a Mac or its LAN's machines may have public addresses.
-fn near(ip: IpAddr, own: &[IpAddr]) -> bool {
-  own.iter().any(|&x| match (x, ip) {
-    (IpAddr::V6(a), IpAddr::V6(b)) => a.segments()[..4] == b.segments()[..4],
-    (a, b) => a == b,
+/// Whether an address is on one of the Mac's networks: a Mac, its LAN's machines or a VPN's
+/// may have public addresses.
+fn near(ip: IpAddr, own: &[(IpAddr, u32)]) -> bool {
+  own.iter().any(|&(x, prefix)| match (x, ip) {
+    (IpAddr::V4(a), IpAddr::V4(b)) => {
+      (a.to_bits() ^ b.to_bits()).checked_shr(32 - prefix) == Some(0)
+    }
+    (IpAddr::V6(a), IpAddr::V6(b)) => {
+      (a.to_bits() ^ b.to_bits()).checked_shr(128 - prefix) == Some(0)
+    }
+    _ => false,
   })
 }
 
-/// The Mac's addresses, on every interface.
-fn own_addrs() -> Vec<IpAddr> {
+/// The Mac's global addresses on every interface, each with its network's prefix length. A mask
+/// wider than /16 (IPv4) or /48 (IPv6), as a VPN may set, counts as the address alone or its /64:
+/// it would take in the internet.
+fn own_nets() -> Vec<(IpAddr, u32)> {
   let mut out = Vec::new();
   let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
   // SAFETY: getifaddrs fills `list`, which is read here and freed once.
@@ -383,21 +398,7 @@ fn own_addrs() -> Vec<IpAddr> {
 
     let mut at = list;
     while !at.is_null() {
-      let a = (*at).ifa_addr;
-      if !a.is_null() {
-        match (*a).sa_family as libc::c_int {
-          libc::AF_INET => {
-            let x = &*(a as *const libc::sockaddr_in);
-            out.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(x.sin_addr.s_addr))));
-          }
-          libc::AF_INET6 => {
-            let x = &*(a as *const libc::sockaddr_in6);
-            out.push(IpAddr::V6(Ipv6Addr::from(x.sin6_addr.s6_addr)));
-          }
-          _ => {}
-        }
-      }
-
+      out.extend(net((*at).ifa_addr, (*at).ifa_netmask));
       at = (*at).ifa_next;
     }
 
@@ -405,8 +406,36 @@ fn own_addrs() -> Vec<IpAddr> {
   }
 
   // Not the link-local ones: no global address is near them.
-  out.retain(|x| global(*x));
+  out.retain(|x| global(x.0));
   out
+}
+
+/// An interface's address and its network's prefix length, from getifaddrs.
+///
+/// # Safety
+/// Each is null or a sockaddr of the family `a` says, as getifaddrs gives them.
+unsafe fn net(a: *const libc::sockaddr, m: *const libc::sockaddr) -> Option<(IpAddr, u32)> {
+  if a.is_null() || m.is_null() {
+    return None;
+  }
+
+  // SAFETY: the caller's.
+  unsafe {
+    match (*a).sa_family as libc::c_int {
+      libc::AF_INET => {
+        let x = u32::from_be((*a.cast::<libc::sockaddr_in>()).sin_addr.s_addr);
+        let prefix = u32::from_be((*m.cast::<libc::sockaddr_in>()).sin_addr.s_addr).leading_ones();
+        Some((Ipv4Addr::from(x).into(), if prefix < 16 { 32 } else { prefix }))
+      }
+      libc::AF_INET6 => {
+        let x = (*a.cast::<libc::sockaddr_in6>()).sin6_addr.s6_addr;
+        let prefix = u128::from_be_bytes((*m.cast::<libc::sockaddr_in6>()).sin6_addr.s6_addr);
+        let prefix = prefix.leading_ones();
+        Some((Ipv6Addr::from(x).into(), if prefix < 48 { 64 } else { prefix }))
+      }
+      _ => None,
+    }
+  }
 }
 
 #[cfg(test)]
@@ -529,14 +558,20 @@ mod tests {
 
   #[test]
   fn the_macs_network_is_near() {
-    let own: Vec<IpAddr> = ["2a02:1:2:3:aaaa::1", "8.8.4.4"].map(|x| x.parse().unwrap()).to_vec();
-    for (x, want) in
-      [("2a02:1:2:3::99", true), ("2a02:1:2:4::99", false), ("8.8.4.4", true), ("8.8.8.8", false)]
-    {
+    let own = [("2a02:1:2:3:aaaa::1", 64), ("8.8.4.4", 32), ("5.6.7.8", 24)];
+    let own: Vec<(IpAddr, u32)> = own.iter().map(|x| (x.0.parse().unwrap(), x.1)).collect();
+    for (x, want) in [
+      ("2a02:1:2:3::99", true),
+      ("2a02:1:2:4::99", false),
+      ("8.8.4.4", true),
+      ("8.8.8.8", false),
+      ("5.6.7.200", true),
+      ("5.6.8.1", false),
+    ] {
       assert_eq!(near(x.parse().unwrap(), &own), want, "{x}");
     }
 
-    assert!(own_addrs().iter().all(|x| global(*x)));
+    assert!(own_nets().iter().all(|x| global(x.0) && x.1 >= 16));
   }
 
   /// A request through the proxy over a Unix stream, as the box's arrives; its answer's first line.
