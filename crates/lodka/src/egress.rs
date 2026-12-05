@@ -1,22 +1,26 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! A box's way out: an HTTP proxy in lodka on the Mac, which the guest's connections to its port
-//! 3128 reach over vsock. It lets out `CONNECT host:port` to port 443 or 80, and a plain
-//! `http://` request to port 80, for a host on its list, by name: the box has no DNS, so the
+//! 3128 reach over vsock. It lets out `CONNECT host:443` with a TLS hello for that host, and a
+//! plain `http://` request to port 80, for a host on its list, by name: the box has no DNS, so the
 //! proxy resolves the name itself, checks every address it gets, and connects to one it checked.
 //! Never to the Mac, its LAN or a private address, whatever the list says: names that resolve
 //! there, addresses in any form, IPv4 inside IPv6 are each how a sandbox's proxy was got past
 //! (microsandbox GHSA-v693, smolvm GHSA-6333, BoxLite GHSA-c7v3).
 
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use crate::http::{self, Head};
-use crate::ports;
+use crate::{bad, ports};
 
 /// How long a connection to a host may take before the next address is tried.
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
+/// How long a tunnel waits for the client's TLS hello.
+const HELLO_WAIT: Duration = Duration::from_secs(30);
+/// The longest TLS record: 2^14 bytes and what compression or encryption may add.
+const RECORD_MAX: usize = (1 << 14) + 2048;
 
 /// The hosts a box reaches with no `allow` line: registries, GitHub, Docker Hub, ghcr and quay
 /// with their blobs' CDNs (checked 2026-12-04), Debian, Ubuntu and Alpine mirrors. No cloud's
@@ -92,14 +96,33 @@ impl Egress {
     let (method, target) = (method.to_string(), target.to_string());
 
     if method == "CONNECT" {
-      let tcp = match split(&target).and_then(|(host, port)| self.dial(host, port, &[443, 80])) {
+      let (host, port) = match split(&target) {
+        Ok(x) => x,
+        Err(why) => return deny(&mut w, &why),
+      };
+
+      let tcp = match self.dial(host, port, &[443]) {
         Ok(x) => x,
         Err(why) => return deny(&mut w, &why),
       };
 
       w.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")?;
-      // What the client sent past the request, its TLS hello as a rule.
+      s.set_read_timeout(Some(HELLO_WAIT))?;
+      let hello = hello(&mut r)?;
+      // A hello for another name reaches another site on a CDN of this one's address.
+      let want = name(host).unwrap_or_default();
+      match sni(&hello).and_then(|x| name(&x).ok()) {
+        Some(x) if x == want => {}
+        x => {
+          let x = x.unwrap_or_else(|| "no name".into());
+          eprintln!("lodka: egress: {want}: a TLS hello for {x}, closed");
+          return Ok(());
+        }
+      }
+
+      (&tcp).write_all(&hello)?;
       (&tcp).write_all(r.buffer())?;
+      s.set_read_timeout(None)?;
       return ports::relay(tcp, s);
     }
 
@@ -180,6 +203,78 @@ impl Egress {
 fn deny(w: &mut impl Write, why: &str) -> io::Result<()> {
   eprintln!("lodka: egress: {why}");
   http::refuse(w, 403, "Forbidden", why)
+}
+
+/// The first TLS record the client sends, its ClientHello as a rule, with its header.
+fn hello(r: &mut impl Read) -> io::Result<Vec<u8>> {
+  let mut x = vec![0u8; 5];
+  r.read_exact(&mut x)?;
+  let len = u16::from_be_bytes([x[3], x[4]]) as usize;
+  if len > RECORD_MAX {
+    return Err(bad("not a TLS hello"));
+  }
+
+  x.resize(5 + len, 0);
+  r.read_exact(&mut x[5..])?;
+  Ok(x)
+}
+
+/// The name a ClientHello asks for, its server_name extension (RFC 6066, section 3), when the
+/// hello is whole in its first record: https://www.rfc-editor.org/rfc/rfc8446#section-4.1.2
+fn sni(record: &[u8]) -> Option<String> {
+  let mut r = Bytes(record);
+  if r.num(1)? != 0x16 {
+    return None;
+  }
+
+  r.take(2)?;
+  let mut hs = r.vec(2)?;
+  if hs.num(1)? != 1 {
+    return None;
+  }
+
+  let mut hello = hs.vec(3)?;
+  hello.take(2 + 32)?; // version, random
+  hello.vec(1)?; // session id
+  hello.vec(2)?; // cipher suites
+  hello.vec(1)?; // compression methods
+  let mut exts = hello.vec(2)?;
+  while !exts.0.is_empty() {
+    let kind = exts.num(2)?;
+    let mut data = exts.vec(2)?;
+    if kind != 0 {
+      continue;
+    }
+
+    let mut names = data.vec(2)?;
+    if names.num(1)? != 0 {
+      return None;
+    }
+
+    return String::from_utf8(names.vec(2)?.0.to_vec()).ok();
+  }
+
+  None
+}
+
+/// A cursor over TLS's bytes: big-endian numbers and vectors with a length before them.
+struct Bytes<'a>(&'a [u8]);
+
+impl<'a> Bytes<'a> {
+  fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+    let (x, rest) = self.0.split_at_checked(n)?;
+    self.0 = rest;
+    Some(x)
+  }
+
+  fn num(&mut self, n: usize) -> Option<usize> {
+    Some(self.take(n)?.iter().fold(0, |a, &b| a << 8 | b as usize))
+  }
+
+  fn vec(&mut self, n: usize) -> Option<Bytes<'a>> {
+    let len = self.num(n)?;
+    Some(Bytes(self.take(len)?))
+  }
 }
 
 /// `host:port`; an IPv6 address in brackets is left for `name` to refuse.
@@ -459,6 +554,7 @@ mod tests {
       "CONNECT [::1]:443 HTTP/1.1\r\n\r\n",
       "CONNECT localhost:443 HTTP/1.1\r\n\r\n",
       "CONNECT github.com:22 HTTP/1.1\r\n\r\n",
+      "CONNECT github.com:80 HTTP/1.1\r\n\r\n",
       "GET http://github.com:443/ HTTP/1.1\r\n\r\n",
       "GET http://127.0.0.1/ HTTP/1.1\r\n\r\n",
     ] {
@@ -469,6 +565,51 @@ mod tests {
     assert!(ask(e, "CONNECT example.com:443 HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 403 "));
     let e = Egress::new(&[]);
     assert!(ask(e, "GET https://github.com/ HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 400 "));
+  }
+
+  /// A ClientHello with one cipher suite, supported_versions and, if given, a server_name.
+  fn client_hello(name: Option<&str>) -> Vec<u8> {
+    let mut exts = vec![0, 43, 0, 3, 2, 3, 4];
+    if let Some(n) = name.map(str::as_bytes) {
+      let len = n.len() as u16;
+      exts.extend([0, 0]);
+      exts.extend((len + 5).to_be_bytes());
+      exts.extend((len + 3).to_be_bytes());
+      exts.push(0);
+      exts.extend(len.to_be_bytes());
+      exts.extend(n);
+    }
+
+    let mut body = vec![3, 3];
+    body.extend([7; 32]);
+    body.extend([0, 0, 2, 0x13, 1, 1, 0]);
+    body.extend((exts.len() as u16).to_be_bytes());
+    body.extend(exts);
+    let mut hs = vec![1, 0];
+    hs.extend((body.len() as u16).to_be_bytes());
+    hs.extend(body);
+    let mut x = vec![0x16, 3, 1];
+    x.extend((hs.len() as u16).to_be_bytes());
+    x.extend(hs);
+    x
+  }
+
+  #[test]
+  fn the_name_a_tls_hello_asks_for() {
+    let x = client_hello(Some("GitHub.com"));
+    assert_eq!(sni(&x).as_deref(), Some("GitHub.com"));
+    assert_eq!(hello(&mut &x[..]).unwrap(), x);
+    assert_eq!(sni(&client_hello(None)), None);
+    for n in 0..x.len() {
+      assert_eq!(sni(&x[..n]), None, "{n}");
+    }
+
+    let mut alert = x.clone();
+    alert[0] = 0x15;
+    assert_eq!(sni(&alert), None);
+    let mut long = x.clone();
+    long[3..5].copy_from_slice(&u16::MAX.to_be_bytes());
+    assert!(hello(&mut &long[..]).is_err());
   }
 
   /// The guest's side of a tunnel: a server lodka reached, as `dial` would have connected.

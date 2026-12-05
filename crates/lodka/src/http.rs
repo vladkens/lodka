@@ -44,7 +44,13 @@ impl Head {
       }
 
       let x = String::from_utf8(x).map_err(|_| bad("a head's line isn't UTF-8"))?;
-      let x = x.trim_end_matches(['\r', '\n']);
+      let x = x.strip_suffix('\n').unwrap_or(&x);
+      let x = x.strip_suffix('\r').unwrap_or(x);
+      // A bare CR or NUL, which a server past lodka may read as a line's end.
+      if x.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return Err(bad("a control character in the head"));
+      }
+
       if x.is_empty() {
         break;
       }
@@ -186,38 +192,38 @@ pub fn body(framing: Framing, from: &mut impl BufRead, to: &mut impl Write) -> i
   to.flush()
 }
 
-/// Copies a chunk of a chunked body with its size line and end; false after the last one, and
-/// the trailers to the empty line after it.
+/// Copies a chunk of a chunked body, its size line and end written anew with CRLF and no
+/// extensions; false after the last one, whose trailers are dropped.
 fn chunk(from: &mut impl BufRead, to: &mut impl Write) -> io::Result<bool> {
-  let line = read_line(from)?;
-  to.write_all(&line)?;
-  let size = chunk_size(&line).ok_or_else(|| bad("not a chunk's size"))?;
+  let size = chunk_size(&read_line(from)?).ok_or_else(|| bad("not a chunk's size"))?;
+  to.write_all(format!("{size:x}\r\n").as_bytes())?;
   if size == 0 {
-    loop {
-      let line = read_line(from)?;
-      to.write_all(&line)?;
-      if line == b"\r\n" || line == b"\n" {
-        return Ok(false);
-      }
-    }
+    while !end(&read_line(from)?) {}
+    to.write_all(b"\r\n")?;
+    return Ok(false);
   }
 
   if io::copy(&mut from.take(size), to)? < size {
     return Err(bad("the body ended early"));
   }
 
-  let end = read_line(from)?;
-  if end != b"\r\n" && end != b"\n" {
+  if !end(&read_line(from)?) {
     return Err(bad("a chunk longer than its size"));
   }
 
-  to.write_all(&end)?;
+  to.write_all(b"\r\n")?;
   Ok(true)
+}
+
+fn end(line: &[u8]) -> bool {
+  line == b"\r\n" || line == b"\n"
 }
 
 /// A chunk's size, hex digits only (from_str_radix takes a `+` too), before any extension.
 fn chunk_size(line: &[u8]) -> Option<u64> {
-  let x = std::str::from_utf8(line).ok()?.trim_end_matches(['\r', '\n']);
+  let x = std::str::from_utf8(line).ok()?;
+  let x = x.strip_suffix('\n')?;
+  let x = x.strip_suffix('\r').unwrap_or(x);
   let x = x.split(';').next()?.trim_end_matches([' ', '\t']);
   let hex = !x.is_empty() && x.len() <= 16 && x.bytes().all(|b| b.is_ascii_hexdigit());
   hex.then(|| u64::from_str_radix(x, 16).ok()).flatten()
@@ -300,6 +306,10 @@ mod tests {
       "GET / HTTP/1.1\r\nHost: x\r\n",
       "GET / HTTP/1.1\r\n folded\r\n\r\n",
       "GET / HTTP/1.1\r\nBad Name: x\r\n\r\n",
+      "GET / HTTP/1.1\r\nX: a\rb\r\n\r\n",
+      "GET /\r HTTP/1.1\r\n\r\n",
+      "GET / HTTP/1.1\r\nX\0: a\r\n\r\n",
+      "GET / HTTP/1.1\r\nX: a\x7f\r\n\r\n",
     ] {
       assert!(head(x).is_err(), "{x:?}");
     }
@@ -344,10 +354,10 @@ mod tests {
     let (body, rest) = framed("Content-Length: 5\r\n", &format!("hello{next}")).unwrap();
     assert_eq!((body.as_str(), rest.as_str()), ("hello", next));
 
-    let chunks = "5;x=y\r\nhello\r\n0\r\nT: v\r\n\r\n";
+    let chunks = "5;x=y\r\nhello\n0\r\nT: v\r\n\r\n";
     let (body, rest) =
       framed("Transfer-Encoding: chunked\r\n", &format!("{chunks}{next}")).unwrap();
-    assert_eq!((body.as_str(), rest.as_str()), (chunks, next));
+    assert_eq!((body.as_str(), rest.as_str()), ("5\r\nhello\r\n0\r\n\r\n", next));
 
     let (body, rest) = framed("", next).unwrap();
     assert_eq!((body.as_str(), rest.as_str()), ("", next));
@@ -366,6 +376,7 @@ mod tests {
       ("Transfer-Encoding: chunked\r\n", "zz\r\n"),
       ("Transfer-Encoding: chunked\r\n", "+5\r\nhello\r\n0\r\n\r\n"),
       ("Transfer-Encoding: chunked\r\n", " 5\r\nhello\r\n0\r\n\r\n"),
+      ("Transfer-Encoding: chunked\r\n", "5\rx\r\nhello\r\n0\r\n\r\n"),
       ("Transfer-Encoding: chunked\r\n", "5\r\nhel"),
       ("Content-Length: 5\r\n", "hel"),
     ] {

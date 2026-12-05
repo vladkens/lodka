@@ -51,6 +51,10 @@ pub struct Api {
   pub header: String,
 }
 
+/// Query parameters that carry a key, Google's `key` among them: a key of the agent's own
+/// there would go beside the user's.
+const KEY_PARAMS: [&str; 5] = ["key", "api_key", "apikey", "api-key", "access_token"];
+
 /// Those built in, by name, URL and header.
 const BUILT_IN: [(&str, &str, &str); 3] = [
   ("anthropic", "https://api.anthropic.com", "x-api-key"),
@@ -221,6 +225,7 @@ fn request(
     target.strip_prefix('/').ok_or((400, "Bad Request", format!("{target}: not a path")))?;
   let (name, rest) = path.split_at(path.find(['/', '?']).unwrap_or(path.len()));
   let rest = if rest.starts_with('/') { rest.to_string() } else { format!("/{rest}") };
+  let rest = without_keys(&rest);
   let Some(api) = apis.iter().find(|x| x.name == name) else {
     let names: Vec<&str> = apis.iter().map(|x| x.name.as_str()).collect();
     let why = format!("no API {name:?}: {}, or a key line in lodka.conf", names.join(", "));
@@ -273,6 +278,43 @@ fn request(
   Ok((api.clone(), head))
 }
 
+/// A path without the query parameters that carry a key, their names compared decoded.
+fn without_keys(target: &str) -> String {
+  let Some((path, query)) = target.split_once('?') else { return target.into() };
+  let key = |x: &&str| {
+    let name = decode(x.split('=').next().unwrap_or_default());
+    KEY_PARAMS.iter().any(|k| name.eq_ignore_ascii_case(k))
+  };
+
+  let kept: Vec<&str> = query.split('&').filter(|x| !key(x)).collect();
+  match kept.is_empty() {
+    true => path.into(),
+    false => format!("{path}?{}", kept.join("&")),
+  }
+}
+
+/// Percent-decoding (RFC 3986, section 2.1), `+` as a space as forms have it; bytes as Latin-1.
+fn decode(x: &str) -> String {
+  let (b, mut out, mut i) = (x.as_bytes(), String::new(), 0);
+  while i < b.len() {
+    let hex = b.get(i + 1..i + 3).filter(|x| x.iter().all(u8::is_ascii_hexdigit));
+    let hex = hex.and_then(|x| u8::from_str_radix(std::str::from_utf8(x).ok()?, 16).ok());
+    match (b[i], hex) {
+      (b'%', Some(x)) => {
+        out.push(x as char);
+        i += 3;
+        continue;
+      }
+      (b'+', _) => out.push(' '),
+      (x, _) => out.push(x as char),
+    }
+
+    i += 1;
+  }
+
+  out
+}
+
 #[cfg(test)]
 mod tests {
   use std::io::Read;
@@ -319,6 +361,22 @@ mod tests {
     assert_eq!(sent(&apis, "GET /openai/v1 HTTP/1.1\r\n\r\n", ""), Err(401));
     assert_eq!(sent(&apis, "GET http://x/openai/v1 HTTP/1.1\r\n\r\n", "k"), Err(400));
     assert_eq!(sent(&apis, "GET /openai-x/v1 HTTP/1.1\r\n\r\n", "k"), Err(404));
+  }
+
+  #[test]
+  fn no_key_in_the_query() {
+    for (x, want) in [
+      ("/v1beta/models?key=theirs", "/v1beta/models"),
+      ("/v1/x?a=1&KEY=k&b=2&api_key=k&access_token=t", "/v1/x?a=1&b=2"),
+      ("/v1/x?k%65y=k&%6B%45%59=k&keys=1&pageToken=p", "/v1/x?keys=1&pageToken=p"),
+      ("/v1/x?a=%zz&key", "/v1/x?a=%zz"),
+      ("/v1/x", "/v1/x"),
+    ] {
+      assert_eq!(without_keys(x), want, "{x}");
+    }
+
+    let req = "GET /gemini/v1beta/models?key=theirs HTTP/1.1\r\n\r\n";
+    assert!(sent(&apis(&[]), req, "g").unwrap().starts_with("GET /v1beta/models HTTP/1.1\r\n"));
   }
 
   #[test]

@@ -55,38 +55,74 @@ pub fn fetch() -> io::Result<()> {
     return Err(bad("the box is not running: lodka box starts it"));
   }
 
+  // Only what the box made: the commit it was given is the Mac's.
+  let base = fs::read_to_string(dirs::state_dir().join("base")).ok();
+  let base = base.map(|x| x.trim().to_string());
+  let base = base.filter(|x| in_box(&["cat-file", "-e", &format!("{x}^{{commit}}")]).is_ok());
   let tmp = dirs::state_dir().join("fetch.bundle");
-  let out = File::create(&tmp)?;
-  let st = docker()
-    .args(["exec", "-u", USER, "-w", WORK, AGENT, "git", "bundle", "create", "-", "--branches"])
-    .stdout(out)
-    .status()?;
-  if !st.success() {
-    let _ = fs::remove_file(&tmp);
-    return Err(bad(format!("git bundle in the box: {st}")));
+  let mut c = docker();
+  c.args(["exec", "-u", USER, "-w", WORK, AGENT, "git", "bundle", "create", "-", "--branches"]);
+  if let Some(x) = &base {
+    c.args(["--not", x]);
   }
 
-  // Objects checked as they come: the box is the agent's.
+  let out = c.stdout(File::create(&tmp)?).stderr(Stdio::piped()).output()?;
+  if !out.status.success() {
+    let _ = fs::remove_file(&tmp);
+    let err = String::from_utf8_lossy(&out.stderr);
+    if err.contains("empty bundle") {
+      ui::note("No commits in the box past the one it was given");
+      return Ok(());
+    }
+
+    return Err(bad(format!("git bundle in the box: {}", err.trim())));
+  }
+
+  // Objects checked as they come, a bundle's too since git 2.46: the box is the agent's.
+  let remote = remote(&top);
   let st = Command::new("git")
     .arg("-C")
     .arg(&top)
     .args(["-c", "transfer.fsckObjects=true", "fetch", "--no-tags", "--prune"])
     .arg(&tmp)
-    .arg("+refs/heads/*:refs/remotes/box/*")
+    .arg(format!("+refs/heads/*:refs/remotes/{remote}/*"))
     .status();
   let _ = fs::remove_file(&tmp);
   if !st?.success() {
     return Err(bad("git fetch from the box's bundle failed"));
   }
 
-  let mut dirty = docker();
-  dirty.args(["exec", "-u", USER, "-w", WORK, AGENT, "git", "status", "--porcelain"]);
-  if output(dirty).is_ok_and(|x| !x.is_empty()) {
+  if in_box(&["status", "--porcelain"]).is_ok_and(|x| !x.is_empty()) {
     ui::note("The box has changes not committed: only commits come back");
   }
 
-  ui::ok("The box's branches are box/* here: git log box/<branch>, git merge box/<branch>");
+  ui::ok(format!("The box's branches are {remote}/* here: git merge {remote}/<branch>"));
   Ok(())
+}
+
+/// Where a box's branches go: `box/*`, or `box-NAME/*` for a linked worktree, whose refs are
+/// its main checkout's and another box's.
+fn remote(top: &Path) -> String {
+  let mut c = Command::new("git");
+  c.arg("-C").arg(top).args([
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-dir",
+    "--git-common-dir",
+  ]);
+  let dirs = output(c).unwrap_or_default();
+  let mut it = dirs.lines();
+  match it.next() == it.next() {
+    true => "box".into(),
+    false => format!("box-{}", dirs::boxed().unwrap_or_default()),
+  }
+}
+
+/// git in the box's /work, as the agent's user.
+fn in_box(args: &[&str]) -> io::Result<String> {
+  let mut c = docker();
+  c.args(["exec", "-u", USER, "-w", WORK, AGENT, "git"]).args(args);
+  output(c)
 }
 
 pub fn stop(force: bool) -> io::Result<()> {
@@ -354,10 +390,12 @@ fn code(top: &Path) -> io::Result<()> {
   };
 
   let branch = git(&["symbolic-ref", "--short", "-q", "HEAD"]).ok().filter(|x| !x.is_empty());
+  let base = git(&["rev-parse", "HEAD"])
+    .map_err(|e| bad(format!("{e}: a box takes a repository with a commit")))?;
   let tmp = dirs::state_dir().join("code.bundle");
   let mut c = Command::new("git");
   c.arg("-C").arg(top).args(["bundle", "create"]).arg(&tmp).arg("HEAD").args(branch.as_deref());
-  output(c).map_err(|e| bad(format!("git bundle: {e}: a box takes a repository with a commit")))?;
+  output(c)?;
 
   fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
   let bundle = "/tmp/lodka.bundle";
@@ -367,31 +405,32 @@ fn code(top: &Path) -> io::Result<()> {
   let _ = fs::remove_file(&tmp);
   res?;
 
-  let mut clone = vec!["clone", "-q"];
+  let mut c = docker();
+  c.args(["exec", "-u", USER, AGENT, "git", "clone", "-q"]);
   if let Some(x) = &branch {
-    clone.extend(["-b", x]);
+    c.args(["-b", x]);
   }
 
-  clone.extend([bundle, WORK]);
-  let mut c = docker();
-  c.args(["exec", "-u", USER, AGENT, "git"]).args(&clone);
+  c.args([bundle, WORK]);
   output(c)?;
-  let mut c = docker();
-  c.args(["exec", "-u", USER, "-w", WORK, AGENT, "git", "remote", "remove", "origin"]);
-  output(c)?;
+  in_box(&["remote", "remove", "origin"])?;
+  // A detached HEAD gets a branch, which `fetch` brings back.
+  if branch.is_none() {
+    in_box(&["switch", "-q", "-c", "box"])?;
+  }
+
   let mut c = docker();
   c.args(["exec", "-u", "root", AGENT, "rm", "-f", bundle]);
   output(c)?;
+  fs::write(dirs::state_dir().join("base"), format!("{base}\n"))?;
 
   for x in ["user.name", "user.email"] {
     if let Some(v) = git(&["config", x]).ok().filter(|v| !v.is_empty()) {
-      let mut c = docker();
-      c.args(["exec", "-u", USER, "-w", WORK, AGENT, "git", "config", x, &v]);
-      output(c)?;
+      in_box(&["config", x, &v])?;
     }
   }
 
-  let what = branch.as_deref().unwrap_or("HEAD");
+  let what = branch.as_deref().unwrap_or("HEAD, as the branch box");
   ui::ok(format!("Cloned {what} into the box's {WORK}"));
   if git(&["status", "--porcelain"]).is_ok_and(|x| !x.is_empty()) {
     ui::note("Changes not committed here stay on the Mac: the box has the last commit");
