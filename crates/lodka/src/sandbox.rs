@@ -439,7 +439,7 @@ fn code(top: &Path) -> io::Result<()> {
   }
 
   if git(&["status", "--porcelain"]).is_ok_and(|x| !x.is_empty()) {
-    ui::note("Changes not committed here stay on the Mac: the box has the last commit");
+    ui::note("Changes not committed here stay on the Mac: the box gets only commits");
   }
 
   Ok(())
