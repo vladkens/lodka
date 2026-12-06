@@ -116,7 +116,8 @@ lodka box delete                     # the box, with all in it; NAME as for stop
 `lodka box key NAME` takes a key for `anthropic`, `openai` or `gemini` from stdin; the agent
 gets their base URL and key variables (`ANTHROPIC_BASE_URL`, `OPENAI_API_KEY`, ...) set for the
 gateway. The box has a Docker of its own, so the agent can run containers; nothing in it
-publishes a port on the Mac. More in lodka.conf:
+publishes a port on the Mac. Its connections leave from lodka itself, so a firewall that asks
+per app (LuLu, Little Snitch) asks about lodka. More in lodka.conf:
 
 ```conf
 # hosts a box reaches besides lodka's list: a name, *.domain, or * for any public host
