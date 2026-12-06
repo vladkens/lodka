@@ -10,7 +10,8 @@
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::bad;
 use crate::http::{self, Head};
@@ -120,7 +121,7 @@ impl Egress {
           Ok(x) if x == want => {}
           x => {
             let why = x.map_or_else(String::from, |x| format!("a TLS hello for {x}"));
-            eprintln!("lodka: egress: {want}: {why}, closed");
+            log(&format!("egress: {want}: {why}, closed"));
             return Ok(());
           }
         }
@@ -216,8 +217,51 @@ impl Egress {
 
 /// Refuses a request, which lodka's log keeps.
 fn deny(w: &mut impl Write, why: &str) -> io::Result<()> {
-  eprintln!("lodka: egress: {why}");
+  log(&format!("egress: {why}"));
   http::refuse(w, 403, "Forbidden", why)
+}
+
+/// The most lines a second the box's requests write to lodka.log, which a loop there would fill
+/// the Mac's disk with, and the most characters of the box's text a line keeps.
+const LOG_RATE: u32 = 20;
+const LOG_MAX: usize = 300;
+
+/// Writes a line about a box's request to lodka.log; past LOG_RATE a second, only how many
+/// lines it dropped.
+pub fn log(line: &str) {
+  static WINDOW: Mutex<(u64, u32)> = Mutex::new((0, 0));
+  let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |x| x.as_secs());
+  let mut w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+  if w.0 != now {
+    if w.1 > LOG_RATE {
+      eprintln!("lodka: {} lines more not logged", w.1 - LOG_RATE);
+    }
+
+    *w = (now, 0);
+  }
+
+  w.1 += 1;
+  if w.1 <= LOG_RATE {
+    eprintln!("lodka: {}", shown(line));
+  }
+}
+
+/// The box's text as a log line takes it: control characters escaped, cut at LOG_MAX.
+fn shown(line: &str) -> String {
+  let mut text = String::new();
+  for (i, c) in line.chars().enumerate() {
+    if i == LOG_MAX {
+      text.push_str("...");
+      break;
+    }
+
+    match c.is_control() {
+      true => text.extend(c.escape_default()),
+      false => text.push(c),
+    }
+  }
+
+  text
 }
 
 /// The client's first TLS records, as sent, to the end of its ClientHello, and the hello's
@@ -466,6 +510,13 @@ mod tests {
   use std::thread;
 
   use super::*;
+
+  #[test]
+  fn the_log_takes_the_box_s_text_tamed() {
+    assert_eq!(shown("a.com\r\nlodka: fake\x1b[2J"), "a.com\\r\\nlodka: fake\\u{1b}[2J");
+    let long = "x".repeat(LOG_MAX + 10);
+    assert_eq!(shown(&long), format!("{}...", "x".repeat(LOG_MAX)));
+  }
 
   #[test]
   fn names() {

@@ -163,12 +163,19 @@ pub fn delete(name: Option<&str>, force: bool) -> io::Result<()> {
   // Under the VM's lock and the disk's: a box starting now fails, or starts after, anew. The
   // pid file, which holds the lock, goes last.
   let lock = dirs::lock()?.ok_or_else(|| bad("box delete: the box started again"))?;
-  if dirs::disk_file().exists() {
-    let disk = OpenOptions::new().read(true).write(true).open(dirs::disk_file())?;
-    if !dirs::lock_disk(&disk)? {
-      return Err(bad("box delete: a VM uses the disk"));
-    }
+  let disk = match dirs::disk_file().exists() {
+    true => Some(OpenOptions::new().read(true).write(true).open(dirs::disk_file())?),
+    false => None,
+  };
 
+  if let Some(x) = &disk
+    && !dirs::lock_disk(x)?
+  {
+    return Err(bad("box delete: a VM uses the disk"));
+  }
+
+  // The data folder may be the state folder, with the pid file, when the XDG folders are one.
+  if data != state && data.exists() {
     fs::remove_dir_all(&data)?;
   }
 
@@ -450,7 +457,9 @@ fn code(top: &Path) -> io::Result<()> {
 fn clone(top: &Path, base: &str, branch: Option<&str>) -> io::Result<()> {
   let tmp = dirs::state_dir().join("code.bundle");
   let mut c = Command::new("git");
-  c.arg("-C").arg(top).args(["bundle", "create"]).arg(&tmp).arg("HEAD").args(branch);
+  // By its ref: a short name may be a file's or a tag's too.
+  let refs = branch.map(|x| format!("refs/heads/{x}"));
+  c.arg("-C").arg(top).args(["bundle", "create"]).arg(&tmp).arg("HEAD").args(refs);
   output(c)?;
 
   fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;

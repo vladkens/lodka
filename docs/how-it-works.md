@@ -29,7 +29,7 @@
   those run at oom_score_adj -500, as Docker's packages set it; udhcpc and sshd's listener at
   -1000; PID 1 it never kills.
 - A box (`lodka box`) is a second `lodka _vm` for one git repository, with its own disk and
-  dockerd, and no network card, shares or ports. `lodka-guest` puts 10.0.2.2 on the loopback,
+  dockerd, and no network card, shares, Rosetta or ports. `lodka-guest` puts 10.0.2.2 on the loopback,
   which containers on Docker's bridge reach too, and joins TCP on ports 3128 and 3129 there to
   lodka on the Mac over vsock. On 3128 is an HTTP proxy, which takes names on its list only:
   `CONNECT` to port 443, whose TLS hello must ask for the same name, never encrypted, unless

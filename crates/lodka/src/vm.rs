@@ -68,10 +68,11 @@ pub fn serve() -> io::Result<()> {
     None => Settings::load()?,
   };
 
-  // A box's sizes are the defaults, whatever lodka.conf sets for lodka's VM; no Mac folders.
+  // A box's sizes are the defaults, whatever lodka.conf sets for lodka's VM; no Mac folders,
+  // and no Rosetta, whose files come over virtio-fs: no file server faces the agent.
   let boxed = dirs::boxed().is_some();
   let s = match boxed {
-    true => Settings { shares: vec![], rosetta: s.rosetta, ..Settings::default() },
+    true => Settings { shares: vec![], rosetta: false, ..Settings::default() },
     false => s,
   };
 
