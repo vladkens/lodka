@@ -161,7 +161,7 @@ pub fn serve(apis: &[Api], keys: &Path, s: UnixStream) -> io::Result<()> {
   let (api, head) = match request(apis, head, |x| key(keys, x)) {
     Ok(x) => x,
     Err((status, reason, why)) => {
-      egress::log(&format!("gateway: {why}"));
+      egress::log("gateway", &why);
       return http::refuse(&mut w, status, reason, &why);
     }
   };
@@ -175,7 +175,7 @@ pub fn serve(apis: &[Api], keys: &Path, s: UnixStream) -> io::Result<()> {
   let tls = match Tls::connect(&api.host, api.port) {
     Ok(x) => x,
     Err(e) => {
-      egress::log(&format!("gateway: {}: {e}", api.name));
+      egress::log("gateway", &format!("{}: {e}", api.name));
       return http::refuse(&mut w, 502, "Bad Gateway", &format!("{}: {e}", api.name));
     }
   };
@@ -191,7 +191,7 @@ pub fn serve(apis: &[Api], keys: &Path, s: UnixStream) -> io::Result<()> {
 
   let mut down = BufReader::with_capacity(64 * 1024, &tls);
   let status = http::response(&mut down, &mut w)?;
-  egress::log(&format!("gateway: {} {line} {status}", api.name));
+  egress::log("gateway", &format!("{} {line} {status}", api.name));
   if status != 101 {
     return Ok(());
   }

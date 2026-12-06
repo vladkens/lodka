@@ -34,7 +34,7 @@ use lodka_vmm::rosetta;
 use lodka_vmm::vsock::{self, Connector, Listener, Vsock};
 
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir};
-use crate::egress::Egress;
+use crate::egress::{self, Egress};
 use crate::ports::{ACCEPT_AGAIN, Dial, Ports};
 use crate::{bad, gateway, http, share};
 
@@ -429,14 +429,14 @@ fn served(name: &'static str, serve: fn(UnixStream) -> io::Result<()>) -> Listen
     let (a, b) = vsock::pair()?;
     if open.fetch_add(1, Ordering::Relaxed) >= BOX_CONNS {
       open.fetch_sub(1, Ordering::Relaxed);
-      eprintln!("lodka: {name}: {BOX_CONNS} connections open, one more closed");
+      egress::log(name, &format!("{BOX_CONNS} connections open, one more closed"));
       return Ok(b);
     }
 
     let done = open.clone();
     let run = move || {
       if let Err(e) = serve(a) {
-        eprintln!("lodka: {name}: {e}");
+        egress::log(name, &e.to_string());
       }
 
       done.fetch_sub(1, Ordering::Relaxed);

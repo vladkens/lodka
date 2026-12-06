@@ -121,7 +121,7 @@ impl Egress {
           Ok(x) if x == want => {}
           x => {
             let why = x.map_or_else(String::from, |x| format!("a TLS hello for {x}"));
-            log(&format!("egress: {want}: {why}, closed"));
+            log("egress", &format!("{want}: {why}, closed"));
             return Ok(());
           }
         }
@@ -217,7 +217,7 @@ impl Egress {
 
 /// Refuses a request, which lodka's log keeps.
 fn deny(w: &mut impl Write, why: &str) -> io::Result<()> {
-  log(&format!("egress: {why}"));
+  log("egress", why);
   http::refuse(w, 403, "Forbidden", why)
 }
 
@@ -226,23 +226,32 @@ fn deny(w: &mut impl Write, why: &str) -> io::Result<()> {
 const LOG_RATE: u32 = 20;
 const LOG_MAX: usize = 300;
 
-/// Writes a line about a box's request to lodka.log; past LOG_RATE a second, only how many
-/// lines it dropped.
-pub fn log(line: &str) {
-  static WINDOW: Mutex<(u64, u32)> = Mutex::new((0, 0));
+/// Writes `lodka: WHAT: LINE` about a box's request to lodka.log. Past LOG_RATE lines a second
+/// for WHAT, a line says the rest is dropped, and the next second's first how many were.
+pub fn log(what: &'static str, line: &str) {
+  static WINDOWS: Mutex<Vec<(&str, u64, u32)>> = Mutex::new(Vec::new());
   let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |x| x.as_secs());
-  let mut w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
-  if w.0 != now {
-    if w.1 > LOG_RATE {
-      eprintln!("lodka: {} lines more not logged", w.1 - LOG_RATE);
-    }
-
-    *w = (now, 0);
+  let mut all = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+  if !all.iter().any(|x| x.0 == what) {
+    all.push((what, now, 0));
   }
 
-  w.1 += 1;
-  if w.1 <= LOG_RATE {
-    eprintln!("lodka: {}", shown(line));
+  let Some(w) = all.iter_mut().find(|x| x.0 == what) else { return };
+  if w.1 != now {
+    if w.2 > LOG_RATE {
+      eprintln!("lodka: {what}: {} lines more not logged", w.2 - LOG_RATE);
+    }
+
+    (w.1, w.2) = (now, 0);
+  }
+
+  w.2 += 1;
+  match w.2 {
+    n if n <= LOG_RATE => eprintln!("lodka: {what}: {}", shown(line)),
+    n if n == LOG_RATE + 1 => {
+      eprintln!("lodka: {what}: over {LOG_RATE} lines a second, the rest not logged");
+    }
+    _ => {}
   }
 }
 
