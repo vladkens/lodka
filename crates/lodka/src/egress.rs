@@ -66,6 +66,7 @@ pub const DEFAULT: &[&str] = &[
   "archive.ubuntu.com",
   "security.ubuntu.com",
   "dl-cdn.alpinelinux.org",
+  "cdn.alpinelinux.org", // from Alpine 3.25
 ];
 
 /// The proxy for one connection: the hosts it lets out.
