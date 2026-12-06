@@ -420,7 +420,9 @@ fn code(top: &Path) -> io::Result<()> {
     output(c)
   };
 
-  let branch = git(&["symbolic-ref", "--short", "-q", "HEAD"]).ok().filter(|x| !x.is_empty());
+  // Not --short, which says heads/NAME when a tag is NAME too.
+  let head = git(&["symbolic-ref", "-q", "HEAD"]).ok();
+  let branch = head.as_deref().and_then(|x| x.strip_prefix("refs/heads/")).map(String::from);
   // A repository with no commit yet gets an empty one, on its branch.
   let base = git(&["rev-parse", "--verify", "-q", "HEAD"]).ok().filter(|x| !x.is_empty());
   match &base {
