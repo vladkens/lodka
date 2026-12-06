@@ -2,7 +2,8 @@
 //! The process that runs the VM (`lodka _vm`, started by `lodka start`): makes the disk, the SSH
 //! key and the network on first use, boots the guest, serves Docker's socket and the control
 //! channel, forwards the guest's ports to the Mac's localhost, and powers the guest off cleanly
-//! on SIGTERM. Tells the guest at boot the Mac's time zone and where its Docker socket is.
+//! on SIGTERM. Tells the guest at boot the Mac's time zone and where its Docker socket is. A box
+//! has no network card, shares and ports: lodka's proxy and key gateway are its way out.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -20,7 +21,8 @@ use std::time::{Duration, Instant};
 use std::{env, thread};
 
 use lodka_proto::{
-  CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_PORT, POWEROFF_WAIT, ROSETTA_ARG, ROSETTA_TAG,
+  BOX_ARG, CONTROL_PORT, Ctl, DOCKER_PORT, EGRESS_PORT, FORWARD_PORT, GATEWAY_PORT, POWEROFF_WAIT,
+  ROSETTA_ARG, ROSETTA_TAG,
 };
 use lodka_vmm::balloon::Balloon;
 use lodka_vmm::blk::Blk;
@@ -32,8 +34,9 @@ use lodka_vmm::rosetta;
 use lodka_vmm::vsock::{self, Connector, Listener, Vsock};
 
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir};
+use crate::egress::{self, Egress};
 use crate::ports::{ACCEPT_AGAIN, Dial, Ports};
-use crate::{bad, share};
+use crate::{bad, gateway, http, share};
 
 /// How often the guest's clock is set from the Mac's; it stands still while the Mac sleeps.
 const TIME_EVERY: Duration = Duration::from_secs(30);
@@ -41,6 +44,9 @@ const TIME_EVERY: Duration = Duration::from_secs(30);
 const SEND_WAIT: Duration = Duration::from_secs(1);
 /// The VM's lock, which a rebooted VM leaves open for the next one in its process.
 const LOCK_FD_VAR: &str = "LODKA_LOCK_FD";
+/// The most connections a box's proxy, or its gateway, serves at once: a browser opens 6 a
+/// host, a package manager 16 to 50.
+const BOX_CONNS: u64 = 512;
 /// The longest kernel command line: arm64's COMMAND_LINE_SIZE, less its NUL. The kernel cuts
 /// a longer one short.
 const CMDLINE_MAX: usize = 2047;
@@ -60,6 +66,14 @@ pub fn serve() -> io::Result<()> {
   let s = match &conf {
     Some(x) => Settings::parse(x)?,
     None => Settings::load()?,
+  };
+
+  // A box's sizes are the defaults, whatever lodka.conf sets for lodka's VM; no Mac folders,
+  // and no Rosetta, whose files come over virtio-fs: no file server faces the agent.
+  let boxed = dirs::boxed().is_some();
+  let s = match boxed {
+    true => Settings { shares: vec![], rosetta: false, ..Settings::default() },
+    false => s,
   };
 
   let guest = dirs::guest_dir()?;
@@ -87,6 +101,10 @@ pub fn serve() -> io::Result<()> {
     cmdline += " lodka.blank";
   }
 
+  if boxed {
+    cmdline += &format!(" {BOX_ARG}");
+  }
+
   let home = share::home()?;
   let shares = share::devices(&s.shares, &home)?;
   fs::write(dirs::shares_file(), share::describe(&s.shares, &home).join("\n") + "\n")?;
@@ -110,6 +128,7 @@ pub fn serve() -> io::Result<()> {
   // Last: the one word the shares may leave no room for.
   let sock = dirs::docker_sock();
   let sock = match sock.to_str().map(lodka_proto::sock_arg) {
+    _ if boxed => None,
     _ if holds_a_share(&shares, &sock) => {
       eprintln!("lodka: {}: not in the VM, its folder is shared", sock.display());
       None
@@ -133,9 +152,15 @@ pub fn serve() -> io::Result<()> {
     console: console.clone(),
   };
   let mut m = Machine::new(cfg)?;
-  let net = Net::start()?;
-  let mac = net.mac.map(|x| format!("{x:02x}")).join(":");
-  eprintln!("lodka: {} cpus, {} GiB memory, mac {mac}, mtu {}", s.cpus, s.memory, net.mtu);
+  let net = if boxed { None } else { Some(Net::start()?) };
+  let sizes = format!("lodka: {} cpus, {} GiB memory", s.cpus, s.memory);
+  match &net {
+    Some(x) => {
+      let mac = x.mac.map(|x| format!("{x:02x}")).join(":");
+      eprintln!("{sizes}, mac {mac}, mtu {}", x.mtu);
+    }
+    None => eprintln!("{sizes}, a box: {}", dirs::boxed().unwrap_or_default()),
+  }
 
   let ctl = Arc::new(Control {
     cur: Mutex::default(),
@@ -155,6 +180,24 @@ pub fn serve() -> io::Result<()> {
     }),
   );
 
+  // A box's way out: lodka.conf read for each connection, so a line added counts at once.
+  if boxed {
+    listeners.insert(
+      EGRESS_PORT,
+      served("egress", |s| match Settings::load() {
+        Ok(x) => Egress::new(&x.allow).serve(s),
+        Err(e) => http::refuse(&mut &s, 500, "Internal Server Error", &e.to_string()),
+      }),
+    );
+    listeners.insert(
+      GATEWAY_PORT,
+      served("gateway", |s| match Settings::load() {
+        Ok(x) => gateway::serve(&gateway::apis(&x.keys), &dirs::keys_dir(), s),
+        Err(e) => http::refuse(&mut &s, 500, "Internal Server Error", &e.to_string()),
+      }),
+    );
+  }
+
   let vsock = Vsock::new(listeners)?;
   let conn = vsock.connector();
   // In this order the guest names them: hvc0, then /dev/vda (root) and /dev/vdb (data).
@@ -162,7 +205,10 @@ pub fn serve() -> io::Result<()> {
   m.add(Box::new(Rng::new()?));
   m.add(Box::new(Blk::new(File::open(guest.join("rootfs.img"))?, true, "lodka-root", 1)?));
   m.add(Box::new(Blk::new(disk, false, "lodka-data", queues)?));
-  m.add(Box::new(net));
+  if let Some(x) = net {
+    m.add(Box::new(x));
+  }
+
   m.add(Box::new(vsock));
   // The Mac folders shared, each at its own path, so `docker run -v "$PWD:/app"` works from them.
   for (i, x) in shares.iter().enumerate() {
@@ -177,7 +223,11 @@ pub fn serve() -> io::Result<()> {
   // What the guest frees goes back to the Mac.
   m.add(Box::new(Balloon::new()?));
 
-  *ctl.ports.lock().unwrap() = Some(Ports::new(dial(conn.clone())));
+  // A box's ports stay in it: dockerd is told they bind, and nothing listens on the Mac.
+  if !boxed {
+    *ctl.ports.lock().unwrap() = Some(Ports::new(dial(conn.clone())));
+  }
+
   docker(conn)?;
   let c = ctl.clone();
   thread::Builder::new().name("time".into()).spawn(move || {
@@ -369,6 +419,36 @@ fn docker(conn: Connector) -> io::Result<()> {
   })?;
 
   Ok(())
+}
+
+/// A listener whose connections are served each on a thread of its own, BOX_CONNS at most: the
+/// vsock device's thread calls it, which must not wait. One past them is closed at once.
+fn served(name: &'static str, serve: fn(UnixStream) -> io::Result<()>) -> Listener {
+  let open = Arc::new(AtomicU64::new(0));
+  Box::new(move || {
+    let (a, b) = vsock::pair()?;
+    if open.fetch_add(1, Ordering::Relaxed) >= BOX_CONNS {
+      open.fetch_sub(1, Ordering::Relaxed);
+      egress::log(name, &format!("{BOX_CONNS} connections open, one more closed"));
+      return Ok(b);
+    }
+
+    let done = open.clone();
+    let run = move || {
+      if let Err(e) = serve(a) {
+        egress::log(name, &e.to_string());
+      }
+
+      done.fetch_sub(1, Ordering::Relaxed);
+    };
+
+    if let Err(e) = thread::Builder::new().name(name.into()).spawn(run) {
+      open.fetch_sub(1, Ordering::Relaxed);
+      return Err(e);
+    }
+
+    Ok(b)
+  })
 }
 
 /// Each connection to a forwarded port: a vsock stream to the guest that starts with the Mac's

@@ -14,6 +14,21 @@ pub const DOCKER_PORT: u32 = 1025;
 /// came to as a line, `127.0.0.1:8080` or `[::1]:8080`; the guest joins it to that port on its
 /// loopback of the same family, else the other one's.
 pub const FORWARD_PORT: u32 = 1026;
+/// A box's guest dials this for each connection to its HTTP proxy, lodka's on the Mac, which
+/// lets out only the hosts lodka.conf allows.
+pub const EGRESS_PORT: u32 = 1027;
+/// A box's guest dials this for each connection to its key gateway, lodka's on the Mac, which
+/// adds the user's key to a request for a model's API.
+pub const GATEWAY_PORT: u32 = 1028;
+
+/// The kernel command line's word for a box, a VM with no network card for an agent: its guest
+/// reaches the Mac only over vsock, through the proxy and the gateway.
+pub const BOX_ARG: &str = "lodka.box";
+/// Where a box's guest takes connections for the proxy and the gateway: on its loopback, and on
+/// BOX_ADDR, an address on the loopback that containers reach through their bridge.
+pub const PROXY_PORT: u16 = 3128;
+pub const KEYS_PORT: u16 = 3129;
+pub const BOX_ADDR: &str = "10.0.2.2";
 
 /// How long the guest gives dockerd to stop the containers as it powers off: systemd's default
 /// stop timeout, which Docker's unit keeps. dockerd stops them all at once, each within its own

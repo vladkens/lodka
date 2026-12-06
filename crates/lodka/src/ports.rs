@@ -224,7 +224,7 @@ fn serve(rx: Receiver<TcpStream>, addr: SocketAddr, dial: &Dial) {
 }
 
 /// Copies between the two connections both ways until both are done.
-fn relay(a: TcpStream, b: UnixStream) -> io::Result<()> {
+pub(crate) fn relay(a: TcpStream, b: UnixStream) -> io::Result<()> {
   let _ = a.set_nodelay(true);
   let _ = b.set_read_timeout(Some(RECHECK));
   let (a2, b2) = (a.try_clone()?, b.try_clone()?);
@@ -237,6 +237,36 @@ fn relay(a: TcpStream, b: UnixStream) -> io::Result<()> {
   let _ = a2.shutdown(Shutdown::Write);
   let _ = one.join();
   Ok(())
+}
+
+/// A Unix stream read as `relay` reads it, looking again every RECHECK; a read that gets nothing
+/// for `wait` fails with TimedOut.
+pub(crate) struct Patient {
+  pub s: UnixStream,
+  pub wait: Option<Duration>,
+}
+
+impl Patient {
+  pub fn new(s: UnixStream, wait: Option<Duration>) -> io::Result<Patient> {
+    s.set_read_timeout(Some(RECHECK))?;
+    Ok(Patient { s, wait })
+  }
+}
+
+impl Read for Patient {
+  fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    let t0 = std::time::Instant::now();
+    loop {
+      match self.s.read(buf) {
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+          if self.wait.is_some_and(|x| t0.elapsed() > x) {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+          }
+        }
+        x => return x,
+      }
+    }
+  }
 }
 
 /// io::copy with a buffer of 256 KiB, not 8: a fast stream moves in fewer calls.
