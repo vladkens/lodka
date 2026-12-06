@@ -71,7 +71,7 @@ pub fn fetch() -> io::Result<()> {
     let _ = fs::remove_file(&tmp);
     let err = String::from_utf8_lossy(&out.stderr);
     if err.contains("empty bundle") {
-      ui::note("No commits in the box past the one it was given");
+      ui::note("No new commits in the box");
       return Ok(());
     }
 
@@ -219,7 +219,8 @@ pub fn key(name: &str) -> io::Result<()> {
   let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
   f.write_all(format!("{key}\n").as_bytes())?;
   fs::rename(&tmp, &path)?;
-  ui::ok(format!("Saved the key for {name}: a box's requests to it get it now"));
+  let n = key.len();
+  ui::ok(format!("Saved the key for {name}, {n} characters: a box's requests to it get it now"));
   if name == "anthropic" && !key.starts_with("sk-ant-") {
     ui::warn("not an Anthropic key: an API key or claude setup-token's token starts sk-ant-");
   }
@@ -233,7 +234,7 @@ fn enter() -> io::Result<PathBuf> {
     Command::new("git").args(["rev-parse", "--show-toplevel"]).stderr(Stdio::null()).output();
   let out = out.map_err(|e| bad(format!("git: {e}")))?;
   if !out.status.success() {
-    return Err(bad("lodka box runs in a git repository"));
+    return Err(bad("lodka box runs in a git repository, which the box gets a clone of: git init"));
   }
 
   let top = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim_end_matches('\n'));
@@ -413,11 +414,43 @@ fn code(top: &Path) -> io::Result<()> {
   };
 
   let branch = git(&["symbolic-ref", "--short", "-q", "HEAD"]).ok().filter(|x| !x.is_empty());
-  let base = git(&["rev-parse", "HEAD"])
-    .map_err(|e| bad(format!("{e}: a box takes a repository with a commit")))?;
+  // A repository with no commit yet gets an empty one, on its branch.
+  let base = git(&["rev-parse", "--verify", "-q", "HEAD"]).ok().filter(|x| !x.is_empty());
+  match &base {
+    Some(x) => clone(top, x, branch.as_deref())?,
+    None => {
+      in_box(&["init", "-q", "-b", branch.as_deref().unwrap_or("main")])?;
+    }
+  }
+
+  for x in ["user.name", "user.email"] {
+    if let Some(v) = git(&["config", x]).ok().filter(|v| !v.is_empty()) {
+      in_box(&["config", x, &v])?;
+    }
+  }
+
+  match (&base, branch.as_deref()) {
+    (Some(_), Some(x)) => ui::ok(format!("Cloned {x} into the box's {WORK}")),
+    (Some(_), None) => ui::ok(format!("Cloned HEAD into the box's {WORK} as the branch box")),
+    (None, x) => ui::ok(format!(
+      "Made an empty repository in the box's {WORK}, on {}: this one has no commit yet",
+      x.unwrap_or("main")
+    )),
+  }
+
+  if git(&["status", "--porcelain"]).is_ok_and(|x| !x.is_empty()) {
+    ui::note("Changes not committed here stay on the Mac: the box has the last commit");
+  }
+
+  Ok(())
+}
+
+/// Clones the commit `base` into /work, from a bundle with the branch, and keeps it as the one
+/// `fetch` starts from.
+fn clone(top: &Path, base: &str, branch: Option<&str>) -> io::Result<()> {
   let tmp = dirs::state_dir().join("code.bundle");
   let mut c = Command::new("git");
-  c.arg("-C").arg(top).args(["bundle", "create"]).arg(&tmp).arg("HEAD").args(branch.as_deref());
+  c.arg("-C").arg(top).args(["bundle", "create"]).arg(&tmp).arg("HEAD").args(branch);
   output(c)?;
 
   fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
@@ -430,7 +463,7 @@ fn code(top: &Path) -> io::Result<()> {
 
   let mut c = docker();
   c.args(["exec", "-u", USER, AGENT, "git", "clone", "-q"]);
-  if let Some(x) = &branch {
+  if let Some(x) = branch {
     c.args(["-b", x]);
   }
 
@@ -445,21 +478,7 @@ fn code(top: &Path) -> io::Result<()> {
   let mut c = docker();
   c.args(["exec", "-u", "root", AGENT, "rm", "-f", bundle]);
   output(c)?;
-  fs::write(dirs::state_dir().join("base"), format!("{base}\n"))?;
-
-  for x in ["user.name", "user.email"] {
-    if let Some(v) = git(&["config", x]).ok().filter(|v| !v.is_empty()) {
-      in_box(&["config", x, &v])?;
-    }
-  }
-
-  let what = branch.as_deref().unwrap_or("HEAD, as the branch box");
-  ui::ok(format!("Cloned {what} into the box's {WORK}"));
-  if git(&["status", "--porcelain"]).is_ok_and(|x| !x.is_empty()) {
-    ui::note("Changes not committed here stay on the Mac: the box has the last commit");
-  }
-
-  Ok(())
+  fs::write(dirs::state_dir().join("base"), format!("{base}\n"))
 }
 
 /// Runs the command in the container, in /work, with the gateway's addresses and stand-ins for
@@ -522,7 +541,7 @@ fn key_env(apis: &[gateway::Api], key: impl Fn(&str) -> Option<String>) -> Vec<(
 
 // MARK: Terminal
 
-/// A line typed with the terminal's echo off.
+/// Reads a key on the terminal, a `*` shown for each character, so a paste shows its length.
 fn ask_hidden(prompt: &str) -> io::Result<String> {
   eprint!("{prompt}");
   let fd = io::stdin().as_raw_fd();
@@ -533,16 +552,50 @@ fn ask_hidden(prompt: &str) -> io::Result<String> {
     return Err(io::Error::last_os_error());
   }
 
-  let mut quiet = old;
-  quiet.c_lflag &= !libc::ECHO;
-  quiet.c_lflag |= libc::ECHONL;
+  // Byte by byte, nothing echoed; Ctrl-C a byte too, so the settings always come back.
+  let mut raw = old;
+  raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG);
+  raw.c_cc[libc::VMIN] = 1;
+  raw.c_cc[libc::VTIME] = 0;
   // SAFETY: as above.
-  unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) };
-  let mut line = String::new();
-  let res = io::stdin().lock().read_line(&mut line);
+  unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) };
+  let res = masked(&mut io::stdin().lock(), &mut io::stderr());
   // SAFETY: as above.
   unsafe { libc::tcsetattr(fd, libc::TCSANOW, &old) };
-  res.map(|_| line)
+  eprintln!();
+  res
+}
+
+/// A line typed or pasted, a `*` written for each character; Backspace takes one back, and
+/// escape sequences (arrows, a bracketed paste's marks) are dropped.
+fn masked(r: &mut impl BufRead, out: &mut impl Write) -> io::Result<String> {
+  let mut key = String::new();
+  let mut bytes = r.bytes();
+  while let Some(x) = bytes.next() {
+    match x? {
+      b'\r' | b'\n' | 4 => break, // Enter, Ctrl-D
+      3 => return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")), // Ctrl-C
+      0x7f | 8 if key.pop().is_some() => out.write_all(b"\x08 \x08")?,
+      0x1b => {
+        if let Some(Ok(b'[')) = bytes.next() {
+          for x in bytes.by_ref() {
+            if (0x40..=0x7e).contains(&x?) {
+              break;
+            }
+          }
+        }
+      }
+      x @ 0x20..0x7f => {
+        key.push(x as char);
+        out.write_all(b"*")?;
+      }
+      _ => {}
+    }
+
+    out.flush()?;
+  }
+
+  Ok(key)
 }
 
 fn read_all() -> io::Result<String> {
@@ -554,6 +607,19 @@ fn read_all() -> io::Result<String> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_key_typed_shows_stars() {
+    let mut out = Vec::new();
+    let key = masked(&mut &b"ab\x7fc\x1b[200~d\x1b[201~\rnext"[..], &mut out).unwrap();
+    assert_eq!(key, "acd");
+    assert_eq!(out, b"**\x08 \x08**");
+
+    let mut out = Vec::new();
+    assert_eq!(masked(&mut &b"\x7fx"[..], &mut out).unwrap(), "x");
+    assert_eq!(out, b"*");
+    assert!(masked(&mut &b"ab\x03"[..], &mut Vec::new()).is_err());
+  }
 
   #[test]
   fn a_box_by_its_repository() {
