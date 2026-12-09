@@ -8,7 +8,8 @@
   volume that can't turn an inode into a path (exFAT, FAT) by the path the guest found it at.
 - Memory: guest RAM in 2 MiB pieces, then 64 KiB once given back; the guest reports the memory it
   frees (free page reporting), and the VMM gives whole pieces back to macOS at once. Idle, the
-  guest trims its page cache.
+  guest trims its page cache down to 128 MiB. Its kernel reserves little at boot (a 1 MiB bounce
+  buffer, the linear map in 2 MiB blocks), and gives huge pages only to programs that ask.
 - The network: a vmnet shared network, so macOS does NAT, DHCP and DNS. Packets go between vmnet
   and guest memory with no copy. The guest's MTU is that of the Mac's route at the VM's start: a
   VPN turned on later with a smaller MTU takes a `lodka stop` and `lodka start`. The guest's MAC
