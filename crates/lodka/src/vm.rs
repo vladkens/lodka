@@ -68,12 +68,14 @@ pub fn serve() -> io::Result<()> {
   dirs::clear_state(!first);
   mkdir(&dirs::data_dir())?;
 
-  // lodka.conf as `lodka start` made it, which a wake keeps; a reboot's VM loads it.
-  let conf = env::var(dirs::SETTINGS_VAR).ok();
-  let s = match &conf {
-    Some(x) => Settings::parse(x)?,
-    None => Settings::load()?,
+  // lodka.conf as `lodka start` made it; a reboot's VM loads it. A wake gets what the VM had.
+  let given = env::var(dirs::SETTINGS_VAR).ok();
+  let conf = match &given {
+    Some(x) => x.clone(),
+    None => dirs::conf()?,
   };
+
+  let s = Settings::parse(&conf)?;
 
   let guest = dirs::guest_dir()?;
   let (disk, blank) = disk(&s, kept.disk.take())?;
@@ -81,7 +83,7 @@ pub fn serve() -> io::Result<()> {
   // Saved by the VM that got both locks: past the disk's, so a `lodka delete` holding it has
   // dropped its sizes before these go in, and the file says what this VM runs with. Once, at
   // the start: the file may have changed by hand since.
-  if let Some(x) = conf.filter(|_| first) {
+  if let Some(x) = given.filter(|_| first) {
     dirs::save_conf(&x)?;
   }
 
@@ -235,7 +237,7 @@ pub fn serve() -> io::Result<()> {
   match stop {
     Stop::Poweroff if ctl.gate.sleeps() => {
       eprintln!("lodka: asleep");
-      return Err(kept.exec(Next::Sleep));
+      return Err(kept.exec(Next::Sleep(&conf)));
     }
     Stop::Poweroff => eprintln!("lodka: powered off"),
     Stop::Reboot => {
@@ -384,18 +386,21 @@ fn rosetta(on: bool, queues: usize) -> (Option<Fs>, String) {
 /// all along, so no `stop` or `delete` gets in between; the data disk, whose flock keeps a VM of
 /// other folders off it; and Docker's socket, with the connections waiting on it.
 struct Kept {
-  lock: File,
   disk: Option<File>,
   docker: Option<UnixListener>,
+  /// Last, as the fields drop in order: `lodka stop` returns once the lock is free, and a
+  /// `start` or `delete` after it takes the disk.
+  lock: File,
 }
 
 /// What the next `lodka _vm` in the process does.
 #[derive(Debug, PartialEq)]
-enum Next {
+enum Next<'a> {
   /// Boots the VM again, with lodka.conf as it is now.
   Reboot,
-  Sleep,
-  /// Boots the VM again, with the settings it started with.
+  /// Sleeps, then wakes with this lodka.conf's text: the one the VM ran with.
+  Sleep(&'a str),
+  /// Boots the VM again, with the settings it slept with.
   Wake,
 }
 
@@ -448,7 +453,7 @@ impl Kept {
     c.arg("_vm").env(KEPT_VAR, fds.join(","));
     match next {
       Next::Reboot => c.env_remove(dirs::SETTINGS_VAR).env_remove(ASLEEP_VAR),
-      Next::Sleep => c.env(ASLEEP_VAR, "1"),
+      Next::Sleep(conf) => c.env(ASLEEP_VAR, "1").env(dirs::SETTINGS_VAR, conf),
       Next::Wake => c.env_remove(ASLEEP_VAR),
     };
 
@@ -565,7 +570,7 @@ struct Gate {
 struct GateState {
   /// dockerd answers in the guest, or didn't in DOCKER_WAIT.
   docker: bool,
-  /// When the guest was asked to sleep, until it says it's busy.
+  /// When the guest was asked to sleep, until it says it's busy or connects again.
   sleeping: Option<Instant>,
   /// The guest said it powers off to sleep, or was stopped for not doing so.
   going: bool,
@@ -757,6 +762,9 @@ impl Control {
 
     cur.id = id;
     drop(cur);
+    // A `sleep` asked on the connection before may not have reached the guest, which now says
+    // whether it idles again.
+    self.gate.change(|st| st.sleeping = st.sleeping.filter(|_| st.going));
 
     self.send(&Ctl::now());
     self.send(&Ctl::Key(self.key.clone()));
