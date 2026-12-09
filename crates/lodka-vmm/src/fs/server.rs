@@ -9,13 +9,14 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use std::{io, thread};
 
 use super::Ioctls;
 use super::abi::{self, Pod};
@@ -76,6 +77,8 @@ const MAX_COPY: u64 = 64 << 20;
 const MAX_XATTR: usize = 64 * 1024;
 /// Directories whose descriptors are kept for lookups in them.
 const DIRS: usize = 256;
+/// Files released and not yet closed: past this many, the next is closed at once.
+const CLOSING: usize = 4096;
 /// Listings the guest is reading at once, each with a descriptor: past this, the oldest goes.
 const LISTS: usize = 64;
 /// Nodes the guest may hold at once, some 150 bytes each: a guest kernel keeps far fewer inodes,
@@ -1030,7 +1033,12 @@ impl Server {
       }
       abi::RELEASE | abi::RELEASEDIR => {
         let x: abi::ReleaseIn = arg(r.args, 0)?;
-        self.handles.lock().unwrap().remove(&x.fh);
+        let h = self.handles.lock().unwrap().remove(&x.fh);
+        match x.flags & 3 {
+          0 => drop(h), // O_RDONLY
+          _ => close_later(h),
+        }
+
         Ok(Out::Bytes(Vec::new()))
       }
       abi::FSYNC | abi::FSYNCDIR => {
@@ -2660,6 +2668,25 @@ impl Server {
 }
 
 // MARK: Helpers
+
+/// Closes a file the guest wrote on a thread of its own, its RELEASE answered at once: the guest's
+/// close() waits, and macOS takes 12 µs to close a file just written, 1 µs to hand it over (M2).
+/// One only read closes in place: handed over, its open and close took 3 µs more.
+fn close_later(h: Option<Arc<Handle>>) {
+  static CLOSER: OnceLock<Option<SyncSender<Arc<Handle>>>> = OnceLock::new();
+  let Some(h) = h else { return };
+  let tx = CLOSER.get_or_init(|| {
+    let (tx, rx) = mpsc::sync_channel::<Arc<Handle>>(CLOSING);
+    let t =
+      thread::Builder::new().name("fs-close".into()).spawn(move || rx.into_iter().for_each(drop));
+    t.ok().map(|_| tx)
+  });
+
+  // Full, or no thread: closed here.
+  if let Some(tx) = tx {
+    let _ = tx.try_send(h);
+  }
+}
 
 /// A notification: a reply with no request (`unique` 0), its code in place of the error.
 fn note(code: i32, parts: &[&[u8]]) -> Vec<u8> {
