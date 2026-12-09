@@ -12,7 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -410,7 +410,7 @@ impl Kept {
   fn take() -> io::Result<Kept> {
     let fds = env::var(KEPT_VAR).unwrap_or_default();
     let fds: Vec<RawFd> = fds.split(',').filter_map(|x| x.parse().ok()).collect();
-    let mut k = match fds[..] {
+    let k = match fds[..] {
       // SAFETY: the descriptors the process before this one left open for this one, each once.
       [lock, disk, docker] => unsafe {
         let (disk, docker) = (File::from_raw_fd(disk), UnixListener::from_raw_fd(docker));
@@ -422,8 +422,9 @@ impl Kept {
       }
     };
 
+    // At the file's start: a kept descriptor's offset is past what the process before wrote.
     k.lock.set_len(0)?;
-    writeln!(k.lock, "{}", std::process::id())?;
+    k.lock.write_all_at(format!("{}\n", std::process::id()).as_bytes(), 0)?;
     Ok(k)
   }
 
