@@ -2,7 +2,9 @@
 //! Guest memory as the host sees it, and the trait of the devices the guest reaches through
 //! loads and stores in their MMIO windows.
 
+use std::fs::File;
 use std::io;
+use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use crate::hv;
@@ -227,6 +229,15 @@ impl Mem {
     Ok(())
   }
 
+  /// Reads the first `len` bytes of `file` into RAM at `gpa`, with no buffer in between.
+  pub fn read_file(&self, gpa: u64, file: &File, len: usize) -> io::Result<()> {
+    let dst = self.ptr(gpa, len)?;
+    // SAFETY: in bounds of the mapping, checked above; as `write`, it races only a guest
+    // writing the same range.
+    let buf = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    file.read_exact_at(buf, 0)
+  }
+
   pub fn read_u16(&self, gpa: u64) -> io::Result<u16> {
     let mut buf = [0; 2];
     self.read(gpa, &mut buf)?;
@@ -309,5 +320,24 @@ mod tests {
     assert_eq!((byte(PIECE + PART - 1), byte(PIECE + 2 * PART)), (0xbb, 0xbb));
     assert_eq!(mem.give_back(base + PART, PART).unwrap(), 0);
     assert!(mem.give_back(base + 3 * PIECE, 1).is_err());
+  }
+
+  #[test]
+  fn reads_a_file_into_ram() {
+    let path = std::env::temp_dir().join(format!("lodka-mem-{}", std::process::id()));
+    let data: Vec<u8> = (0..PIECE + 4096).map(|x| x as u8).collect();
+    std::fs::write(&path, &data).unwrap();
+    let file = File::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    let base = 0x4000_0000;
+    let mem = Mem::new(base, 2 * PIECE).unwrap();
+    mem.read_file(base + 100, &file, data.len()).unwrap();
+    let mut back = vec![0; data.len()];
+    mem.read(base + 100, &mut back).unwrap();
+    assert!(back == data);
+    // Past the file's end, or past RAM's.
+    assert!(mem.read_file(base, &file, data.len() + 1).is_err());
+    assert!(mem.read_file(base + PIECE, &file, data.len()).is_err());
   }
 }

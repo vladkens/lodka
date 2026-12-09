@@ -6,10 +6,11 @@
 
 use std::fs::File;
 use std::io::{self, Write};
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{fs, thread};
 
 use crate::fdt::Fdt;
 use crate::hv;
@@ -243,21 +244,24 @@ impl Machine {
   }
 
   /// Puts the `Image` at the start of RAM (it needs a 2 MiB aligned base plus its text offset)
-  /// and returns its entry point.
+  /// and returns its entry point. Read straight into RAM: macOS's malloc keeps a freed buffer of
+  /// its 10 MiB in the VMM's footprint.
   fn load_kernel(&self) -> io::Result<u64> {
-    let image = fs::read(&self.cfg.kernel)?;
-    if image.len() < 64 || &image[0x38..0x3c] != b"ARM\x64" {
+    let file = File::open(&self.cfg.kernel)?;
+    let len = file.metadata()?.len();
+    let mut head = [0u8; 64];
+    if len < 64 || file.read_exact_at(&mut head, 0).is_err() || &head[0x38..0x3c] != b"ARM\x64" {
       return Err(io::Error::other(format!("{}: not an arm64 Image", self.cfg.kernel.display())));
     }
 
-    let text_offset = u64::from_le_bytes(image[0x08..0x10].try_into().unwrap());
-    let image_size = u64::from_le_bytes(image[0x10..0x18].try_into().unwrap());
-    if text_offset + image_size.max(image.len() as u64) > self.cfg.memory / 2 {
+    let text_offset = u64::from_le_bytes(head[0x08..0x10].try_into().unwrap());
+    let image_size = u64::from_le_bytes(head[0x10..0x18].try_into().unwrap());
+    if text_offset + image_size.max(len) > self.cfg.memory / 2 {
       return Err(io::Error::other("kernel does not fit in the low half of RAM"));
     }
 
     let addr = RAM_BASE + text_offset;
-    self.mem.write(addr, &image)?;
+    self.mem.read_file(addr, &file, len as usize)?;
     Ok(addr)
   }
 
