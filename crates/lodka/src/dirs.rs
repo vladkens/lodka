@@ -6,6 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use std::{env, fs, io};
 
 use crate::bad;
@@ -114,12 +115,28 @@ pub fn console_file() -> PathBuf {
   state_dir().join("console.log")
 }
 
-/// Removes what the last VM left behind: its address and the Docker socket. Called with the
-/// VM's lock held; the pid file stays, as the lock is on the file, not on its name.
-pub fn clear_state() {
-  for x in [ip_file(), docker_sock(), shares_file(), folders_file(), rosetta_file()] {
+/// Removes what the last VM left behind: its address, its state and, unless kept, the Docker
+/// socket. Called with the VM's lock held; the pid file stays, as the lock is on the file, not
+/// on its name.
+pub fn clear_state(keep_sock: bool) {
+  let files = [ip_file(), state_file(), shares_file(), folders_file(), rosetta_file()];
+  for x in files.into_iter().chain((!keep_sock).then(docker_sock)) {
     let _ = fs::remove_file(x);
   }
+}
+
+/// The running VM's state, a word, as `lodka status` shows it: `up` once dockerd answers in the
+/// guest, `asleep` while the VM sleeps; none while it boots.
+pub fn state_file() -> PathBuf {
+  state_dir().join("state")
+}
+
+pub const UP: &str = "up";
+pub const ASLEEP: &str = "asleep";
+
+/// Whether the running VM sleeps.
+pub fn asleep() -> bool {
+  fs::read_to_string(state_file()).is_ok_and(|x| x.trim() == ASLEEP)
 }
 
 /// What the running VM shares, as `lodka status` shows it: lodka.conf may have changed since.
@@ -200,14 +217,17 @@ pub struct Settings {
   pub shares: Vec<Share>,
   /// x86-64 images run through Rosetta, when the Mac has it.
   pub rosetta: bool,
+  /// How long the VM idles before it sleeps; None: never.
+  pub sleep: Option<Duration>,
 }
 
 impl Default for Settings {
   /// 2 CPUs and 4 GiB: enough for a developer's containers, and all a runaway one takes from the
   /// Mac; a big build gets more with `--cpus` and `--memory`. The home and the temp folders,
-  /// Rosetta.
+  /// Rosetta. Sleep after a minute idle: a wake takes about a second.
   fn default() -> Settings {
-    Settings { cpus: 2, memory: 4, disk: 64, shares: Share::defaults(), rosetta: true }
+    let sleep = Some(Duration::from_secs(60));
+    Settings { cpus: 2, memory: 4, disk: 64, shares: Share::defaults(), rosetta: true, sleep }
   }
 }
 
@@ -240,6 +260,10 @@ impl Settings {
             _ => return Err(bad(format!("lodka.conf: true or false: {line}"))),
           }
         }
+        "sleep" => {
+          let why = || bad(format!("lodka.conf: a time as 30s, 5m or 1h, or off: {line}"));
+          s.sleep = sleep(value).ok_or_else(why)?;
+        }
         x => return Err(bad(format!("lodka.conf: unknown setting {x}"))),
       }
     }
@@ -256,6 +280,23 @@ impl Settings {
   pub fn sizes(&self) -> String {
     format!("{} CPUs, {} GiB memory, {} GiB disk", self.cpus, self.memory, self.disk)
   }
+}
+
+/// `sleep`'s value: `off`, or seconds, minutes or hours, `30s`, `5m`, `1h`.
+fn sleep(value: &str) -> Option<Option<Duration>> {
+  if value == "off" {
+    return Some(None);
+  }
+
+  let unit = match value.chars().last()? {
+    's' => 1,
+    'm' => 60,
+    'h' => 3600,
+    _ => return None,
+  };
+
+  let n: u64 = value[..value.len() - 1].parse().ok().filter(|x| *x > 0)?;
+  Some(Some(Duration::from_secs(n.checked_mul(unit)?)))
 }
 
 fn conf_file() -> PathBuf {
@@ -390,6 +431,16 @@ mod tests {
     let wrong = ["cpus", "cpus = 0", "cpus = x", "swap = 1", "share =", "share = none\nshare = ~"];
     for x in wrong.into_iter().chain(["rosetta = 1", "rosetta = off", "rosetta ="]) {
       assert!(Settings::parse(x).is_err(), "{x}");
+    }
+
+    let sleep = |x: &str| Settings::parse(&format!("sleep = {x}")).map(|s| s.sleep);
+    assert_eq!(Settings::parse("").unwrap().sleep, Some(Duration::from_secs(60)));
+    for (x, secs) in [("30s", Some(30)), ("5m", Some(300)), ("1h", Some(3600)), ("off", None)] {
+      assert_eq!(sleep(x).unwrap(), secs.map(Duration::from_secs), "{x}");
+    }
+
+    for x in ["", "5", "0s", "-1m", "1.5m", "5 m", "m", "1d", "on", "99999999999999999999h"] {
+      assert!(sleep(x).is_err(), "{x}");
     }
 
     let s = Settings::parse("share = ~/Code\nshare = /Volumes/a b:ro\n").unwrap();

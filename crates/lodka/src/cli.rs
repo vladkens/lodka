@@ -1,6 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! The commands a person runs: start, stop, status, ssh, delete. The VM runs in its own process
-//! (`lodka _vm`), which holds a lock on its pid file as long as it runs.
+//! (`lodka _vm`), which holds a lock on its pid file as long as it runs, asleep too.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
@@ -31,8 +31,13 @@ const STOP_WAIT: Duration = Duration::from_secs(POWEROFF_WAIT.as_secs() + 10);
 const STOP_NOTE: Duration = Duration::from_secs(2);
 /// How long `ssh` waits for the guest's address: DHCP gives it a moment after Docker is up.
 const ADDR_WAIT: Duration = Duration::from_secs(10);
+/// How long `ssh` waits for a sleeping VM to wake.
+const WAKE_WAIT: Duration = Duration::from_secs(30);
+/// How long `start` waits for each answer of Docker's as the VM boots.
+const PING_WAIT: Duration = Duration::from_secs(2);
 
 pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::Result<()> {
+  let t0 = Instant::now();
   // The flags set their lines in lodka.conf, which keeps the rest as the user wrote it.
   let old = dirs::conf()?;
   let conf = dirs::with_sizes(&old, [cpus, memory, disk]);
@@ -42,7 +47,14 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
       return Err(bad("lodka is running: lodka stop first to change its sizes"));
     }
 
-    ui::ok("lodka is running already");
+    if !dirs::asleep() {
+      ui::ok("lodka is running already");
+    } else if docker_ping(START_WAIT) {
+      ui::ok(format!("Woke up in {:.1}s", t0.elapsed().as_secs_f32()));
+    } else {
+      ui::warn(format!("Docker did not answer as the VM woke; see {}", dirs::log_file().display()));
+    }
+
     point_docker(&dirs::docker_sock());
     return Ok(());
   }
@@ -77,7 +89,7 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
       return Err(bad(format!("the VM stopped ({st}):\n{}", tail.join("\n"))));
     }
 
-    if docker_ping() {
+    if docker_ping(PING_WAIT) {
       ui::ok(format!("Running in {:.1}s", t0.elapsed().as_secs_f32()));
       point_docker(&dirs::docker_sock());
       return Ok(());
@@ -147,15 +159,23 @@ pub fn stop(force: bool) -> io::Result<()> {
 }
 
 /// The VM's state and settings, a field a line; the shares as the running VM has them, saved
-/// when it started.
+/// when it started. Never wakes a sleeping VM, nor asks Docker: the VM writes its state.
 pub fn status() -> io::Result<()> {
   let s = Settings::load()?;
   let field = |name: &str, value: &str| println!("  {} {value}", ui::dim(format!("{name:<8}")));
   let pid = running();
+  let asleep = pid.is_some() && dirs::asleep();
+
+  // The pid file is written as the VM boots, wakes or goes to sleep.
+  let since = fs::metadata(dirs::pid_file()).and_then(|x| x.modified()).ok();
+  let since = since.and_then(|x| x.elapsed().ok()).map(ui::span);
   match pid {
+    Some(pid) if asleep => {
+      let pid = ui::dim(format!("pid {pid}, for {}", since.unwrap_or_default()));
+      println!("{} {} {pid}", ui::dim("●"), ui::bold("asleep"));
+    }
     Some(pid) => {
-      let up = fs::metadata(dirs::pid_file()).and_then(|x| x.modified()).ok();
-      let up = up.and_then(|x| x.elapsed().ok()).map(|x| format!(", up {}", ui::span(x)));
+      let up = since.map(|x| format!(", up {x}"));
       let pid = ui::dim(format!("pid {pid}{}", up.unwrap_or_default()));
       println!("{} {} {pid}", ui::green("●"), ui::bold("running"));
     }
@@ -201,15 +221,29 @@ pub fn status() -> io::Result<()> {
     _ => field("rosetta", &ui::yellow(rosetta)),
   }
 
+  match s.sleep {
+    Some(x) => field("sleep", &format!("after {} with nothing running", ui::span(x))),
+    None => field("sleep", &ui::dim("off")),
+  }
+
   if pid.is_none() {
     return Ok(());
   }
 
   let sock = dirs::docker_sock();
-  let ip = fs::read_to_string(dirs::ip_file()).unwrap_or_else(|_| "not known yet".into());
-  field("docker", &if docker_ping() { ui::green("up") } else { ui::yellow("not up yet") });
+  let state = fs::read_to_string(dirs::state_file()).unwrap_or_default();
+  match state.trim() {
+    dirs::UP => field("docker", &ui::green("up")),
+    dirs::ASLEEP => field("docker", "asleep, wakes on its next use"),
+    _ => field("docker", &ui::yellow("not up yet")),
+  }
+
   field("socket", &format!("unix://{}", sock.display()));
-  field("address", ip.trim());
+  if !asleep {
+    let ip = fs::read_to_string(dirs::ip_file()).unwrap_or_else(|_| "not known yet".into());
+    field("address", ip.trim());
+  }
+
   match context::current() {
     Some(x) if x == context::NAME => field("context", &format!("{x}, current")),
     Some(x) => {
@@ -231,6 +265,10 @@ pub fn ssh(cmd: &[String]) -> io::Result<()> {
   if running().is_none() {
     return Err(bad("lodka is not running: lodka start"));
   }
+
+  // Through Docker's socket first, whatever its answer: a sleeping VM wakes, and one awake waits
+  // its whole sleep time again, so it doesn't go to sleep as ssh connects.
+  docker_ping(WAKE_WAIT);
 
   let dir = env::current_dir().ok().and_then(|x| in_vm(&x));
 
@@ -404,11 +442,11 @@ fn signed() -> io::Result<PathBuf> {
   Ok(exe)
 }
 
-/// Whether Docker answers on its socket on the Mac.
-fn docker_ping() -> bool {
+/// Whether Docker answers on its socket on the Mac within `wait`: a sleeping VM wakes for it.
+fn docker_ping(wait: Duration) -> bool {
   let ping = || -> io::Result<bool> {
     let mut s = UnixStream::connect(dirs::docker_sock())?;
-    s.set_read_timeout(Some(Duration::from_secs(2)))?;
+    s.set_read_timeout(Some(wait))?;
     s.write_all(b"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")?;
     let mut rep = Vec::new();
     s.read_to_end(&mut rep)?;

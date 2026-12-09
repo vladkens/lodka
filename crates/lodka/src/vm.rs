@@ -3,19 +3,22 @@
 //! key and the network on first use, boots the guest, serves Docker's socket and the control
 //! channel, forwards the guest's ports to the Mac's localhost, and powers the guest off cleanly
 //! on SIGTERM. Tells the guest at boot the Mac's time zone and where its Docker socket is.
+//! Puts the VM to sleep once the guest idles a while: the guest powers off, and this process
+//! runs again as a sleeper that holds the VM's lock, disk and Docker socket, and runs the VM
+//! again at the socket's next connection.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 
@@ -39,8 +42,13 @@ use crate::{bad, share};
 const TIME_EVERY: Duration = Duration::from_secs(30);
 /// How long a control line may wait for the guest to take it.
 const SEND_WAIT: Duration = Duration::from_secs(1);
-/// The VM's lock, which a rebooted VM leaves open for the next one in its process.
-const LOCK_FD_VAR: &str = "LODKA_LOCK_FD";
+/// How long Docker's socket holds connections for dockerd to answer in a new guest: past it,
+/// they get dockerd's errors rather than wait for good.
+const DOCKER_WAIT: Duration = Duration::from_secs(60);
+/// The descriptors a `lodka _vm` leaves open for the next one in its process (`Kept`).
+const KEPT_VAR: &str = "LODKA_KEPT";
+/// Set for the next `lodka _vm` to sleep.
+const ASLEEP_VAR: &str = "LODKA_ASLEEP";
 /// The longest kernel command line: arm64's COMMAND_LINE_SIZE, less its NUL. The kernel cuts
 /// a longer one short.
 const CMDLINE_MAX: usize = 2047;
@@ -50,12 +58,17 @@ pub fn serve() -> io::Result<()> {
   // Each connection to a forwarded port takes five files here, whatever the shares.
   lodka_vmm::raise_nofile();
   let signals = block_signals();
-  let lock = lock()?;
+  let mut kept = Kept::take()?;
+  if env::var_os(ASLEEP_VAR).is_some() {
+    return asleep(kept);
+  }
+
   // A VM that didn't stop cleanly left its address behind; this one gets a new network.
-  dirs::clear_state();
+  let first = kept.docker.is_none();
+  dirs::clear_state(!first);
   mkdir(&dirs::data_dir())?;
 
-  // lodka.conf as `lodka start` made it; a reboot's VM loads it.
+  // lodka.conf as `lodka start` made it, which a wake keeps; a reboot's VM loads it.
   let conf = env::var(dirs::SETTINGS_VAR).ok();
   let s = match &conf {
     Some(x) => Settings::parse(x)?,
@@ -63,12 +76,26 @@ pub fn serve() -> io::Result<()> {
   };
 
   let guest = dirs::guest_dir()?;
-  let (disk, blank) = disk(&s)?;
+  let (disk, blank) = disk(&s, kept.disk.take())?;
+  kept.disk = Some(disk.try_clone()?);
   // Saved by the VM that got both locks: past the disk's, so a `lodka delete` holding it has
-  // dropped its sizes before these go in, and the file says what this VM runs with.
-  if let Some(x) = conf {
+  // dropped its sizes before these go in, and the file says what this VM runs with. Once, at
+  // the start: the file may have changed by hand since.
+  if let Some(x) = conf.filter(|_| first) {
     dirs::save_conf(&x)?;
   }
+
+  // Connections wait in its queue until the guest's dockerd answers.
+  let sock = dirs::docker_sock();
+  let docker = match kept.docker.take() {
+    Some(x) => x,
+    None => {
+      let _ = fs::remove_file(&sock);
+      UnixListener::bind(&sock)?
+    }
+  };
+
+  kept.docker = Some(docker.try_clone()?);
 
   let key = key()?;
   let console = Arc::new(Mutex::new(File::create(dirs::console_file())?));
@@ -120,7 +147,6 @@ pub fn serve() -> io::Result<()> {
   }
 
   // Last: the one word the shares may leave no room for.
-  let sock = dirs::docker_sock();
   let sock = match sock.to_str().map(lodka_proto::sock_arg) {
     _ if holds_a_share(&shares, &sock) => {
       eprintln!("lodka: {}: not in the VM, its folder is shared", sock.display());
@@ -155,6 +181,7 @@ pub fn serve() -> io::Result<()> {
     ports: Mutex::new(None),
     key,
     t0,
+    gate: Gate::new(s.sleep),
   });
   let mut listeners: HashMap<u32, Listener> = HashMap::new();
   let c = ctl.clone();
@@ -190,7 +217,7 @@ pub fn serve() -> io::Result<()> {
   m.add(Box::new(Balloon::new()?));
 
   *ctl.ports.lock().unwrap() = Some(Ports::new(dial(conn.clone())));
-  docker(conn)?;
+  serve_docker(docker, conn, ctl.clone())?;
   let c = ctl.clone();
   thread::Builder::new().name("time".into()).spawn(move || {
     loop {
@@ -198,22 +225,95 @@ pub fn serve() -> io::Result<()> {
       c.send(&Ctl::now());
     }
   })?;
-  watch_signals(signals, ctl, m.stopper())?;
+  let (c, stopper) = (ctl.clone(), m.stopper());
+  thread::Builder::new().name("sleep".into()).spawn(move || watch(&c, &stopper))?;
+  watch_signals(signals, ctl.clone(), m.stopper())?;
 
-  // The disk is closed when run returns: its flock is gone before the VM's lock, dropped last.
+  // The machine's disk is closed when run returns; its flock stays with the copy kept, which
+  // goes before the VM's lock, dropped last, or into the next VM of the process.
   let stop = m.run()?;
-  dirs::clear_state();
-
   match stop {
+    Stop::Poweroff if ctl.gate.sleeps() => {
+      eprintln!("lodka: asleep");
+      return Err(kept.exec(Next::Sleep));
+    }
     Stop::Poweroff => eprintln!("lodka: powered off"),
     Stop::Reboot => {
       eprintln!("lodka: rebooting");
-      return Err(reboot(&lock));
+      return Err(kept.exec(Next::Reboot));
     }
-    Stop::Error(e) => return Err(bad(e)),
+    Stop::Error(e) => {
+      dirs::clear_state(false);
+      return Err(bad(e));
+    }
   }
 
+  dirs::clear_state(false);
   Ok(())
+}
+
+/// The VM asleep: no guest, and the VM's lock, data disk and Docker socket held. The socket's
+/// first connection wakes it, the VM run again in this process with the settings it started
+/// with; a signal ends it, as `lodka stop` asks.
+fn asleep(kept: Kept) -> io::Result<()> {
+  let _ = fs::remove_file(dirs::ip_file());
+  fs::write(dirs::state_file(), format!("{}\n", dirs::ASLEEP))?;
+  let docker = kept.docker.as_ref().ok_or_else(|| bad("asleep with no Docker socket"))?;
+  if !woken(docker.as_raw_fd())? {
+    dirs::clear_state(false);
+    return Ok(());
+  }
+
+  eprintln!("lodka: waking up");
+  Err(kept.exec(Next::Wake))
+}
+
+/// Waits for a connection on the listener `fd`, true, or one of the signals that stop the VM,
+/// false. They are blocked: kqueue sees them sent all the same, and one sent as the sleeper wakes
+/// stays pending for the VM after it, which stops then.
+fn woken(fd: RawFd) -> io::Result<bool> {
+  let ev = |ident: usize, filter: i16| libc::kevent {
+    ident,
+    filter,
+    flags: libc::EV_ADD,
+    fflags: 0,
+    data: 0,
+    udata: std::ptr::null_mut(),
+  };
+
+  let mut changes = vec![ev(fd as usize, libc::EVFILT_READ)];
+  changes.extend(STOP_SIGNALS.map(|x| ev(x as usize, libc::EVFILT_SIGNAL)));
+  // SAFETY: a kqueue of our own, closed as `kq` drops; kevent reads `changes` and writes at most
+  // one event into `got`.
+  unsafe {
+    let kq = libc::kqueue();
+    if kq < 0 {
+      return Err(io::Error::last_os_error());
+    }
+
+    let kq = std::os::fd::OwnedFd::from_raw_fd(kq);
+    let n = changes.len() as i32;
+    let none = std::ptr::null();
+    if libc::kevent(kq.as_raw_fd(), changes.as_ptr(), n, std::ptr::null_mut(), 0, none) < 0 {
+      return Err(io::Error::last_os_error());
+    }
+
+    // Sent before kqueue watched for it.
+    if stop_pending() {
+      return Ok(false);
+    }
+
+    let mut got = ev(0, 0);
+    loop {
+      match libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut got, 1, none) {
+        1 => return Ok(got.filter == libc::EVFILT_READ && !stop_pending()),
+        n if n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted => {
+          return Err(io::Error::last_os_error());
+        }
+        _ => {}
+      }
+    }
+  }
 }
 
 /// A shared folder's rules, and Docker's socket when it is in the folder, for the guest to put a
@@ -278,46 +378,95 @@ fn rosetta(on: bool, queues: usize) -> (Option<Fs>, String) {
   }
 }
 
-/// Runs the next VM in this process with the lock kept open across exec, so it holds on: no
-/// `stop` or `delete` gets in between. Returns only when exec fails.
-fn reboot(lock: &File) -> io::Error {
-  let fd = lock.as_raw_fd();
-  // SAFETY: clears close-on-exec on a descriptor of ours.
-  if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } != 0 {
-    return io::Error::last_os_error();
-  }
-
-  let exe = match env::current_exe() {
-    Ok(x) => x,
-    Err(e) => return e,
-  };
-
-  let mut c = Command::new(exe);
-  c.arg("_vm").env_remove(dirs::SETTINGS_VAR).env(LOCK_FD_VAR, fd.to_string()).exec()
-}
-
 // MARK: Files
 
-/// Takes the VM's lock, held as long as the process runs, and writes the pid into its file for
-/// people; lodka asks the lock.
-fn lock() -> io::Result<File> {
-  let mut f = match env::var(LOCK_FD_VAR).ok().and_then(|x| x.parse().ok()) {
-    // SAFETY: the descriptor the VM before this one in the process left open, with its lock.
-    Some(fd) => unsafe { File::from_raw_fd(fd) },
-    None => dirs::lock()?.ok_or_else(|| bad("the VM runs already"))?,
-  };
+/// What `lodka _vm` keeps open across exec into the next one in its process: the VM's lock, held
+/// all along, so no `stop` or `delete` gets in between; the data disk, whose flock keeps a VM of
+/// other folders off it; and Docker's socket, with the connections waiting on it.
+struct Kept {
+  lock: File,
+  disk: Option<File>,
+  docker: Option<UnixListener>,
+}
 
-  f.set_len(0)?;
-  writeln!(f, "{}", std::process::id())?;
-  Ok(f)
+/// What the next `lodka _vm` in the process does.
+#[derive(Debug, PartialEq)]
+enum Next {
+  /// Boots the VM again, with lodka.conf as it is now.
+  Reboot,
+  Sleep,
+  /// Boots the VM again, with the settings it started with.
+  Wake,
+}
+
+impl Kept {
+  /// What the process before this one kept, or the VM's lock taken now, at a start. Writes the
+  /// pid into the lock's file for people, its time when this process began; lodka asks the lock.
+  fn take() -> io::Result<Kept> {
+    let fds = env::var(KEPT_VAR).unwrap_or_default();
+    let fds: Vec<RawFd> = fds.split(',').filter_map(|x| x.parse().ok()).collect();
+    let mut k = match fds[..] {
+      // SAFETY: the descriptors the process before this one left open for this one, each once.
+      [lock, disk, docker] => unsafe {
+        let (disk, docker) = (File::from_raw_fd(disk), UnixListener::from_raw_fd(docker));
+        Kept { lock: File::from_raw_fd(lock), disk: Some(disk), docker: Some(docker) }
+      },
+      _ => {
+        let lock = dirs::lock()?.ok_or_else(|| bad("the VM runs already"))?;
+        Kept { lock, disk: None, docker: None }
+      }
+    };
+
+    k.lock.set_len(0)?;
+    writeln!(k.lock, "{}", std::process::id())?;
+    Ok(k)
+  }
+
+  /// Runs the next `lodka _vm` in this process with what is kept open. Returns only when exec
+  /// fails, as when `brew upgrade` took this binary away.
+  fn exec(&self, next: Next) -> io::Error {
+    let (disk, docker) = match (&self.disk, &self.docker) {
+      (Some(disk), Some(docker)) => (disk.as_raw_fd(), docker.as_raw_fd()),
+      _ => return bad("the disk and Docker's socket aren't open yet"),
+    };
+
+    let fds = [self.lock.as_raw_fd(), disk, docker];
+    for x in fds {
+      // SAFETY: clears close-on-exec on a descriptor of ours.
+      if unsafe { libc::fcntl(x, libc::F_SETFD, 0) } != 0 {
+        return io::Error::last_os_error();
+      }
+    }
+
+    let exe = match env::current_exe() {
+      Ok(x) => x,
+      Err(e) => return e,
+    };
+
+    let mut c = Command::new(&exe);
+    let fds: Vec<String> = fds.iter().map(|x| x.to_string()).collect();
+    c.arg("_vm").env(KEPT_VAR, fds.join(","));
+    match next {
+      Next::Reboot => c.env_remove(dirs::SETTINGS_VAR).env_remove(ASLEEP_VAR),
+      Next::Sleep => c.env(ASLEEP_VAR, "1"),
+      Next::Wake => c.env_remove(ASLEEP_VAR),
+    };
+
+    let e = c.exec();
+    io::Error::new(e.kind(), format!("{}: {e}; lodka start runs the VM again", exe.display()))
+  }
 }
 
 /// The data disk, sparse: it takes on the Mac only what the guest writes, and grows with the
-/// setting, never shrinks. A flock keeps it this VM's alone, whatever folders another VM has.
-/// Also returns whether it is blank: none of it on the Mac yet.
-fn disk(s: &Settings) -> io::Result<(File, bool)> {
+/// setting, never shrinks. A flock keeps it this VM's alone, whatever folders another VM has;
+/// `kept` holds it already. Also returns whether it is blank: none of it on the Mac yet.
+fn disk(s: &Settings, kept: Option<File>) -> io::Result<(File, bool)> {
   let path = dirs::disk_file();
-  let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+  let f = match kept {
+    Some(x) => x,
+    None => OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?,
+  };
+
   if !dirs::lock_disk(&f)? {
     return Err(bad(format!("{}: another VM uses it", path.display())));
   }
@@ -363,15 +512,21 @@ fn key() -> io::Result<String> {
 
 // MARK: Docker
 
-/// Docker's socket on the Mac: each connection goes to dockerd's socket in the guest.
-fn docker(conn: Connector) -> io::Result<()> {
-  let path = dirs::docker_sock();
-  let _ = fs::remove_file(&path);
-  let l = UnixListener::bind(&path)?;
+/// Docker's socket on the Mac: each connection the gate lets through goes to dockerd's socket in
+/// the guest; the others wait in the socket's queue, not taken.
+fn serve_docker(l: UnixListener, conn: Connector, ctl: Arc<Control>) -> io::Result<()> {
+  l.set_nonblocking(true)?;
+  let mut waiting = libc::pollfd { fd: l.as_raw_fd(), events: libc::POLLIN, revents: 0 };
   thread::Builder::new().name("docker".into()).spawn(move || {
-    for x in l.incoming() {
-      match x {
-        Ok(x) => conn.connect(DOCKER_PORT, x),
+    loop {
+      // SAFETY: polls one descriptor of ours.
+      if unsafe { libc::poll(&mut waiting, 1, -1) } < 0 {
+        continue; // EINTR
+      }
+
+      match ctl.gate.pass(|| l.accept()) {
+        Ok((x, _)) => conn.connect(DOCKER_PORT, x),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {} // gone before it was taken
         Err(e) => {
           eprintln!("lodka: docker socket: {e}");
           thread::sleep(ACCEPT_AGAIN);
@@ -394,6 +549,150 @@ fn dial(conn: Connector) -> Dial {
   })
 }
 
+// MARK: Sleep
+
+/// Docker's socket and the VM's sleep: the socket lets connections through to the guest once
+/// dockerd answers there, and not while the VM goes to sleep or stops. The VM goes to sleep once
+/// the guest has idled, and no connection has come, for the time set.
+struct Gate {
+  st: Mutex<GateState>,
+  cond: Condvar,
+  /// How long the VM idles before it sleeps; None: never.
+  after: Option<Duration>,
+}
+
+#[derive(Debug, Default)]
+struct GateState {
+  /// dockerd answers in the guest, or didn't in DOCKER_WAIT.
+  docker: bool,
+  /// When the guest was asked to sleep, until it says it's busy.
+  sleeping: Option<Instant>,
+  /// The guest said it powers off to sleep, or was stopped for not doing so.
+  going: bool,
+  /// The guest is off and the process goes to sleep: a signal now is the sleeper's.
+  asleep: bool,
+  stopping: bool,
+  /// Since when the guest has said it idles.
+  idle: Option<Instant>,
+  /// When a connection last went through.
+  last: Option<Instant>,
+}
+
+impl GateState {
+  fn open(&self) -> bool {
+    self.docker && self.sleeping.is_none() && !self.stopping
+  }
+
+  /// When the watch acts next: dockerd's wait over, the guest late to power off, sleep due.
+  fn next(&self, boot: Instant, after: Option<Duration>) -> Option<Instant> {
+    if !self.docker {
+      Some(boot + DOCKER_WAIT)
+    } else if let Some(x) = self.sleeping.filter(|_| !self.stopping) {
+      Some(x + POWEROFF_WAIT)
+    } else {
+      after.and_then(|x| self.due(x))
+    }
+  }
+
+  /// When the VM goes to sleep: `after` past both the guest's idle and the last connection.
+  fn due(&self, after: Duration) -> Option<Instant> {
+    if !self.open() {
+      return None;
+    }
+
+    let idle = self.idle?;
+    self.last.map_or(idle, |x| x.max(idle)).checked_add(after)
+  }
+}
+
+impl Gate {
+  fn new(after: Option<Duration>) -> Gate {
+    Gate { st: Mutex::default(), cond: Condvar::new(), after }
+  }
+
+  fn lock(&self) -> MutexGuard<'_, GateState> {
+    self.st.lock().unwrap()
+  }
+
+  /// Waits until the gate is open, then lets a connection through with `take`.
+  fn pass<T>(&self, take: impl FnOnce() -> T) -> T {
+    let mut st = self.lock();
+    while !st.open() {
+      st = self.cond.wait(st).unwrap();
+    }
+
+    st.last = Some(Instant::now());
+    take()
+  }
+
+  fn change(&self, f: impl FnOnce(&mut GateState)) {
+    f(&mut self.lock());
+    self.cond.notify_all();
+  }
+
+  /// The guest's `idle` or `busy`; `busy` while asked to sleep is its no.
+  fn idle(&self, idle: bool) {
+    self.change(|st| match idle {
+      true => _ = st.idle.get_or_insert_with(Instant::now),
+      false => (st.idle, st.sleeping) = (None, None),
+    });
+  }
+
+  /// Whether the powered off guest went to sleep, not to stop: the process sleeps then.
+  fn sleeps(&self) -> bool {
+    let mut st = self.lock();
+    st.asleep = st.going && !st.stopping;
+    st.asleep
+  }
+
+  /// A signal to stop: no sleep from now on; true if the process sleeps already.
+  fn stop(&self) -> bool {
+    let mut st = self.lock();
+    st.stopping = true;
+    self.cond.notify_all();
+    st.asleep
+  }
+}
+
+/// Opens Docker's socket if dockerd hasn't answered in DOCKER_WAIT, and asks the guest to sleep
+/// once due. A guest that doesn't power off in POWEROFF_WAIT then is stopped, as at `lodka stop`.
+fn watch(ctl: &Control, stopper: &Stopper) {
+  let (gate, boot) = (&ctl.gate, Instant::now());
+  let mut st = gate.lock();
+  loop {
+    let Some(next) = st.next(boot, gate.after) else {
+      st = gate.cond.wait(st).unwrap();
+      continue;
+    };
+
+    let now = Instant::now();
+    if now < next {
+      st = gate.cond.wait_timeout(st, next - now).unwrap().0;
+      continue;
+    }
+
+    if !st.docker {
+      eprintln!("lodka: dockerd did not answer in {}s", DOCKER_WAIT.as_secs());
+      st.docker = true;
+      gate.cond.notify_all();
+    } else if st.sleeping.is_some() {
+      eprintln!("lodka: the guest did not power off to sleep, stopping it");
+      st.going = true;
+      stopper.stop(Stop::Poweroff);
+      return;
+    } else {
+      // Closed before the guest is asked: no connection goes to a guest going to sleep.
+      st.sleeping = Some(now);
+      drop(st);
+      if !ctl.send(&Ctl::Sleep) {
+        gate.change(|st| st.sleeping = None);
+      }
+
+      st = gate.lock();
+    }
+  }
+}
+
 // MARK: Control
 
 struct Control {
@@ -405,6 +704,7 @@ struct Control {
   ports: Mutex<Option<Ports>>,
   key: String,
   t0: Instant,
+  gate: Gate,
 }
 
 /// The current control connection: its number, and the guest's end until a send to it fails.
@@ -470,7 +770,10 @@ impl Control {
           eprintln!("lodka: guest address {ip}");
           fs::write(dirs::ip_file(), &ip)?;
         }
-        Some(Ctl::Docker) => eprintln!("lodka: docker up in {:.2}s", secs()),
+        Some(Ctl::Docker) => self.docker_up(secs())?,
+        Some(Ctl::Idle) => self.gate.idle(true),
+        Some(Ctl::Busy) => self.gate.idle(false),
+        Some(Ctl::Sleep) => self.gate.change(|st| st.going = true),
         Some(Ctl::Ports(x)) => {
           if let Some(p) = self.ports.lock().unwrap().as_mut() {
             p.update(&x);
@@ -484,6 +787,14 @@ impl Control {
     Ok(())
   }
 
+  /// dockerd answers in the guest: the gate opens, and `lodka status` says so.
+  fn docker_up(&self, secs: f32) -> io::Result<()> {
+    eprintln!("lodka: docker up in {secs:.2}s");
+    fs::write(dirs::state_file(), format!("{}\n", dirs::UP))?;
+    self.gate.change(|st| st.docker = true);
+    Ok(())
+  }
+
   /// Listens on a port Docker publishes and tells the guest whether it does: dockerd waits for
   /// the answer before it starts the container.
   fn bind(&self, port: u16) {
@@ -494,19 +805,33 @@ impl Control {
 
 // MARK: Signals
 
+/// The signals that stop the VM.
+const STOP_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+
 /// Blocks the signals that stop the VM in every thread made after it, so `watch_signals` gets
-/// them all.
+/// them all. The next `lodka _vm` in the process starts with them blocked, and one sent between
+/// the two pending.
 fn block_signals() -> libc::sigset_t {
   // SAFETY: plain signal set calls on a local set.
   unsafe {
     let mut set: libc::sigset_t = std::mem::zeroed();
     libc::sigemptyset(&mut set);
-    for x in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+    for x in STOP_SIGNALS {
       libc::sigaddset(&mut set, x);
     }
 
     libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
     set
+  }
+}
+
+/// Whether a signal that stops the VM was sent and not taken yet.
+fn stop_pending() -> bool {
+  // SAFETY: sigpending fills a local set.
+  unsafe {
+    let mut set: libc::sigset_t = std::mem::zeroed();
+    libc::sigpending(&mut set);
+    STOP_SIGNALS.iter().any(|&x| libc::sigismember(&set, x) == 1)
   }
 }
 
@@ -518,6 +843,14 @@ fn watch_signals(set: libc::sigset_t, ctl: Arc<Control>, stopper: Stopper) -> io
       let mut sig = 0;
       // SAFETY: waits for one of the signals in `set`, blocked in every thread.
       unsafe { libc::sigwait(&set, &mut sig) };
+
+      // Not to sleep then: the guest may be powering off for one already, and takes this as it.
+      // Past the sleep's start, the signal is sent again, to stay pending for the sleeper.
+      if ctl.gate.stop() {
+        // SAFETY: a signal to this process, which every thread blocks.
+        unsafe { libc::kill(libc::getpid(), sig) };
+        return;
+      }
 
       match step(asked, || ctl.send(&Ctl::Poweroff)) {
         Step::Wait => eprintln!("lodka: stopping already"),
@@ -584,6 +917,28 @@ mod tests {
     }
 
     assert!(!holds_a_share(&[dev("", &[])], sock));
+  }
+
+  #[test]
+  fn sleep_is_due_after_the_idle_and_the_last_connection() {
+    let (boot, after, s) = (Instant::now(), Duration::from_secs(60), Duration::from_secs);
+    let mut st = GateState::default();
+    assert_eq!(st.next(boot, Some(after)), Some(boot + DOCKER_WAIT));
+
+    st.docker = true;
+    assert_eq!(st.next(boot, Some(after)), None, "not idle");
+    st.idle = Some(boot + s(5));
+    assert_eq!(st.next(boot, Some(after)), Some(boot + s(65)));
+    assert_eq!(st.next(boot, None), None, "sleep off");
+    st.last = Some(boot + s(30));
+    assert_eq!(st.next(boot, Some(after)), Some(boot + s(90)));
+    st.last = Some(boot + s(1));
+    assert_eq!(st.next(boot, Some(after)), Some(boot + s(65)));
+
+    st.sleeping = Some(boot + s(65));
+    assert_eq!(st.next(boot, Some(after)), Some(boot + s(65) + POWEROFF_WAIT));
+    st.stopping = true;
+    assert_eq!(st.next(boot, Some(after)), None, "stopping: the signal's watch stops it");
   }
 
   #[test]
@@ -668,6 +1023,7 @@ mod tests {
       ports: Mutex::new(Some(Ports::new(dial))),
       key: "ssh-ed25519 AAAA lodka".into(),
       t0: Instant::now(),
+      gate: Gate::new(None),
     });
     let (mac, guest) = UnixStream::pair().unwrap();
     ctl.attach(mac).unwrap();

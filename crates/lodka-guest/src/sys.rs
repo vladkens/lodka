@@ -162,9 +162,17 @@ pub fn poweroff(restart: bool) -> ! {
   std::process::exit(1)
 }
 
-/// The names of the processes other than PID 1 that haven't ended: not yet zombies, so they may
-/// still hold files open. Kernel threads aren't among them.
-pub fn others() -> Vec<String> {
+/// A process, by its `/proc/<pid>/stat`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Proc {
+  pub pid: u32,
+  pub ppid: u32,
+  pub name: String,
+}
+
+/// The processes other than PID 1 that haven't ended: not yet zombies, so they may still hold
+/// files open. Kernel threads aren't among them.
+pub fn procs() -> Vec<Proc> {
   let Ok(dir) = fs::read_dir("/proc") else { return Vec::new() };
   let mut out = Vec::new();
   for x in dir.flatten() {
@@ -174,31 +182,37 @@ pub fn others() -> Vec<String> {
     }
 
     // A process names itself: its name may be any bytes.
-    if fs::read(x.path().join("stat")).is_ok_and(|x| alive(&String::from_utf8_lossy(&x))) {
-      let name = fs::read(x.path().join("comm")).unwrap_or_default();
-      out.push(String::from_utf8_lossy(&name).trim().to_string());
+    if let Some(p) = fs::read(x.path().join("stat")).ok().and_then(|x| proc_of(&x)) {
+      out.push(p);
     }
   }
 
   out
 }
 
-/// Whether a process, by its `/proc/<pid>/stat`, runs or is still ending: not a zombie or dead,
-/// and not a kernel thread (PF_KTHREAD in its flags).
-fn alive(stat: &str) -> bool {
-  const PF_KTHREAD: u64 = 0x0020_0000;
-  // After the name in parentheses, which may hold spaces: state, ppid, pgrp, session, tty,
-  // tpgid, flags.
-  let Some((_, rest)) = stat.rsplit_once(')') else { return false };
-  let f: Vec<&str> = rest.split_whitespace().collect();
-  let flags = f.get(6).and_then(|x| x.parse::<u64>().ok());
-  match (f.first(), flags) {
-    (Some(&("Z" | "X" | "x")), _) | (_, None) => false,
-    (_, Some(x)) => x & PF_KTHREAD == 0,
-  }
+/// The names of the processes `procs` finds.
+pub fn others() -> Vec<String> {
+  procs().into_iter().map(|x| x.name).collect()
 }
 
-/// Whether a block device holds an ext2/3/4 file system: its superblock's magic at 1080.
+/// A process from its `/proc/<pid>/stat` if it runs or is still ending: not a zombie or dead,
+/// and not a kernel thread (PF_KTHREAD in its flags).
+fn proc_of(stat: &[u8]) -> Option<Proc> {
+  const PF_KTHREAD: u64 = 0x0020_0000;
+  let stat = String::from_utf8_lossy(stat);
+  // The name in parentheses may hold spaces and parentheses: up to the last one. After it:
+  // state, ppid, pgrp, session, tty, tpgid, flags.
+  let (head, rest) = stat.rsplit_once(')')?;
+  let (pid, name) = head.split_once(" (")?;
+  let f: Vec<&str> = rest.split_whitespace().collect();
+  let flags: u64 = f.get(6)?.parse().ok()?;
+  if matches!(f.first(), Some(&("Z" | "X" | "x"))) || flags & PF_KTHREAD != 0 {
+    return None;
+  }
+
+  Some(Proc { pid: pid.parse().ok()?, ppid: f.get(1)?.parse().ok()?, name: name.into() })
+}
+
 pub fn is_ext4(dev: &str) -> io::Result<bool> {
   let mut buf = [0u8; 1082];
   fs::File::open(dev)?.read_exact(&mut buf)?;
@@ -518,16 +532,17 @@ mod tests {
 
   #[test]
   fn alive_processes() {
+    let p = |pid, ppid, name: &str| Some(Proc { pid, ppid, name: name.into() });
     for (stat, want) in [
-      ("812 (dockerd) S 1 812 812 0 -1 4194560 7516 0 0 0", true),
-      ("90 (my (odd) name) R 1 90 90 0 -1 4194304 0 0 0 0", true),
-      ("812 (dockerd) D 1 812 812 0 -1 4194564 7516 0 0 0", true), // ending, files still open
-      ("813 (sh) Z 1 813 813 0 -1 4227084 0 0 0 0", false),
-      ("2 (kthreadd) S 0 0 0 0 -1 2129984 0 0 0 0", false),
-      ("71 (jbd2/vdb-8) S 2 0 0 0 -1 2129984 0 0 0 0", false),
-      ("", false),
+      ("812 (dockerd) S 1 812 812 0 -1 4194560 7516 0 0 0", p(812, 1, "dockerd")),
+      ("90 (my (odd) name) R 7 90 90 0 -1 4194304 0 0 0 0", p(90, 7, "my (odd) name")),
+      ("812 (dockerd) D 1 812 812 0 -1 4194564 7516 0 0 0", p(812, 1, "dockerd")), // ending
+      ("813 (sh) Z 1 813 813 0 -1 4227084 0 0 0 0", None),
+      ("2 (kthreadd) S 0 0 0 0 -1 2129984 0 0 0 0", None),
+      ("71 (jbd2/vdb-8) S 2 0 0 0 -1 2129984 0 0 0 0", None),
+      ("", None),
     ] {
-      assert_eq!(alive(stat), want, "{stat}");
+      assert_eq!(proc_of(stat.as_bytes()), want, "{stat}");
     }
   }
 

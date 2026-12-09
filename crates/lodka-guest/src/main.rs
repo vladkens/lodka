@@ -2,10 +2,11 @@
 //! PID 1 of lodka's VM: mounts the file systems (a read-only erofs root, the data disk at
 //! /var/lib), sets the Mac's time zone, starts the network, sshd and dockerd and keeps them
 //! running, reaps orphans, and talks to lodka on the Mac over vsock. Trims its page cache when
-//! idle, and powers the VM off when lodka asks. Run by dockerd, it is its userland proxy for a
-//! published port (proxy.rs).
+//! idle, and powers the VM off when lodka asks, or asks it to sleep and nothing runs (idle.rs).
+//! Run by dockerd, it is its userland proxy for a published port (proxy.rs).
 
 mod agent;
+mod idle;
 mod proxy;
 mod sys;
 mod trim;
@@ -476,6 +477,11 @@ const SYSCTLS: &[(&str, &str)] = &[
 /// The services running now: pid and name.
 static RUNNING: Mutex<Vec<(u32, &str)>> = Mutex::new(Vec::new());
 
+/// The services running now, by pid and name.
+pub fn services() -> Vec<(u32, &'static str)> {
+  RUNNING.lock().unwrap().clone()
+}
+
 /// Name, command line, the open files it may have when more than the kernel's default, and its
 /// oom_score_adj, which its children keep: the lower, the later the kernel kills it when memory
 /// runs out; a container's is 0.
@@ -614,7 +620,13 @@ fn watch_signals() {
 /// gets DOCKERD_STOP_WAIT: it stops the containers, each within its own stop timeout, then
 /// containerd and its shims, which outlive a SIGTERM of their own. The rest get REST_WAIT.
 pub fn shutdown(restart: bool) -> ! {
-  STOPPING.store(true, Ordering::Release);
+  // A second call, as lodka's power off during a sleep's, waits for the first's end.
+  if STOPPING.swap(true, Ordering::AcqRel) {
+    loop {
+      thread::park();
+    }
+  }
+
   log!("{}", if restart { "rebooting" } else { "powering off" });
   let t0 = Instant::now();
   let running = |name| RUNNING.lock().unwrap().iter().find(|x| x.1 == name).map(|x| x.0);

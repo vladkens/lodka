@@ -23,8 +23,8 @@ the disk, memory, the VM's life, builds and the guest's kernel. Each prints a ve
 `run` starts lodka in folders of its own under `$COMPAT` (`/private/tmp/lodka-compat` by default):
 `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and `DOCKER_CONFIG` there, so the Mac's own
 lodka, its disk and its Docker config stay as they are. It refuses to start while any VM runs on
-the Mac. The VM gets 4 CPUs, 4 GiB and a 32 GiB disk, the folders shared by default, and a small
-exFAT disk image mounted under /Volumes and shared. The Mac-side files go in
+the Mac. The VM gets 4 CPUs, 4 GiB and a 32 GiB disk, never sleeps, the folders shared by
+default, and a small exFAT disk image mounted under /Volumes and shared. The Mac-side files go in
 `~/lodka-compat.noindex`. lodka is `$LODKA`, or `lodka` on the PATH, its guest files
 `$LODKA_GUEST` or its own; images come from mirror.gcr.io.
 
@@ -33,7 +33,7 @@ policies, stop timeouts, binfmt, `share = none`, a killed VM), then one in a VM 
 own (a full disk, grown). Everything goes at the end unless `--keep`; `--json` saves the results.
 A case during which dockerd died fails, whatever it checked; one during which Docker's API didn't
 answer is an error. The cases that write gigabytes skip when the Mac has no room for them. A full
-run takes about 15 minutes, 10 VM starts, and pulls about 3 GB.
+run takes about 15 minutes, 12 VM starts, and pulls about 3 GB.
 """
 
 import argparse
@@ -78,7 +78,8 @@ ELASTIC = f"{MIRROR}/elasticsearch:8.15.0"
 BINFMT = "tonistiigi/binfmt:latest"
 PULL = [ALPINE, NGINX, REDIS, PY, POSTGRES]  # the others as cases need them
 MIN_FREE = 2  # GiB on the Mac to start; heavier cases ask for more
-CONF = "cpus = 4\nmemory = 4\ndisk = 32\nshare = ~\nshare = /tmp\nshare = $TMPDIR\n"
+# Never asleep: cases idle minutes (M1, M3) and compare dockerd's pid across one; L5 sleeps.
+CONF = "cpus = 4\nmemory = 4\ndisk = 32\nsleep = off\nshare = ~\nshare = /tmp\nshare = $TMPDIR\n"
 CONF += "share = {volume}\n"
 VOLUMES = {"shared": "LCSHARED", "unshared": "LCUNSHARED"}  # exFAT disk images, 64 MiB each
 # What runs a VM on a Mac: lodka's, Virtualization.framework's, OrbStack's, Docker Desktop's,
@@ -1430,6 +1431,55 @@ def l3(t: Lab):
     return last == ["clean"], detail + f"the container's last words {last}"
 
 
+@case("L5", "The VM asleep with nothing running, woken on use", "feature", "restart")
+def l5(t: Lab):
+    """sleep = 5s: a volume across a sleep; docker and lodka ssh wake it; a stopped
+    --restart always container keeps it up; lodka stop asleep."""
+    t.conf(CONF.format(volume=t.volumes["shared"]).replace("sleep = off", "sleep = 5s"))
+    t.restart()
+    try:
+        asleep = lambda: "asleep" in t.lodka("status").stdout  # noqa: E731
+        pid = t.pid()
+        t.d("run", "--rm", "-v", "lc-l5:/v", ALPINE, "sh", "-c", "echo kept > /v/f")
+        t0 = time.monotonic()
+        if not until(asleep, 60, 0.5):
+            return False, "not asleep 60 s after the last docker command, with sleep = 5s"
+
+        fell = time.monotonic() - t0
+        time.sleep(3)
+        mem, same = footprint(pid), t.pid() == pid
+        t0 = time.monotonic()
+        kept = t.d("run", "--rm", "-v", "lc-l5:/v", ALPINE, "cat", "/v/f").stdout.strip()
+        woke = time.monotonic() - t0
+        detail = f"asleep {fell:.0f} s after the last command, {mem}, the same process: {same}; "
+        detail += f"docker run woke it in {woke:.1f} s, the volume {kept!r}; "
+
+        t.d("run", "-d", "--name", "lc-l5r", "--restart", "always", NGINX)
+        t.d("stop", "lc-l5r")
+        held = not until(asleep, 20, 1)
+        t.d("rm", "lc-l5r")
+        if not until(asleep, 60, 0.5):
+            return False, detail + "not asleep 60 s after the restart: always container went"
+
+        t0 = time.monotonic()
+        ssh = t.guest("true").returncode == 0
+        woke_ssh = time.monotonic() - t0
+        until(asleep, 60, 0.5)
+        t0 = time.monotonic()
+        t.stop()
+        took = time.monotonic() - t0
+        gone = until(lambda: not pgrep("-f", "lodka _vm"), 10)
+        detail += f"a stopped --restart always container kept it up: {held}; "
+        detail += f"lodka ssh woke it: {ssh}, in {woke_ssh:.1f} s; "
+        detail += f"lodka stop asleep took {took:.1f} s, the process gone: {gone}"
+        ok = same and kept == "kept" and held and ssh and gone and max(woke, woke_ssh) < 5
+        return ok, detail
+    finally:
+        t.conf(CONF.format(volume=t.volumes["shared"]))
+        t.restart()
+        t.docker("volume", "rm", "lc-l5", timeout=30)
+
+
 # MARK: Builds
 
 
@@ -1559,7 +1609,7 @@ def g5(t: Lab):
 @case("P11b", "Load through a forwarded port with share = none", "bug", "restart")
 def p11b(t: Lab):
     """The VM process with no shared folder: it doesn't raise its descriptor limit (256)."""
-    t.conf("cpus = 4\nmemory = 4\ndisk = 32\nshare = none\n")
+    t.conf("cpus = 4\nmemory = 4\ndisk = 32\nsleep = off\nshare = none\n")
     t.restart()
     try:
         return load(t, 18094)

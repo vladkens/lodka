@@ -1,8 +1,8 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! The guest's side of the link to lodka on the Mac: the control channel (the clock, the SSH
-//! key, power off; the guest's address, Docker's state and its listening ports back, and the
-//! ports dockerd's proxies ask for), and the connections lodka opens: Docker's API, joined to
-//! dockerd's socket, and the forwarded ports.
+//! key, power off and sleep; the guest's address, Docker's state, its listening ports and whether
+//! it idles back, and the ports dockerd's proxies ask for), and the connections lodka opens:
+//! Docker's API, joined to dockerd's socket, and the forwarded ports.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
@@ -16,7 +16,7 @@ use std::{fs, thread};
 
 use lodka_proto::{CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_PORT};
 
-use crate::{log, shutdown, sys};
+use crate::{idle, log, shutdown, sys};
 
 pub const DOCKER_SOCK: &str = "/run/docker.sock";
 const AUTHORIZED_KEYS: &str = "/run/lodka/authorized_keys";
@@ -38,11 +38,13 @@ struct Link {
   ports_told: Option<Instant>,
   /// The `bind` lines waiting for lodka's answer: an id, the port, where the answer goes.
   asked: Vec<(u64, u16, mpsc::Sender<Option<String>>)>,
+  idle: Option<bool>,
 }
 
 impl Link {
   const fn new(out: Option<UnixStream>) -> Link {
-    Link { out, addr: None, docker: false, ports: None, ports_told: None, asked: Vec::new() }
+    let (addr, ports, ports_told, idle) = (None, None, None, None);
+    Link { out, addr, docker: false, ports, ports_told, asked: Vec::new(), idle }
   }
 
   /// Sends a line to lodka; false when it isn't connected.
@@ -61,6 +63,8 @@ impl Link {
 static LINK: Mutex<Link> = Mutex::new(Link::new(None));
 /// The `bind` lines sent, for each one's id.
 static BINDS: AtomicU64 = AtomicU64::new(0);
+/// Why the guest last didn't sleep, said once.
+static NOT_ASLEEP: Mutex<String> = Mutex::new(String::new());
 
 pub fn start() {
   spawn("control", control);
@@ -108,6 +112,7 @@ fn serve(stream: UnixStream) -> io::Result<()> {
         std::fs::write(AUTHORIZED_KEYS, format!("{key}\n"))?;
       }
       Some(Ctl::Poweroff) => shutdown(false),
+      Some(Ctl::Sleep) => sleep(),
       Some(Ctl::Bound { port, error }) => answered(port, error),
       _ => log!("control: unexpected {line:?}"),
     }
@@ -120,14 +125,51 @@ fn serve(stream: UnixStream) -> io::Result<()> {
 fn report() {
   loop {
     tell();
-    thread::sleep(Duration::from_secs(1));
+    // Every 10 ms until lodka knows Docker is up: it holds Docker's socket until then, so this is
+    // how late `lodka start` sees Docker.
+    let told = LINK.lock().unwrap().docker;
+    thread::sleep(Duration::from_millis(if told { 1000 } else { 10 }));
   }
 }
 
-/// Tells lodka what changed: the address, Docker coming up, the ports.
+/// lodka saw the guest idle a while: if it still is, policies counted, it says `sleep` and powers
+/// off, telling lodka nothing more; else it says `busy`. Under the link's lock: a report that
+/// crossed lodka's `sleep` said `busy`, which lodka took as a no already.
+fn sleep() {
+  let mut link = LINK.lock().unwrap();
+  let why = match link.idle {
+    Some(true) => idle::busy(true),
+    _ => Some("busy since lodka asked".into()),
+  };
+
+  let Some(why) = why else {
+    if link.send(&Ctl::Sleep) {
+      link.out = None;
+      drop(link);
+      log!("going to sleep");
+      shutdown(false)
+    }
+
+    return;
+  };
+
+  if link.send(&Ctl::Busy) {
+    link.idle = None;
+  }
+
+  drop(link);
+  let mut said = NOT_ASLEEP.lock().unwrap();
+  if *said != why {
+    log!("not going to sleep: {why}");
+    *said = why;
+  }
+}
+
+/// Tells lodka what changed: the address, Docker coming up, the ports, whether the guest idles.
 fn tell() {
   let addr = sys::ipv4("eth0").map(|x| x.to_string());
   let up = !LINK.lock().unwrap().docker && docker_up();
+  let idle = idle::busy(false).is_none();
   let mut link = LINK.lock().unwrap();
   if link.out.is_none() {
     return;
@@ -152,6 +194,10 @@ fn tell() {
   if (stale || link.ports.as_ref() != Some(&ports)) && link.send(&Ctl::Ports(ports.clone())) {
     link.ports = Some(ports);
     link.ports_told = Some(Instant::now());
+  }
+
+  if link.idle != Some(idle) && link.send(if idle { &Ctl::Idle } else { &Ctl::Busy }) {
+    link.idle = Some(idle);
   }
 }
 
@@ -279,16 +325,20 @@ fn listen(port: u32, join: fn(UnixStream) -> io::Result<()>) {
   }
 }
 
-/// Joins a connection to dockerd's socket. One that comes before dockerd listens closes unlogged:
-/// `lodka start` asks every 10 ms until it does.
+/// Joins a connection to dockerd's socket. One that comes while dockerd doesn't listen, once
+/// lodka's gate gives up waiting for it, closes unlogged.
 fn docker(x: UnixStream) -> io::Result<()> {
-  match UnixStream::connect(DOCKER_SOCK) {
+  idle::API.fetch_add(1, Ordering::AcqRel);
+  let r = match UnixStream::connect(DOCKER_SOCK) {
     Ok(d) => splice(x, d),
     Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
       Ok(())
     }
     Err(e) => Err(e),
-  }
+  };
+
+  idle::API.fetch_sub(1, Ordering::AcqRel);
+  r
 }
 
 /// Joins a connection to the port of the Mac's address its first line names, on the guest's
