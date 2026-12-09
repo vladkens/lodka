@@ -42,9 +42,12 @@ pub static STOPPING: AtomicBool = AtomicBool::new(false);
 const REST_WAIT: Duration = Duration::from_secs(5);
 /// How long the processes killed then get to end and close their files.
 const KILL_WAIT: Duration = Duration::from_secs(2);
+/// How long the data disk's trim gets as the VM powers off.
+const TRIM_WAIT: Duration = Duration::from_secs(1);
 // The guest powers off within the time lodka gives it.
 const _: () = assert!(
-  DOCKERD_STOP_WAIT.as_secs() + REST_WAIT.as_secs() + KILL_WAIT.as_secs() < POWEROFF_WAIT.as_secs()
+  DOCKERD_STOP_WAIT.as_secs() + REST_WAIT.as_secs() + KILL_WAIT.as_secs() + TRIM_WAIT.as_secs()
+    < POWEROFF_WAIT.as_secs()
 );
 /// The zone files, from Alpine's tzdata.
 const ZONEINFO: &str = "/usr/share/zoneinfo";
@@ -652,7 +655,8 @@ pub fn shutdown(restart: bool) -> ! {
 
 /// Closes the data disk's journal, so the next boot replays none: unmounts the disk's other
 /// mounts (Docker's root, bound onto itself, and /root) and what is below them, makes it
-/// read-only, which closes the journal even if a mount stays, then unmounts /var/lib.
+/// read-only, which closes the journal even if a mount stays, gives its free space back to the
+/// Mac, then unmounts /var/lib.
 fn unmount_data() {
   let dev = match fs::metadata("/var/lib") {
     Ok(x) => format!("{}:{}", libc::major(x.dev()), libc::minor(x.dev())),
@@ -675,7 +679,10 @@ fn unmount_data() {
     }
   }
 
-  for x in [sys::remount_ro("/var/lib"), sys::umount("/var/lib")] {
+  // ext4 discards what a commit frees from a worker that gives up once an unmount starts: the
+  // space Docker freed in the seconds before a stop stayed in the Mac's file. A trim sends it.
+  let ro = sys::remount_ro("/var/lib");
+  for x in [ro, sys::trim("/var/lib", TRIM_WAIT), sys::umount("/var/lib")] {
     if let Err(e) = x {
       log!("{e}");
     }
