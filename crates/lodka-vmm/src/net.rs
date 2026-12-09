@@ -6,17 +6,18 @@
 //! sends the guest's packets on as they are, and a bigger one than the route takes is lost.
 //! The interface stops with the VM: vmnet keeps the subnet of one whose process ended without
 //! stopping it for an hour, and gives a network one of 64, so the 65th start within the hour
-//! failed.
+//! failed. vmnet takes some 50 ms to start one, which the guest's boot doesn't wait for.
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{c_char, c_void};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use block2::RcBlock;
 
+use crate::machine::{Stop, Stopper};
 use crate::mem::Mem;
 use crate::virtio::{Chain, Device, Irq, Queue, Wake, worker};
 
@@ -68,6 +69,7 @@ unsafe extern "C" {
   ) -> u32;
   fn vmnet_read(iface: Handle, packets: *mut PktDesc, count: *mut i32) -> u32;
   fn vmnet_write(iface: Handle, packets: *mut PktDesc, count: *mut i32) -> u32;
+  static vmnet_allocate_mac_address_key: *const c_char;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -78,7 +80,7 @@ unsafe extern "C" {
 unsafe extern "C" {
   fn dispatch_queue_create(label: *const c_char, attr: Handle) -> Handle;
   fn xpc_dictionary_create(keys: *const c_void, values: *const c_void, count: usize) -> Handle;
-  fn xpc_dictionary_get_string(dict: Handle, key: *const c_char) -> *const c_char;
+  fn xpc_dictionary_set_bool(dict: Handle, key: *const c_char, value: bool);
   fn xpc_dictionary_get_uint64(dict: Handle, key: *const c_char) -> u64;
 }
 
@@ -117,7 +119,10 @@ impl Drop for Iface {
 }
 
 pub struct Net {
-  iface: Option<Iface>,
+  /// The interface once vmnet started it, for the net thread; none comes if it failed.
+  started: Option<mpsc::Receiver<Iface>>,
+  /// The thread that starts the interface.
+  starting: Option<JoinHandle<()>>,
   /// The net thread, which holds the interface once started.
   thread: Option<JoinHandle<()>>,
   pub mac: [u8; 6],
@@ -127,85 +132,100 @@ pub struct Net {
 }
 
 impl Net {
-  /// Starts an interface on a new shared network. Each start gets a new MAC address and
-  /// subnet, so a new address for the guest: macOS 26 ignores the interface id it is given.
-  pub fn start() -> io::Result<Net> {
+  /// A card with a new MAC address of its own, on an interface of a new shared network, which
+  /// vmnet starts meanwhile: until it does, the guest's packets wait in their queue. Each start
+  /// gets a new subnet, so a new address for the guest. If vmnet fails, `stopper` stops the VM.
+  pub fn start(stopper: Stopper) -> io::Result<Net> {
     let wake = Arc::new(Wake::new()?);
+    let (mac, mtu) = (new_mac(), guest_mtu(route_mtu(), 0));
     let (tx, rx) = mpsc::channel();
-    // SAFETY: plain vmnet and libdispatch calls; the handler runs once on `queue`, and the
-    // objects it gets are valid while it runs.
-    let (iface, mac, vmnet_mtu) = unsafe {
-      let mut status = 0;
-      let config = vmnet_network_configuration_create(VMNET_SHARED_MODE, &mut status);
-      if config.is_null() {
-        return Err(io::Error::other(format!("vmnet configuration: status {status}")));
-      }
-
-      let network = vmnet_network_create(config, &mut status);
-      if network.is_null() {
-        let msg = format!(
-          "vmnet network: status {status} (signed with the virtualization entitlement? macOS 26+?)"
-        );
-        return Err(io::Error::other(msg));
-      }
-
-      let desc = xpc_dictionary_create(std::ptr::null(), std::ptr::null(), 0);
-      let queue = dispatch_queue_create(c"lodka.vmnet".as_ptr(), std::ptr::null_mut());
-      let done = RcBlock::new(move |status: u32, params: Handle| {
-        let (mac, mtu) = match params.is_null() {
-          true => (None, 0),
-          false => {
-            let s = xpc_dictionary_get_string(params, c"vmnet_mac_address".as_ptr());
-            let mac = (!s.is_null()).then(|| CStr::from_ptr(s).to_string_lossy().into_owned());
-            (mac, xpc_dictionary_get_uint64(params, c"vmnet_mtu".as_ptr()))
+    let waker = wake.clone();
+    let starting =
+      thread::Builder::new().name("vmnet".into()).spawn(move || match iface(waker) {
+        Ok((iface, vmnet_mtu)) => {
+          if (1..mtu as u64).contains(&vmnet_mtu) {
+            eprintln!(
+              "lodka: vmnet's MTU is {vmnet_mtu}, the guest's {mtu}: bigger packets are lost"
+            );
           }
-        };
 
-        let _ = tx.send((status, mac, mtu));
-      });
-
-      // Owned once made, so a start that fails below stops it again.
-      let made = vmnet_interface_start_with_network(network, desc, queue, &done);
-      let iface = match made.is_null() {
-        true => {
-          CFRelease(network.cast_const());
-          None
+          let _ = tx.send(iface);
         }
-        false => Some(Iface { iface: made, queue, network }),
-      };
+        Err(e) => stopper.stop(Stop::Error(e.to_string())),
+      })?;
 
-      let (status, mac, vmnet_mtu) = rx
-        .recv_timeout(Duration::from_secs(10))
-        .map_err(|_| io::Error::other("vmnet interface did not start"))?;
-      let Some(iface) = iface.filter(|_| status == VMNET_SUCCESS) else {
-        return Err(io::Error::other(format!("vmnet interface: status {status}")));
-      };
-
-      let waker = wake.clone();
-      let event = RcBlock::new(move |_event: u32, _info: Handle| waker.wake());
-      let status =
-        vmnet_interface_set_event_callback(iface.iface, PACKETS_AVAILABLE, queue, &event);
-      if status != VMNET_SUCCESS {
-        return Err(io::Error::other(format!("vmnet events: status {status}")));
-      }
-
-      std::mem::forget(event);
-      (iface, mac, vmnet_mtu)
-    };
-
-    let mac = mac
-      .as_deref()
-      .and_then(parse_mac)
-      .ok_or_else(|| io::Error::other("vmnet gave no MAC address"))?;
-    let mtu = guest_mtu(route_mtu(), vmnet_mtu);
-    Ok(Net { iface: Some(iface), thread: None, mac, mtu, wake })
+    Ok(Net { started: Some(rx), starting: Some(starting), thread: None, mac, mtu, wake })
   }
 }
 
-fn parse_mac(s: &str) -> Option<[u8; 6]> {
-  let parts: Vec<u8> =
-    s.split(':').map(|x| u8::from_str_radix(x, 16).ok()).collect::<Option<_>>()?;
-  parts.try_into().ok()
+/// Starts an interface on a new shared network for a guest that brings its own MAC address: one
+/// vmnet allocated would be known only once the interface is up. Returns it and vmnet's MTU.
+fn iface(wake: Arc<Wake>) -> io::Result<(Iface, u64)> {
+  let (tx, rx) = mpsc::channel();
+  // SAFETY: plain vmnet and libdispatch calls; the handler runs once on `queue`, and the
+  // objects it gets are valid while it runs.
+  unsafe {
+    let mut status = 0;
+    let config = vmnet_network_configuration_create(VMNET_SHARED_MODE, &mut status);
+    if config.is_null() {
+      return Err(io::Error::other(format!("vmnet configuration: status {status}")));
+    }
+
+    let network = vmnet_network_create(config, &mut status);
+    if network.is_null() {
+      let msg = format!(
+        "vmnet network: status {status} (signed with the virtualization entitlement? macOS 26+?)"
+      );
+      return Err(io::Error::other(msg));
+    }
+
+    let desc = xpc_dictionary_create(std::ptr::null(), std::ptr::null(), 0);
+    xpc_dictionary_set_bool(desc, vmnet_allocate_mac_address_key, false);
+    let queue = dispatch_queue_create(c"lodka.vmnet".as_ptr(), std::ptr::null_mut());
+    let done = RcBlock::new(move |status: u32, params: Handle| {
+      let mtu = match params.is_null() {
+        true => 0,
+        false => xpc_dictionary_get_uint64(params, c"vmnet_mtu".as_ptr()),
+      };
+
+      let _ = tx.send((status, mtu));
+    });
+
+    // Owned once made, so a start that fails below stops it again.
+    let made = vmnet_interface_start_with_network(network, desc, queue, &done);
+    let iface = match made.is_null() {
+      true => {
+        CFRelease(network.cast_const());
+        None
+      }
+      false => Some(Iface { iface: made, queue, network }),
+    };
+
+    let (status, mtu) = rx
+      .recv_timeout(Duration::from_secs(10))
+      .map_err(|_| io::Error::other("vmnet interface did not start"))?;
+    let Some(iface) = iface.filter(|_| status == VMNET_SUCCESS) else {
+      return Err(io::Error::other(format!("vmnet interface: status {status}")));
+    };
+
+    let event = RcBlock::new(move |_event: u32, _info: Handle| wake.wake());
+    let status = vmnet_interface_set_event_callback(iface.iface, PACKETS_AVAILABLE, queue, &event);
+    if status != VMNET_SUCCESS {
+      return Err(io::Error::other(format!("vmnet events: status {status}")));
+    }
+
+    std::mem::forget(event);
+    Ok((iface, mtu))
+  }
+}
+
+/// A random MAC address, unicast and locally administered.
+fn new_mac() -> [u8; 6] {
+  let mut mac = [0u8; 6];
+  // SAFETY: fills the 6 bytes it is given.
+  unsafe { libc::arc4random_buf(mac.as_mut_ptr().cast(), mac.len()) };
+  mac[0] = (mac[0] & !1) | 2;
+  mac
 }
 
 /// The MTU for the guest: the route's, at most vmnet's own; unknown ones count as an Ethernet's.
@@ -276,11 +296,17 @@ fn route_mtu() -> Option<u32> {
   }
 }
 
-/// Ends the net thread, which stops the interface it holds, before the VM goes.
+/// Ends the net thread, which stops the interface it holds, before the VM goes; and one not
+/// taken yet, as its thread ends.
 impl Drop for Net {
   fn drop(&mut self) {
     self.wake.stop();
     if let Some(x) = self.thread.take() {
+      let _ = x.join();
+    }
+
+    self.started = None;
+    if let Some(x) = self.starting.take() {
       let _ = x.join();
     }
   }
@@ -309,12 +335,22 @@ impl Device for Net {
   }
 
   fn activate(&mut self, mem: Arc<Mem>, queues: Vec<Queue>, irq: Irq) -> io::Result<()> {
-    let iface = self.iface.take().ok_or_else(|| io::Error::other("net started twice"))?;
+    let started = self.started.take().ok_or_else(|| io::Error::other("net started twice"))?;
     let (mut rxq, mut txq) = (queues[0].clone(), queues[1].clone());
     let mut spare: Vec<Chain> = Vec::new();
+    let mut iface = None;
     let thread = worker("net", self.wake.clone(), move || {
-      let sent = transmit(&iface, &mem, &mut txq)?;
-      let got = receive(&iface, &mem, &mut rxq, &mut spare)?;
+      let iface = match &iface {
+        Some(x) => x,
+        None => {
+          // The queues wait for the interface; with none, the VM is stopping.
+          let Ok(x) = started.recv() else { return Ok(()) };
+          iface.insert(x)
+        }
+      };
+
+      let sent = transmit(iface, &mem, &mut txq)?;
+      let got = receive(iface, &mem, &mut rxq, &mut spare)?;
       if sent && txq.wants_irq(&mem) || got && rxq.wants_irq(&mem) {
         irq.used();
       }
@@ -416,10 +452,12 @@ mod tests {
   use super::*;
 
   #[test]
-  fn macs() {
-    assert_eq!(parse_mac("4a:b8:eb:16:73:63"), Some([0x4a, 0xb8, 0xeb, 0x16, 0x73, 0x63]));
-    assert_eq!(parse_mac("4a:b8:eb:16:73"), None);
-    assert_eq!(parse_mac("4a:b8:eb:16:73:zz"), None);
+  fn macs_are_new_unicast_and_local() {
+    let (a, b) = (new_mac(), new_mac());
+    assert_ne!(a, b);
+    for x in [a, b] {
+      assert_eq!(x[0] & 3, 2, "{x:02x?}");
+    }
   }
 
   #[test]
@@ -443,7 +481,8 @@ mod tests {
   #[test]
   fn config() {
     let net = Net {
-      iface: None,
+      started: None,
+      starting: None,
       thread: None,
       mac: [2, 0, 0, 0, 0, 1],
       mtu: 1400,

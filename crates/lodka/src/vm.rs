@@ -133,7 +133,7 @@ pub fn serve() -> io::Result<()> {
     console: console.clone(),
   };
   let mut m = Machine::new(cfg)?;
-  let net = Net::start()?;
+  let net = Net::start(m.stopper())?;
   let mac = net.mac.map(|x| format!("{x:02x}")).join(":");
   eprintln!("lodka: {} cpus, {} GiB memory, mac {mac}, mtu {}", s.cpus, s.memory, net.mtu);
 
