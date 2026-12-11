@@ -31,6 +31,9 @@ const SELF: &str = "/sbin/lodka-guest";
 const HOST_KEY: &str = "/var/lib/lodka/ssh/ssh_host_ed25519_key";
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+/// How long dockerd waits for the guest's DNS from DHCP: vmnet's interface may come up after the
+/// guest boots.
+const DNS_WAIT: Duration = Duration::from_secs(10);
 /// The open files PID 1 may have: four for each connection lodka forwards (agent.rs), thousands
 /// under load; the kernel starts it with 1024.
 const FILES: u64 = 1 << 20;
@@ -74,6 +77,13 @@ fn main() {
   }
 
   for &(name, cmd, files, oom) in SERVICES {
+    // dockerd after DHCP, as Docker's systemd unit after network-online.target: a pull right
+    // after `lodka start` looks its registry up with resolv.conf, and the containers dockerd
+    // starts at once get a copy of it.
+    if name == "dockerd" && !wait_dns(DNS_WAIT) {
+      log!("no DNS from DHCP in {}s, dockerd starts without it", DNS_WAIT.as_secs());
+    }
+
     start(name, cmd, files, oom);
   }
 
@@ -548,6 +558,23 @@ fn start(name: &'static str, cmd: &[&str], files: Option<u64>, oom: i32) {
       log!("{name}: {e}, starting it again");
       again(name);
     }
+  }
+}
+
+/// Waits up to `wait` for a nameserver in resolv.conf, which udhcpc's hook writes.
+fn wait_dns(wait: Duration) -> bool {
+  let t0 = Instant::now();
+  loop {
+    let conf = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    if conf.lines().any(|x| x.starts_with("nameserver")) {
+      return true;
+    }
+
+    if t0.elapsed() >= wait {
+      return false;
+    }
+
+    thread::sleep(Duration::from_millis(5));
   }
 }
 
