@@ -636,12 +636,18 @@ impl Gate {
     self.cond.notify_all();
   }
 
-  /// The guest's `idle` or `busy`; `busy` while asked to sleep is its no.
+  /// The guest's `idle` or `busy`. A `busy` that crossed a `sleep` keeps the gate closed: the
+  /// guest answers the `sleep` after it, as things are then.
   fn idle(&self, idle: bool) {
     self.change(|st| match idle {
       true => _ = st.idle.get_or_insert_with(Instant::now),
-      false => (st.idle, st.sleeping) = (None, None),
+      false => st.idle = None,
     });
+  }
+
+  /// The guest's `awake`, its no to a `sleep`: the gate opens, and the idle counts anew.
+  fn awake(&self) {
+    self.change(|st| (st.idle, st.sleeping) = (None, None));
   }
 
   /// Whether the powered off guest went to sleep, not to stop: the process sleeps then.
@@ -783,6 +789,7 @@ impl Control {
         Some(Ctl::Idle) => self.gate.idle(true),
         Some(Ctl::Busy) => self.gate.idle(false),
         Some(Ctl::Sleep) => self.gate.change(|st| st.going = true),
+        Some(Ctl::Awake) => self.gate.awake(),
         Some(Ctl::Ports(x)) => {
           if let Some(p) = self.ports.lock().unwrap().as_mut() {
             p.update(&x);
@@ -948,6 +955,18 @@ mod tests {
     assert_eq!(st.next(boot, Some(after)), Some(boot + s(65) + POWEROFF_WAIT));
     st.stopping = true;
     assert_eq!(st.next(boot, Some(after)), None, "stopping: the signal's watch stops it");
+  }
+
+  #[test]
+  fn only_awake_opens_the_gate_after_a_sleep() {
+    let gate = Gate::new(Some(Duration::from_secs(60)));
+    gate.change(|st| (st.docker, st.sleeping) = (true, Some(Instant::now())));
+    gate.idle(false);
+    gate.idle(true);
+    assert!(!gate.lock().open(), "a busy that crossed the sleep");
+    gate.awake();
+    let st = gate.lock();
+    assert!(st.open() && st.idle.is_none());
   }
 
   #[test]

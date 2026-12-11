@@ -133,8 +133,8 @@ fn report() {
 }
 
 /// lodka saw the guest idle a while: if it still is, policies counted, it says `sleep` and powers
-/// off, telling lodka nothing more; else it says `busy`. Under the link's lock: a report that
-/// crossed lodka's `sleep` said `busy`, which lodka took as a no already.
+/// off, telling lodka nothing more; else it says `awake`. Under the link's lock, so a `busy` that
+/// crossed lodka's `sleep` is a no too: lodka keeps Docker's socket closed until the answer.
 fn sleep() {
   let mut link = LINK.lock().unwrap();
   let why = match link.idle {
@@ -153,7 +153,8 @@ fn sleep() {
     return;
   };
 
-  if link.send(&Ctl::Busy) {
+  // lodka forgets the guest's idle: the next report tells it again.
+  if link.send(&Ctl::Awake) {
     link.idle = None;
   }
 

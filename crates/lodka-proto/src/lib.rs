@@ -24,7 +24,7 @@ pub const DOCKERD_STOP_WAIT: Duration = Duration::from_secs(90);
 pub const POWEROFF_WAIT: Duration = Duration::from_secs(100);
 
 /// One line on the control channel. Host to guest: `Time`, `Key`, `Poweroff`, `Bound`, `Sleep`;
-/// guest to host: `Hello`, `Addr`, `Docker`, `Ports`, `Bind`, `Idle`, `Busy`, `Sleep`.
+/// guest to host: `Hello`, `Addr`, `Docker`, `Ports`, `Bind`, `Idle`, `Busy`, `Sleep`, `Awake`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ctl {
   /// The Mac's clock, as seconds and nanoseconds since the epoch.
@@ -54,11 +54,13 @@ pub enum Ctl {
   /// Nothing of the person's runs in the guest, and no Docker API connection is open; told as
   /// it changes.
   Idle,
-  /// Something does, or the guest won't sleep: the answer to a `Sleep` it refuses.
+  /// Something does; told as it changes.
   Busy,
-  /// To the guest: the VM goes to sleep if the guest still idles, else it answers `Busy`. To
+  /// To the guest: the VM goes to sleep if the guest still idles, else it answers `Awake`. To
   /// lodka: it does, the guest powers off, with no line after.
   Sleep,
+  /// The answer to a `Sleep` the guest refuses. A `Busy` may cross a `Sleep`; only this answers it.
+  Awake,
 }
 
 impl Ctl {
@@ -91,6 +93,7 @@ impl Ctl {
       "idle" => Ctl::Idle,
       "busy" => Ctl::Busy,
       "sleep" => Ctl::Sleep,
+      "awake" => Ctl::Awake,
       _ => return None,
     };
 
@@ -118,6 +121,7 @@ impl std::fmt::Display for Ctl {
       Ctl::Idle => write!(f, "idle"),
       Ctl::Busy => write!(f, "busy"),
       Ctl::Sleep => write!(f, "sleep"),
+      Ctl::Awake => write!(f, "awake"),
     }
   }
 }
@@ -340,6 +344,7 @@ mod tests {
       Ctl::Idle,
       Ctl::Busy,
       Ctl::Sleep,
+      Ctl::Awake,
     ];
     for x in cases {
       assert_eq!(Ctl::parse(&format!("{x}\n")), Some(x));
