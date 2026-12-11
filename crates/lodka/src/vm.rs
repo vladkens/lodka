@@ -78,6 +78,10 @@ pub fn serve() -> io::Result<()> {
   // Freed memory reported in blocks from 16 KiB, the Mac's page, up: the 2 MiB default leaves
   // page cache freed page by page in the guest.
   cmdline += " page_reporting.page_reporting_order=2";
+  // RCU's grace periods expedited: each iptables change waits for one, which takes some 5 ms at
+  // 1000 Hz and under 1 ms expedited. On M2, dockerd's start 0.55 s → 0.26 s, a container's
+  // `docker run` in the guest 155 ms → 140 ms.
+  cmdline += " rcupdate.rcu_expedited=1";
   match env::var_os("LODKA_DEBUG") {
     Some(_) => cmdline += " earlycon=pl011,0x09000000 loglevel=7",
     None => cmdline += " quiet",
@@ -133,7 +137,7 @@ pub fn serve() -> io::Result<()> {
     console: console.clone(),
   };
   let mut m = Machine::new(cfg)?;
-  let net = Net::start()?;
+  let net = Net::start(m.stopper())?;
   let mac = net.mac.map(|x| format!("{x:02x}")).join(":");
   eprintln!("lodka: {} cpus, {} GiB memory, mac {mac}, mtu {}", s.cpus, s.memory, net.mtu);
 

@@ -127,7 +127,7 @@ written inside a container, the stop, idle CPU, the versions and the method are 
 
 ## 🤝 Contributing
 
-Pull requests are welcome, including ones made with agents: point yours at [agents.md](agents.md).
+Pull requests are welcome, including ones made with agents: point yours at [AGENTS.md](AGENTS.md).
 
 ## 📝 License
 

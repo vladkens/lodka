@@ -279,8 +279,16 @@ fn listen(port: u32, join: fn(UnixStream) -> io::Result<()>) {
   }
 }
 
+/// Joins a connection to dockerd's socket. One that comes before dockerd listens closes unlogged:
+/// `lodka start` asks every 10 ms until it does.
 fn docker(x: UnixStream) -> io::Result<()> {
-  splice(x, UnixStream::connect(DOCKER_SOCK)?)
+  match UnixStream::connect(DOCKER_SOCK) {
+    Ok(d) => splice(x, d),
+    Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+      Ok(())
+    }
+    Err(e) => Err(e),
+  }
 }
 
 /// Joins a connection to the port of the Mac's address its first line names, on the guest's

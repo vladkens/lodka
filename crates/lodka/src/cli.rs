@@ -21,6 +21,9 @@ use crate::share::{Device, Folder};
 use crate::{bad, context, share, ui};
 
 const START_WAIT: Duration = Duration::from_secs(120);
+/// How often `start` asks whether Docker answers. Once dockerd's socket is there, a ping waits
+/// for the answer itself: this is how late `start` sees the socket.
+const PING_EVERY: Duration = Duration::from_millis(10);
 /// How long `stop` waits for the VM: the guest's power off, which waits for the containers' stop
 /// timeouts, then the VM's own end.
 const STOP_WAIT: Duration = Duration::from_secs(POWEROFF_WAIT.as_secs() + 10);
@@ -80,7 +83,7 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
       return Ok(());
     }
 
-    thread::sleep(Duration::from_millis(100));
+    thread::sleep(PING_EVERY);
   }
 
   let log = dirs::log_file();

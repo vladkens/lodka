@@ -11,7 +11,9 @@
   guest trims its page cache.
 - The network: a vmnet shared network, so macOS does NAT, DHCP and DNS. Packets go between vmnet
   and guest memory with no copy. The guest's MTU is that of the Mac's route at the VM's start: a
-  VPN turned on later with a smaller MTU takes a `lodka stop` and `lodka start`.
+  VPN turned on later with a smaller MTU takes a `lodka stop` and `lodka start`. The guest's MAC
+  address is lodka's own, so the guest boots while vmnet starts the interface. Its kernel ticks at
+  1000 Hz and expedites RCU's grace periods, which each iptables change Docker makes waits for.
 - Docker's socket and containers' ports on the Mac: each connection goes over vsock into the
   guest, to dockerd's socket or the port on the guest's loopback.
 - In the guest, `lodka-guest` is PID 1: it mounts the file systems, starts DHCP, sshd and dockerd
