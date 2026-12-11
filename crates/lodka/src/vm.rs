@@ -82,6 +82,14 @@ pub fn serve() -> io::Result<()> {
   // 1000 Hz and under 1 ms expedited. On M2, dockerd's start 0.55 s → 0.26 s, a container's
   // `docker run` in the guest 155 ms → 140 ms.
   cmdline += " rcupdate.rcu_expedited=1";
+  // What the kernel takes at boot and writes, so the Mac's for good, cut where nothing uses it:
+  // - the DMA bounce buffer: 64 MiB once RAM passes 4 GiB, and virtio, without
+  //   VIRTIO_F_ACCESS_PLATFORM, never bounces; 1 MiB keeps kmalloc's small caches, which the kernel
+  //   drops without one;
+  // - the linear map in 4 KiB pages, 2 MiB per GiB of RAM, which `rodata=full` (the default) needs
+  //   to make the aliases of read-only vmalloc memory read-only too: 2 MiB blocks;
+  // - the dentry and inode hash tables, sized by RAM (12 MiB for 8 GiB): 3 MiB.
+  cmdline += " swiotlb=512 rodata=noalias dhash_entries=262144 ihash_entries=131072";
   match env::var_os("LODKA_DEBUG") {
     Some(_) => cmdline += " earlycon=pl011,0x09000000 loglevel=7",
     None => cmdline += " quiet",

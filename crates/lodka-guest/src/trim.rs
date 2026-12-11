@@ -19,8 +19,12 @@ const IDLE_TICKS: u32 = 12;
 const HOLD_TICKS: u32 = 360;
 /// Ticks after its last step that a trim's pages coming back still count: five minutes.
 const WATCH_TICKS: u32 = 30;
-/// The page cache a trim leaves.
-const FLOOR: u64 = 256 << 20;
+/// The page cache a trim leaves. Measured on an idle guest after a few `docker run`s: down to
+/// 128 MiB, 4 MiB of the 56 taken came back in the next 5 runs and 3 minutes; down to 64, 65 of
+/// 121.
+const FLOOR: u64 = 128 << 20;
+/// The least a trim starts for: less isn't worth a compaction.
+const LEAST: u64 = 32 << 20;
 /// Idle: busy for less than this share of all vCPUs' time, with less disk I/O and memory stall
 /// than this in a tick.
 const IDLE_CPU: f64 = 0.01;
@@ -237,14 +241,13 @@ impl Trim {
       return self.step(step.min(s.file - FLOOR));
     }
 
-    // A new trim, once the guest has been idle long enough and has a step to give over the
-    // floor; the floor alone isn't worth a compaction.
-    if self.idle < IDLE_TICKS || self.hold > 0 || self.out || s.file < FLOOR + step {
+    // A new trim, once the guest has been idle long enough and has enough over the floor.
+    if self.idle < IDLE_TICKS || self.hold > 0 || self.out || s.file < FLOOR + LEAST {
       return Act::Wait;
     }
 
     (self.running, self.taken, self.refaults) = (true, 0, s.refaults);
-    self.step(step)
+    self.step(step.min(s.file - FLOOR))
   }
 
   fn step(&mut self, n: u64) -> Act {
@@ -324,6 +327,14 @@ mod tests {
     // Busy mid-trim: it ends, with no compaction.
     assert_eq!(t.tick(&Sample { io: 64 << 20, ..idle(2 * GIB, 0) }), Act::Wait);
     assert!(!t.running);
+  }
+
+  #[test]
+  fn trims_less_than_a_step_once_worth_a_compaction() {
+    let mut t = Trim { idle: IDLE_TICKS, ..Default::default() };
+    assert_eq!(t.tick(&idle(FLOOR + LEAST - 1, 0)), Act::Wait);
+    assert_eq!(t.tick(&idle(FLOOR + (60 << 20), 0)), Act::Step(60 << 20));
+    assert_eq!(t.tick(&idle(FLOOR, 0)), Act::Compact(60 << 20));
   }
 
   #[test]
