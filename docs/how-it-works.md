@@ -28,10 +28,26 @@
   before dockerd and what it starts (containerd, the shims, the proxies, a build's RUN steps):
   those run at oom_score_adj -500, as Docker's packages set it; udhcpc and sshd's listener at
   -1000; PID 1 it never kills.
+- A box (`lodka box`) is a second `lodka _vm` for one git repository, with its own disk and
+  dockerd, and no network card, shares, Rosetta or ports. `lodka-guest` puts 10.0.2.2 on the loopback,
+  which containers on Docker's bridge reach too, and joins TCP on ports 3128 and 3129 there to
+  lodka on the Mac over vsock. On 3128 is an HTTP proxy, which takes names on its list only:
+  `CONNECT` to port 443, whose TLS hello must ask for the same name, never encrypted, unless
+  `allow = *` lets out any name (a CDN's address serves other sites too), and plain `http://` to
+  port 80. It resolves them on the Mac and connects only when every address is public and not
+  the Mac's or its network's. The guest has no DNS: a program that ignores the proxy reaches
+  nothing. On 3129 is the key gateway: a request to `/NAME/...`
+  goes on over TLS (Network.framework) to the API NAME stands for, any key in its headers or
+  query replaced with the user's, its body sent as its head frames it and no further. The agent
+  runs in a container on the guest's network with the box's Docker socket; its code is a clone
+  from a git bundle, and `lodka box fetch` takes back the box's new commits in a bundle the box
+  makes, as `box/*` (`box-NAME/*` from a linked worktree, whose box is another).
 
 Files, by the XDG Base Directory spec: settings in `~/.config/lodka/lodka.conf`, the disk and SSH
 key in `~/.local/share/lodka`, logs (`lodka.log`, `console.log`) and the Docker socket in
-`~/.local/state/lodka`. lodka.conf holds only what the user chose: lines written by hand, and
-the sizes given to `lodka start`, which `lodka delete` drops; the rest are lodka's defaults, so a
-new lodka's reach everyone. One saved by lodka 0.1 or 0.2, which wrote the defaults too, loses
-`share = ~` alone and `rosetta = true` at the next start; its sizes stay.
+`~/.local/state/lodka`; a box's in `boxes/NAME` in the last two, the keys its gateway adds in
+`~/.local/share/lodka/keys`, a file each that only the user reads. lodka.conf holds only what the
+user chose: lines written by hand, and the sizes given to `lodka start`, which `lodka delete`
+drops; the rest are lodka's defaults, so a new lodka's reach everyone. One saved by lodka 0.1 or
+0.2, which wrote the defaults too, loses `share = ~` alone and `rosetta = true` at the next start;
+its sizes stay.

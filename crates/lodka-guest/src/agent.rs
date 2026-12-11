@@ -2,10 +2,11 @@
 //! The guest's side of the link to lodka on the Mac: the control channel (the clock, the SSH
 //! key, power off; the guest's address, Docker's state and its listening ports back, and the
 //! ports dockerd's proxies ask for), and the connections lodka opens: Docker's API, joined to
-//! dockerd's socket, and the forwarded ports.
+//! dockerd's socket, and the forwarded ports. In a box, the connections to the proxy and the key
+//! gateway, which go to lodka.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Mutex;
@@ -14,9 +15,11 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
-use lodka_proto::{CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_PORT};
+use lodka_proto::{
+  CONTROL_PORT, Ctl, DOCKER_PORT, EGRESS_PORT, FORWARD_PORT, GATEWAY_PORT, KEYS_PORT, PROXY_PORT,
+};
 
-use crate::{log, shutdown, sys};
+use crate::{boxed, log, shutdown, sys};
 
 pub const DOCKER_SOCK: &str = "/run/docker.sock";
 const AUTHORIZED_KEYS: &str = "/run/lodka/authorized_keys";
@@ -68,6 +71,10 @@ pub fn start() {
   spawn("proxies", proxies);
   spawn("docker", || listen(DOCKER_PORT, docker));
   spawn("forward", || listen(FORWARD_PORT, forward));
+  if boxed() {
+    spawn("egress", || outward(PROXY_PORT, EGRESS_PORT));
+    spawn("gateway", || outward(KEYS_PORT, GATEWAY_PORT));
+  }
 }
 
 fn spawn(name: &str, f: fn()) {
@@ -275,6 +282,38 @@ fn listen(port: u32, join: fn(UnixStream) -> io::Result<()>) {
         log!("vsock {port}: {e}");
         thread::sleep(Duration::from_millis(100));
       }
+    }
+  }
+}
+
+/// Joins each connection to TCP `port`, on every address of the box, to lodka's vsock `to`, on a
+/// thread of its own: the box's way out, which lodka on the Mac decides on.
+fn outward(port: u16, to: u32) {
+  let l = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
+    Ok(x) => x,
+    Err(e) => return log!("port {port}: {e}"),
+  };
+
+  for x in l.incoming() {
+    let x = match x {
+      Ok(x) => x,
+      Err(e) => {
+        log!("port {port}: {e}");
+        thread::sleep(Duration::from_millis(100));
+        continue;
+      }
+    };
+
+    let run = move || {
+      let _ = x.set_nodelay(true);
+      let join = sys::vsock_connect(to).and_then(|y| splice(UnixStream::from(OwnedFd::from(x)), y));
+      if let Err(e) = join {
+        log!("port {port}: {e}");
+      }
+    };
+    // Out of threads, the connection closes as `run` drops.
+    if let Err(e) = thread::Builder::new().spawn(run) {
+      log!("port {port}: {e}");
     }
   }
 }

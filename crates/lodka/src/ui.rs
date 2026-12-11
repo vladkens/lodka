@@ -4,6 +4,7 @@
 
 use std::fmt::Display;
 use std::io::{self, IsTerminal};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -39,6 +40,15 @@ pub fn green(s: impl Display) -> String {
 
 pub fn yellow(s: impl Display) -> String {
   paint(*OUT, "33", s)
+}
+
+/// A path with the home folder as `~`.
+pub fn tilde(path: &Path) -> String {
+  let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+  match path.strip_prefix(&home) {
+    Ok(rest) if !home.as_os_str().is_empty() => format!("~/{}", rest.display()),
+    _ => path.display().to_string(),
+  }
 }
 
 /// A step done.

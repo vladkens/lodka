@@ -1,15 +1,18 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
-//! lodka's folders, by the XDG Base Directory spec, the files in them, and the VM's settings.
+//! lodka's folders, by the XDG Base Directory spec, the files in them, and the VM's settings. A
+//! box, an agent's VM, has its own state and data folders, `boxes/<name>` in lodka's.
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::{env, fs, io};
 
-use crate::bad;
+use crate::gateway::Api;
 use crate::share::{self, Share};
+use crate::{bad, egress};
 
 pub const GIB: u64 = 1 << 30;
 
@@ -18,14 +21,44 @@ pub fn config_dir() -> PathBuf {
   xdg("XDG_CONFIG_HOME", ".config")
 }
 
-/// The VM's disk and lodka's SSH key.
+/// The VM's disk and lodka's SSH key; a box's own.
 pub fn data_dir() -> PathBuf {
-  xdg("XDG_DATA_HOME", ".local/share")
+  instance(xdg("XDG_DATA_HOME", ".local/share"))
 }
 
-/// What the running VM writes: logs, its lock, its address, the Docker socket.
+/// What the running VM writes: logs, its lock, its address, the Docker socket; a box's own.
 pub fn state_dir() -> PathBuf {
-  xdg("XDG_STATE_HOME", ".local/state")
+  instance(xdg("XDG_STATE_HOME", ".local/state"))
+}
+
+/// The box this process is for, if one: set once, before any folder is asked for.
+static BOX: OnceLock<String> = OnceLock::new();
+/// How `lodka box` tells the VM's process which box it runs: a reboot's VM keeps it.
+pub const BOX_VAR: &str = "LODKA_BOX";
+
+pub fn set_box(name: &str) {
+  let _ = BOX.set(name.into());
+}
+
+pub fn boxed() -> Option<&'static str> {
+  BOX.get().map(String::as_str)
+}
+
+fn instance(dir: PathBuf) -> PathBuf {
+  match boxed() {
+    Some(x) => dir.join("boxes").join(x),
+    None => dir,
+  }
+}
+
+/// The boxes' state folders, a box's by its name: where its lock and repository's path are.
+pub fn boxes_dir() -> PathBuf {
+  xdg("XDG_STATE_HOME", ".local/state").join("boxes")
+}
+
+/// The keys the gateway adds to a box's requests, a file each, which only lodka reads.
+pub fn keys_dir() -> PathBuf {
+  xdg("XDG_DATA_HOME", ".local/share").join("keys")
 }
 
 fn xdg(var: &str, default: &str) -> PathBuf {
@@ -73,7 +106,12 @@ pub fn lock() -> io::Result<Option<File>> {
 /// The pid of the process that holds the VM's lock, asked of the kernel: the pid file's text
 /// is stale for a moment while a new VM takes the lock.
 pub fn running() -> Option<i32> {
-  let f = File::open(pid_file()).ok()?;
+  running_at(&pid_file())
+}
+
+/// As `running`, for the VM whose pid file this is: a box's.
+pub fn running_at(pid_file: &Path) -> Option<i32> {
+  let f = File::open(pid_file).ok()?;
   let mut l = whole_file(libc::F_WRLCK);
   // SAFETY: as in `lock`; F_GETLK fills in `l`.
   if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETLK, &mut l) } != 0 {
@@ -200,6 +238,10 @@ pub struct Settings {
   pub shares: Vec<Share>,
   /// x86-64 images run through Rosetta, when the Mac has it.
   pub rosetta: bool,
+  /// The hosts a box reaches besides egress::DEFAULT: names, `*.domain` or `*`.
+  pub allow: Vec<String>,
+  /// The APIs a box's gateway reaches besides the built-in ones.
+  pub keys: Vec<Api>,
 }
 
 impl Default for Settings {
@@ -207,7 +249,8 @@ impl Default for Settings {
   /// Mac; a big build gets more with `--cpus` and `--memory`. The home and the temp folders,
   /// Rosetta.
   fn default() -> Settings {
-    Settings { cpus: 2, memory: 4, disk: 64, shares: Share::defaults(), rosetta: true }
+    let shares = Share::defaults();
+    Settings { cpus: 2, memory: 4, disk: 64, shares, rosetta: true, allow: vec![], keys: vec![] }
   }
 }
 
@@ -233,6 +276,10 @@ impl Settings {
         "memory" => s.memory = number()?,
         "disk" => s.disk = number()?,
         "share" => shares.push(value),
+        "allow" => {
+          s.allow.push(egress::pattern(value).map_err(|e| bad(format!("lodka.conf: {e}")))?)
+        }
+        "key" => s.keys.push(Api::parse(value).map_err(|e| bad(format!("lodka.conf: {e}")))?),
         "rosetta" => {
           s.rosetta = match value {
             "true" => true,
@@ -397,6 +444,15 @@ mod tests {
     assert_eq!(s.shares, [Share { path: "~/Code".into(), ro: false }, ro("/Volumes/a b")]);
     assert!(Settings::parse("share = none").unwrap().shares.is_empty());
     assert!(s.rosetta && !Settings::parse("rosetta = false").unwrap().rosetta);
+
+    let s = Settings::parse("allow = *.Example.com\nallow = api.x.org\nkey = my https://x.org\n");
+    let s = s.unwrap();
+    assert_eq!(s.allow, ["*.example.com", "api.x.org"]);
+    assert_eq!(s.keys, [Api::parse("my https://x.org").unwrap()]);
+    for x in ["allow = 10.0.0.1", "allow = localhost", "allow =", "key = my", "key = My https://x"]
+    {
+      assert!(Settings::parse(x).is_err(), "{x}");
+    }
   }
 
   #[test]

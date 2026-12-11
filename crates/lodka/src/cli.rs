@@ -46,13 +46,28 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
 
   dirs::guest_dir()?;
   share::devices(&s.shares, &share::home()?)?;
-  mkdir(&dirs::state_dir())?;
   println!("⛵ Starting {}: {}", ui::bold("lodka"), s.sizes());
+  launch(Some(&conf))?;
+  point_docker(&dirs::docker_sock());
+  Ok(())
+}
 
+/// Starts the VM's process and waits for its Docker: lodka's VM with lodka.conf's text as
+/// `start` makes it, or a box, which takes its settings itself.
+pub fn launch(conf: Option<&str>) -> io::Result<()> {
+  mkdir(&dirs::state_dir())?;
   let exe = signed()?;
   let log = File::create(dirs::log_file())?;
   let mut child = Command::new(exe);
-  child.arg("_vm").env(dirs::SETTINGS_VAR, conf);
+  child.arg("_vm");
+  if let Some(x) = conf {
+    child.env(dirs::SETTINGS_VAR, x);
+  }
+
+  if let Some(x) = dirs::boxed() {
+    child.env(dirs::BOX_VAR, x);
+  }
+
   child.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
   // SAFETY: setsid is async-signal-safe; the VM leaves the terminal's session, so closing the
   // terminal doesn't stop it.
@@ -76,7 +91,6 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
 
     if docker_ping() {
       ui::ok(format!("Running in {:.1}s", t0.elapsed().as_secs_f32()));
-      point_docker(&dirs::docker_sock());
       return Ok(());
     }
 
@@ -112,7 +126,10 @@ fn point_docker(sock: &Path) {
 /// for the next start to remove.
 pub fn stop(force: bool) -> io::Result<()> {
   let Some(pid) = running() else {
-    ui::note("lodka is not running");
+    ui::note(format!(
+      "{} is not running",
+      if dirs::boxed().is_some() { "The box" } else { "lodka" }
+    ));
     return Ok(());
   };
 
@@ -127,13 +144,14 @@ pub fn stop(force: bool) -> io::Result<()> {
   let mut told = force;
   while running().is_some() {
     if !told && t0.elapsed() > STOP_NOTE {
-      ui::note("Waiting for the containers to stop; lodka stop --force kills the VM");
+      ui::note(format!("Waiting for the containers to stop; {} --force kills the VM", cmd("stop")));
       told = true;
     }
 
     if t0.elapsed() > STOP_WAIT {
       let wait = STOP_WAIT.as_secs();
-      return Err(bad(format!("the VM did not stop in {wait}s: lodka stop --force kills it")));
+      let force = cmd("stop");
+      return Err(bad(format!("the VM did not stop in {wait}s: {force} --force kills it")));
     }
 
     thread::sleep(Duration::from_millis(50));
@@ -143,9 +161,46 @@ pub fn stop(force: bool) -> io::Result<()> {
   Ok(())
 }
 
-/// The VM's state and settings, a field a line; the shares as the running VM has them, saved
-/// when it started.
+/// lodka's command for this VM: `lodka box stop` for a box.
+fn cmd(name: &str) -> String {
+  match dirs::boxed() {
+    Some(_) => format!("lodka box {name}"),
+    None => format!("lodka {name}"),
+  }
+}
+
+/// The VM's state and settings, a field a line, then the boxes'.
 pub fn status() -> io::Result<()> {
+  vm_status()?;
+  boxes();
+  Ok(())
+}
+
+/// Each box: its state and repository, by its name.
+fn boxes() {
+  let Ok(list) = fs::read_dir(dirs::boxes_dir()) else { return };
+  let mut rows: Vec<(String, String)> = list
+    .flatten()
+    .map(|x| {
+      let dir = x.path();
+      let repo = fs::read_to_string(dir.join("repo")).unwrap_or_default();
+      let state = match dirs::running_at(&dir.join("lodka.pid")) {
+        Some(_) => ui::green("running"),
+        None => ui::dim("stopped"),
+      };
+
+      let repo = ui::tilde(Path::new(&repo));
+      (x.file_name().to_string_lossy().into_owned(), format!("{state} {repo}"))
+    })
+    .collect();
+  rows.sort();
+  for (name, what) in rows {
+    println!("  {} {name} {what}", ui::dim(format!("{:<8}", "box")));
+  }
+}
+
+/// The VM's state and settings; the shares as the running VM has them, saved when it started.
+fn vm_status() -> io::Result<()> {
   let s = Settings::load()?;
   let field = |name: &str, value: &str| println!("  {} {value}", ui::dim(format!("{name:<8}")));
   let pid = running();

@@ -66,6 +66,6 @@ what comes next `docs/roadmap.md`, the work under way `docs/plans/`.
   docs updated in the same commit. Push only when asked.
 - Ask the person only when what lodka does must change, a heavy dependency is needed, or the
   request is ambiguous. Otherwise decide and say so in your report.
-- Keep docs to `readme.md` (users), the rustdoc, `agents.md`, `docs/benchmarks.md`,
+- Keep docs to `readme.md` (users), the rustdoc, `AGENTS.md`, `docs/benchmarks.md`,
   `docs/how-it-works.md`, the roadmap and the plans. No progress journals, run logs or
   disclaimer paragraphs.
