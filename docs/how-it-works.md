@@ -27,6 +27,7 @@
   publishes, lodka listens on the Mac before the container starts, or `docker run` fails with
   why, as on Docker Desktop. Idle, a proxy is one thread and about 0.3 MB of the VM's memory,
   docker-proxy 4.5 MB.
+- Sleep: once nothing of the person's runs in the guest (a container, `docker exec`, a build, a `lodka ssh` session), no Docker API connection is open and no container would start with dockerd (`--restart always`, even stopped), for the time `sleep` sets, the guest powers off. `lodka _vm` stays, holding the VM's lock, its disk and Docker's socket, whose next connection waits in the socket's queue while the VM boots again in the same process. `lodka ssh` and `lodka start` wake it that way, `lodka status` doesn't. What the guest kept in memory goes, as at a stop.
 - Out of memory in the guest, the kernel kills any container's or `lodka ssh` session's process
   before dockerd and what it starts (containerd, the shims, the proxies, a build's RUN steps):
   those run at oom_score_adj -500, as Docker's packages set it; udhcpc and sshd's listener at

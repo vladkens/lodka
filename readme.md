@@ -69,6 +69,8 @@ lodka delete                       # the disk with all images, containers and vo
 `lodka help` lists the commands. `lodka start` makes `lodka` Docker's current context, so
 `docker` in every shell talks to the VM.
 
+After a minute with nothing running (no container, `docker` command or `lodka ssh` session), the VM sleeps: a few MB on the Mac until the next `docker` command or `lodka ssh` wakes it, in about a second. `sleep = 5m` or `sleep = off` in `~/.config/lodka/lodka.conf` changes that, from the next `lodka start`.
+
 ## 📂 Folders
 
 The VM has your home at the same path, read-write, but not `~/Library` (keychains, browsers'

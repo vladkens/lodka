@@ -23,8 +23,8 @@ pub const DOCKERD_STOP_WAIT: Duration = Duration::from_secs(90);
 /// processes and the data disk. lodka stops a guest that hasn't by then.
 pub const POWEROFF_WAIT: Duration = Duration::from_secs(100);
 
-/// One line on the control channel. Host to guest: `Time`, `Key`, `Poweroff`, `Bound`; guest
-/// to host: `Hello`, `Addr`, `Docker`, `Ports`, `Bind`.
+/// One line on the control channel. Host to guest: `Time`, `Key`, `Poweroff`, `Bound`, `Sleep`;
+/// guest to host: `Hello`, `Addr`, `Docker`, `Ports`, `Bind`, `Idle`, `Busy`, `Sleep`, `Awake`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ctl {
   /// The Mac's clock, as seconds and nanoseconds since the epoch.
@@ -51,6 +51,16 @@ pub enum Ctl {
     port: u16,
     error: Option<String>,
   },
+  /// Nothing of the person's runs in the guest, and no Docker API connection is open; told as
+  /// it changes.
+  Idle,
+  /// Something does; told as it changes.
+  Busy,
+  /// To the guest: the VM goes to sleep if the guest still idles, else it answers `Awake`. To
+  /// lodka: it does, the guest powers off, with no line after.
+  Sleep,
+  /// The answer to a `Sleep` the guest refuses. A `Busy` may cross a `Sleep`; only this answers it.
+  Awake,
 }
 
 impl Ctl {
@@ -80,6 +90,10 @@ impl Ctl {
         let error = (!error.is_empty()).then(|| error.to_string());
         Ctl::Bound { port: port.parse().ok()?, error }
       }
+      "idle" => Ctl::Idle,
+      "busy" => Ctl::Busy,
+      "sleep" => Ctl::Sleep,
+      "awake" => Ctl::Awake,
       _ => return None,
     };
 
@@ -104,6 +118,10 @@ impl std::fmt::Display for Ctl {
       Ctl::Bound { port, error: None } => write!(f, "bound {port}"),
       // One line, whatever the error says.
       Ctl::Bound { port, error: Some(e) } => write!(f, "bound {port} {}", e.replace('\n', " ")),
+      Ctl::Idle => write!(f, "idle"),
+      Ctl::Busy => write!(f, "busy"),
+      Ctl::Sleep => write!(f, "sleep"),
+      Ctl::Awake => write!(f, "awake"),
     }
   }
 }
@@ -323,6 +341,10 @@ mod tests {
       Ctl::Bind(8080),
       Ctl::Bound { port: 8080, error: None },
       Ctl::Bound { port: 80, error: Some("the Mac's 127.0.0.1:80: Address in use".into()) },
+      Ctl::Idle,
+      Ctl::Busy,
+      Ctl::Sleep,
+      Ctl::Awake,
     ];
     for x in cases {
       assert_eq!(Ctl::parse(&format!("{x}\n")), Some(x));
