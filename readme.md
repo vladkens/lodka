@@ -15,7 +15,7 @@ a small Linux VM; lodka is a free, open one, up in about a second from the termi
 shared folders and light when idle: an alternative to Docker Desktop, OrbStack and Colima.
 
 ```sh
-brew install vladkens/tap/lodka docker docker-compose docker-buildx docker-credential-helper
+brew install vladkens/tap/lodka docker docker-compose docker-buildx
 lodka start                   # Docker is up in about a second
 docker run --rm hello-world   # then the docker commands you know
 ```
@@ -40,8 +40,8 @@ Requires a Mac with Apple silicon on macOS 26 or later.
 
 ```sh
 brew install vladkens/tap/lodka
-# the Docker CLI, if you have none yet: compose, buildx, and logins kept in the Keychain
-brew install docker docker-compose docker-buildx docker-credential-helper
+# the Docker CLI, if you have none yet, with compose and buildx
+brew install docker docker-compose docker-buildx
 ```
 
 Or from the sources:

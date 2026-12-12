@@ -10,7 +10,7 @@ Two things break the Docker CLI for people who move to lodka from Docker Desktop
 - A credsStore or credHelpers entry naming `desktop`, whose helper isn't on the PATH, becomes `osxkeychain` when `docker-credential-osxkeychain` is there: Docker Desktop's helper keeps logins in the Mac's Keychain, and osxkeychain's `get` looks a login up by the registry's address, not by who stored it. Without it, a warning names `brew install docker-credential-helper`; any other helper that is gone gets a warning naming it. lodka never drops the helper, which would put the next `docker login` in config.json as plain text.
 - Homebrew's plugin folder (`$HOMEBREW_PREFIX`, else `/opt/homebrew`) is added to cliPluginsExtraDirs when compose or buildx is there and in none of the folders the CLI looks in (cliPluginsExtraDirs, the config folder's `cli-plugins`, the CLI's system folders); a warning names `brew install docker-compose docker-buildx` when they aren't anywhere.
 - Each change replaces only its own text, the rest of the file byte for byte, new members in the CLI's tabs; the last of a duplicated key is the one changed, as Go's decoder reads it. The file is written through a rename past a link, with its mode, the temp file the owner's only until then. A file that isn't JSON is left as it is, with a warning.
-- The readme's install line installs `docker-compose`, `docker-buildx` and `docker-credential-helper` with `docker`.
+- The readme's install line installs `docker-compose` and `docker-buildx` with `docker`; `docker-credential-helper` is named only in the warning, to those Docker Desktop left its helper to.
 
 ## Tasks
 
