@@ -11,8 +11,12 @@ as #46 was: each is a thing that worked on Docker Desktop and broke on lodka.
 - [x] K2: the data disk is backed up by Time Machine, all of it at each change. Exclude it with
   the sticky xattr, as Docker Desktop does and OrbStack does for new installs (orbstack#29):
   set once per disk, new or old, so `tmutil removeexclusion` keeps it in backups for good.
-- [ ] S3: the VM's socket mounted in a container answers root only; `-u 1000` gets "permission
-  denied". Docker Desktop lets any user since 4.21.1; OrbStack doesn't (orbstack#1673).
+- [x] S3: the VM's socket mounted in a container answers root only; `-u 1000` gets "permission
+  denied". Docker Desktop lets any user since 4.21.1; OrbStack doesn't (orbstack#1673). The
+  guest makes dockerd's socket 0666 as soon as dockerd made it 0660, before the containers it
+  restarts start. Safe enough: the VM has one user, the Mac's, whose Docker it is, and `lodka
+  ssh` is root; only containers it is mounted into reach the socket, and mounting it gives the
+  container Docker, so its user inside guards nothing the Mac's user meant to keep.
 - [ ] P9: `-p <the Mac's own address>:8083:80` fails "cannot assign requested address": the
   guest has no such address. Docker Desktop binds it on the Mac; Colima added the Mac's
   addresses to the VM in 2024 (colima#492) and loses the ports when Docker starts first.
