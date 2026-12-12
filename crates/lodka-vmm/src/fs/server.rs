@@ -1880,15 +1880,17 @@ impl Server {
       (Ok(st), Ok(path)) => match self.rel(path.as_bytes()) {
         None => x.0,
         Some(rel) if st.nlink == 1 => self.rules.path(rel).class,
-        // One of a hard link's names: the strictest found. `F_GETPATH` gives any of them, and
-        // under load one it no longer has (APFS, about 1 in 20 with 8 processes busy): unless it
-        // is the guest's own name, still this file's, the guest's may be anywhere now.
+        // One of a hard link's names: the strictest found, and the guest's own name's.
+        // `F_GETPATH` gives any of them, and under load one it no longer has (APFS, about 1 in
+        // 20 with 8 processes busy); with the guest's name no longer this file's, the guest's
+        // may be anywhere now.
         Some(rel) => {
-          let class = self.rules.path(rel).class.max(x.0);
-          let own =
-            self.nodes.lock().unwrap().paths.get(&h.node).is_some_and(|x| **x == *path.as_bytes());
-          let still = mac::lstat(&path).is_ok_and(|x| (x.dev, x.ino) == (st.dev, st.ino));
-          if own && still { class } else { class.max(Class::Ro) }
+          let this = |p: &CStr| mac::lstat(p).is_ok_and(|x| (x.dev, x.ino) == (st.dev, st.ino));
+          let own = self.nodes.lock().unwrap().paths.get(&h.node).cloned();
+          let own = own.and_then(|x| CString::new(x.to_vec()).ok()).filter(|x| this(x));
+          let own = own.as_ref().and_then(|x| self.rel(x.as_bytes()));
+          let got = if this(&path) { self.rules.path(rel).class } else { Class::Rw };
+          own.map_or(Class::Ro, |x| self.rules.path(x).class).max(got).max(x.0)
         }
       },
       _ => x.0.max(Class::Ro),
@@ -4879,6 +4881,24 @@ mod tests {
       let args = cat(&[abi::bytes(&w), b"x"]);
       assert_eq!(t.call(abi::WRITE, f, &args, 16).0, -EROFS, "{removed}");
       assert_eq!(std::fs::read(t.dir.join("ro/f")).unwrap(), b"secret");
+    }
+  }
+
+  /// A hard link's other name where the guest may write, which `F_GETPATH` gives once the Mac
+  /// looked it up, leaves the file the guest's to write.
+  #[test]
+  fn files_open_by_path_keep_their_other_names_class() {
+    let mut t = T::with("by-path-other-name", &["rw/f"], Rules::new(false));
+    t.s.found_by_path();
+    std::fs::hard_link(t.dir.join("rw/f"), t.dir.join("rw/g")).unwrap();
+    let rw = t.lookup(abi::ROOT_ID, "rw").unwrap().nodeid;
+    let f = t.lookup(rw, "f").unwrap().nodeid;
+    let fh = t.open(f, 2).unwrap();
+    for _ in 0..20 {
+      std::fs::metadata(t.dir.join("rw/g")).unwrap();
+      let w = abi::WriteIn { fh, size: 1, ..Default::default() };
+      let args = cat(&[abi::bytes(&w), b"x"]);
+      assert_eq!(t.call(abi::WRITE, f, &args, 16).0, 0);
     }
   }
 
