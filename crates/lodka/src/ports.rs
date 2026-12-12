@@ -370,13 +370,17 @@ fn datagrams(l: &UdpSocket, addr: SocketAddr, dial: &Dial, stop: &AtomicBool) {
 
     let frame = lodka_proto::frame(&mut buf, n, from);
     if let Some(x) = &guest
-      && (&x.0).write_all(frame).is_ok()
+      && send(&x.0, frame, stop).is_ok()
     {
       continue;
     }
 
+    if stop.load(Ordering::Acquire) {
+      return;
+    }
+
     let sent = open(l, addr, dial).and_then(|x| {
-      (&x.0).write_all(frame)?;
+      send(&x.0, frame, stop)?;
       Ok(x)
     });
     // Logged once until a datagram goes again: they may come thousands a second.
@@ -395,10 +399,37 @@ fn datagrams(l: &UdpSocket, addr: SocketAddr, dial: &Dial, stop: &AtomicBool) {
 /// to its client, from the port, as the client expects.
 fn open(l: &UdpSocket, addr: SocketAddr, dial: &Dial) -> io::Result<Stream> {
   let x = dial(Proto::Udp, addr)?;
+  x.set_write_timeout(Some(RECHECK))?;
   let (from, l) = (x.try_clone()?, l.try_clone()?);
   let run = move || replies(from, &l);
   let replies = thread::Builder::new().name(format!("udp-{}", addr.port())).spawn(run)?;
   Ok(Stream(x, Some(replies)))
+}
+
+/// Writes a datagram's frame on the stream whole, or none of it when the guest takes nothing for
+/// RECHECK: that datagram is dropped, as UDP may, and the listener can see `stop`. One cut short
+/// fails only once `stop` is set.
+fn send(x: &UnixStream, frame: &[u8], stop: &AtomicBool) -> io::Result<()> {
+  let mut sent = 0;
+  while sent < frame.len() {
+    match (&*x).write(&frame[sent..]) {
+      Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+      Ok(n) => sent += n,
+      Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+      Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+        if sent == 0 {
+          return Ok(());
+        }
+
+        if stop.load(Ordering::Acquire) {
+          return Err(e);
+        }
+      }
+      Err(e) => return Err(e),
+    }
+  }
+
+  Ok(())
 }
 
 fn replies(from: UnixStream, l: &UdpSocket) {
@@ -413,6 +444,7 @@ fn replies(from: UnixStream, l: &UdpSocket) {
 
 #[cfg(test)]
 mod tests {
+  use std::sync::Mutex;
   use std::sync::atomic::AtomicUsize;
 
   use super::*;
@@ -709,6 +741,30 @@ mod tests {
         assert!(UdpSocket::bind((ip, port)).is_ok(), "{at}: {ip}");
       }
     }
+  }
+
+  #[test]
+  fn closes_a_udp_port_the_guest_doesnt_read() {
+    let _lock = crate::tests::binding();
+    // A guest that takes the stream and never reads it: the Mac's datagrams fill it.
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let h = held.clone();
+    let mut ports = Ports::new(Arc::new(move |_, _| {
+      let (a, b) = UnixStream::pair()?;
+      h.lock().unwrap().push(b);
+      Ok(a)
+    }));
+    let port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    assert_eq!(ports.bind(Proto::Udp, port), Ok(()));
+    let c = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for _ in 0..1000 {
+      let _ = c.send_to(&[0; 1000], ("127.0.0.1", port));
+    }
+
+    thread::sleep(Duration::from_millis(100));
+    ports.update(Proto::Udp, &[]);
+    assert!(UdpSocket::bind(("127.0.0.1", port)).is_ok(), "the port free");
+    assert_eq!(held.lock().unwrap().len(), 1);
   }
 
   #[test]
