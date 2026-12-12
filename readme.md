@@ -69,6 +69,8 @@ lodka delete                       # the disk with all images, containers and vo
 `lodka help` lists the commands. `lodka start` makes `lodka` Docker's current context, so
 `docker` in every shell talks to the VM.
 
+A tool that reads no Docker context and looks for `/var/run/docker.sock` (an IDE, dive, AWS SAM) finds lodka by `export DOCKER_HOST=unix://$HOME/.local/state/lodka/docker.sock` in the shell's profile, or by that path in its own Docker settings; `lodka status` shows it as `socket`.
+
 After a minute with nothing running (no container, `docker` command or `lodka ssh` session), the VM sleeps: a few MB on the Mac until the next `docker` command or `lodka ssh` wakes it, in about a second. `sleep = 5m` or `sleep = off` in `~/.config/lodka/lodka.conf` changes that, from the next `lodka start`.
 
 ## 📂 Folders

@@ -1205,12 +1205,13 @@ def f17(t: Lab):
 # MARK: Socket and CLI
 
 
-@case("S1", "Tools that expect /var/run/docker.sock", "feature")
+@case("S1", "Tools that expect /var/run/docker.sock", "design")
 def s1(t: Lab):
     p = Path("/var/run/docker.sock")
     to = os.path.realpath(p) if p.exists() or p.is_symlink() else None
     who = "lodka's" if to == str(t.sock.resolve()) else "not lodka's" if to else "none"
-    return who == "lodka's", f"/var/run/docker.sock → {to or 'nothing'} ({who})"
+    detail = f"/var/run/docker.sock → {to or 'nothing'} ({who}); no root: DOCKER_HOST instead"
+    return who == "lodka's", detail
 
 
 @case("S2", "The context's socket mounted into a container (Testcontainers' Ryuk)", "bug")
