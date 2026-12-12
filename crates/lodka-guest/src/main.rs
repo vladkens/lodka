@@ -282,13 +282,13 @@ fn tmp_binds(paths: &[String]) -> Vec<(&str, String)> {
 }
 
 /// binfmt_misc's entry for x86-64 ELF files, Apple's magic and mask, its escapes left for the
-/// kernel to read. F opens Rosetta now, so an exec in any container finds it whatever its mounts;
-/// C gives a program its own file's credentials, so a setuid one works.
+/// kernel to read. F opens Rosetta now, for an exec in any container whatever its mounts; C gives
+/// a setuid program its file's credentials; P keeps argv[0], a login shell's `-bash` (`su -`).
 const ROSETTA_BINFMT: &str = concat!(
   r":rosetta:M::",
   r"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:",
   r"\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:",
-  "/mnt/rosetta/rosetta:CF",
+  "/mnt/rosetta/rosetta:PCF",
 );
 /// prctl's PR_SET_MEM_MODEL (guest/patches): x86's memory ordering for a thread, which Rosetta
 /// asks for.
@@ -735,7 +735,7 @@ mod tests {
   /// The magic and mask as binfmt_misc reads them, and an ELF header's first 20 bytes.
   fn matches(header: &[u8]) -> bool {
     let fields: Vec<&str> = ROSETTA_BINFMT.split(':').collect();
-    assert_eq!((fields.len(), fields[1], fields[2], fields[7]), (8, "rosetta", "M", "CF"));
+    assert_eq!((fields.len(), fields[1], fields[2], fields[7]), (8, "rosetta", "M", "PCF"));
     // Unquoted as the kernel does: `\xHH` a byte, any other character itself.
     let bytes = |x: &str| -> Vec<u8> {
       let (mut out, mut s) = (Vec::new(), x.as_bytes());
