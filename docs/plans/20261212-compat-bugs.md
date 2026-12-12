@@ -17,9 +17,14 @@ as #46 was: each is a thing that worked on Docker Desktop and broke on lodka.
   restarts start. Safe enough: the VM has one user, the Mac's, whose Docker it is, and `lodka
   ssh` is root; only containers it is mounted into reach the socket, and mounting it gives the
   container Docker, so its user inside guards nothing the Mac's user meant to keep.
-- [ ] P9: `-p <the Mac's own address>:8083:80` fails "cannot assign requested address": the
+- [x] P9: `-p <the Mac's own address>:8083:80` fails "cannot assign requested address": the
   guest has no such address. Docker Desktop binds it on the Mac; Colima added the Mac's
-  addresses to the VM in 2024 (colima#492) and loses the ports when Docker starts first.
+  addresses to the VM in 2024 (colima#492) and loses the ports when Docker starts first. The
+  guest lets dockerd bind any address (`ip_nonlocal_bind`, set before dockerd starts); the
+  proxy asks lodka for the port on that address, with its container; lodka listens there alone
+  and the guest joins each connection or datagram to the container. The guest's own addresses
+  stay as they were; one the Mac hasn't fails `docker run`. The address stays the Mac's for
+  containers: only lodka's connections go to the published one.
 - [ ] Unit tests, `make check`, `make test`.
 - [ ] M2: each bug by its case, after `lodka stop`/`start` and a sleep where it matters.
 - [ ] Fable's review of the branch, fixes, PR.

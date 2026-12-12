@@ -2,7 +2,8 @@
 //! dockerd's userland proxy for a published port (`--userland-proxy-path`, main.rs): asks lodka on
 //! the Mac to listen on the port before dockerd starts the container, so `docker run` returns
 //! with the port open on the Mac, or fails with the reason when the Mac's port is taken, as on
-//! Docker Desktop. For a TCP port it is docker-proxy's stand-in: it joins each connection to the
+//! Docker Desktop; a port published on one of the Mac's own addresses, which the guest hasn't,
+//! there. For a TCP port it is docker-proxy's stand-in: it joins each connection to the
 //! socket dockerd bound with one to the container, as docker-proxy does, and idles as one thread
 //! in `accept`: a range of 1000 ports starts 2000 proxies, which at docker-proxy's 4.5 MB each
 //! took the VM's memory. A UDP port then goes to docker-proxy itself, as SCTP does.
@@ -17,7 +18,7 @@ use std::process::Command;
 use std::time::Duration;
 use std::{env, thread};
 
-use lodka_proto::{Ctl, Proto};
+use lodka_proto::{Ctl, Port, Proto};
 
 use crate::{agent, sys};
 
@@ -104,8 +105,8 @@ pub fn main() -> ! {
 
   if let Some(a) = &a
     && let Some(proto) = a.proto
-    && sys::forwarded(a.host.ip())
-    && let Some(e) = ask(proto, a.host.port())
+    && let Some(port) = on_mac(a.host)
+    && let Some(e) = ask(proto, port, a.container)
   {
     fail(&e);
   }
@@ -141,13 +142,29 @@ fn pick(args: &[String], from_dockerd: bool) -> Result<Option<Args>, String> {
   }
 }
 
-/// Asks PID 1 for lodka to listen on the port: the Mac's reason when it can't. Without an
-/// answer the proxy goes on: the port reaches the Mac once PID 1 finds it listening.
-fn ask(proto: Proto, port: u16) -> Option<String> {
+/// Where the Mac listens for a port published at `host`: on its localhost for every address or
+/// the loopback; on that address for any other the guest hasn't, one of the Mac's own; None
+/// for one of the guest's, as a network's gateway (`-p 172.17.0.1:8080:80`).
+fn on_mac(host: SocketAddr) -> Option<Port> {
+  let ip = host.ip();
+  match sys::forwarded(ip) {
+    true => Some(host.port().into()),
+    false => (!sys::has_address(ip)).then_some(Port { ip: Some(ip), num: host.port() }),
+  }
+}
+
+/// Asks PID 1 for lodka to listen on the port, and tells it the container for one on the Mac's
+/// address: the Mac's reason when it can't. Without an answer the proxy goes on: the port
+/// reaches the Mac once PID 1 finds it listening.
+fn ask(proto: Proto, port: Port, container: SocketAddr) -> Option<String> {
   let ask = || -> io::Result<Option<String>> {
     let s = UnixStream::connect(agent::PROXY_SOCK)?;
     s.set_read_timeout(Some(ANSWER_WAIT))?;
     writeln!(&s, "{}", Ctl::Bind(proto, port))?;
+    if port.ip.is_some() {
+      writeln!(&s, "{container}")?;
+    }
+
     let mut line = String::new();
     BufReader::new(&s).read_line(&mut line)?;
     match Ctl::parse(&line) {

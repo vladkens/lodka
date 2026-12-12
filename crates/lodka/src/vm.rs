@@ -27,7 +27,7 @@ use std::{env, thread};
 
 use lodka_proto::{
   AGENT_PORT, CONTROL_PORT, Ctl, DOCKER_PORT, FILES_PORT, FORWARD_PORT, HOST_PORT, POWEROFF_WAIT,
-  Proto, ROSETTA_ARG, ROSETTA_TAG,
+  Port, Proto, ROSETTA_ARG, ROSETTA_TAG,
 };
 use lodka_vmm::balloon::Balloon;
 use lodka_vmm::blk::Blk;
@@ -937,7 +937,7 @@ impl Control {
 
   /// Listens on a port Docker publishes and tells the guest whether it does: dockerd waits for
   /// the answer before it starts the container.
-  fn bind(&self, proto: Proto, port: u16) {
+  fn bind(&self, proto: Proto, port: Port) {
     let error = self.ports.lock().unwrap().as_mut().and_then(|p| p.bind(proto, port).err());
     self.send(&Ctl::Bound { proto, port, error });
   }
@@ -1040,7 +1040,7 @@ fn step(asked: bool, ask: impl FnOnce() -> bool) -> Step {
 #[cfg(test)]
 mod tests {
   use std::io::Read;
-  use std::net::{TcpListener, TcpStream, UdpSocket};
+  use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 
   use lodka_vmm::fs::Class;
 
@@ -1232,7 +1232,7 @@ mod tests {
     ctl.attach(mac).unwrap();
     guest.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut lines = BufReader::new(guest.try_clone().unwrap()).lines();
-    let mut ask = |proto, port| {
+    let mut ask = |proto, port: Port| {
       writeln!(&guest, "{}", Ctl::Bind(proto, port)).unwrap();
       let mut got = lines.by_ref().map(|x| Ctl::parse(&x.unwrap()));
       got.find(|x| matches!(x, Some(Ctl::Bound { .. }))).flatten()
@@ -1240,23 +1240,35 @@ mod tests {
 
     // The Mac's port takes connections by the time the answer comes.
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    assert_eq!(ask(Proto::Tcp, port), Some(Ctl::Bound { proto: Proto::Tcp, port, error: None }));
+    let bound = |proto, port| Some(Ctl::Bound { proto, port, error: None });
+    assert_eq!(ask(Proto::Tcp, port.into()), bound(Proto::Tcp, port.into()));
     assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
 
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port();
-    let Some(Ctl::Bound { error: Some(e), .. }) = ask(Proto::Tcp, port) else {
+    let Some(Ctl::Bound { error: Some(e), .. }) = ask(Proto::Tcp, port.into()) else {
       panic!("no refusal")
     };
     assert!(e.contains("127.0.0.1"), "{e}");
 
+    // On an address of the Mac's, there alone; on one it hasn't (TEST-NET-1), a refusal.
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let at = Port { ip: Some(Ipv4Addr::LOCALHOST.into()), num: port };
+    assert_eq!(ask(Proto::Tcp, at), bound(Proto::Tcp, at));
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+    assert!(TcpListener::bind(("::1", port)).is_ok(), "not on ::1");
+    let at = Port { ip: Some(Ipv4Addr::new(192, 0, 2, 1).into()), num: port };
+    let Some(Ctl::Bound { error: Some(e), .. }) = ask(Proto::Tcp, at) else { panic!("no refusal") };
+    assert_eq!(e, format!("the Mac's 192.0.2.1:{port}: the Mac has no such address"));
+
     // A UDP port: its socket is bound by the time the answer comes, or the Mac's holds it.
     let port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    assert_eq!(ask(Proto::Udp, port), Some(Ctl::Bound { proto: Proto::Udp, port, error: None }));
+    assert_eq!(ask(Proto::Udp, port.into()), bound(Proto::Udp, port.into()));
     assert!(UdpSocket::bind(("127.0.0.1", port)).is_err());
     let taken = UdpSocket::bind("0.0.0.0:0").unwrap();
     let port = taken.local_addr().unwrap().port();
-    let Some(Ctl::Bound { proto: Proto::Udp, error: Some(e), .. }) = ask(Proto::Udp, port) else {
+    let Some(Ctl::Bound { proto: Proto::Udp, error: Some(e), .. }) = ask(Proto::Udp, port.into())
+    else {
       panic!("no refusal")
     };
     assert!(e.contains(&format!("127.0.0.1:{port}/udp")), "{e}");

@@ -70,13 +70,14 @@ impl Flows {
 }
 
 /// Serves the stream of a UDP port's datagrams to `addr`, the Mac's address of the port, until
-/// it ends.
-pub fn serve(x: UnixStream, addr: SocketAddr) -> io::Result<()> {
+/// it ends: to the port on the guest's loopback, or to `target`, the container published on one
+/// of the Mac's own addresses.
+pub fn serve(x: UnixStream, addr: SocketAddr, target: Option<SocketAddr>) -> io::Result<()> {
   let (ep, flows) = (Arc::new(Epoll::new()?), Arc::new(Mutex::new(Flows::default())));
   let (ended, t0) = (Arc::new(AtomicBool::new(false)), Instant::now());
   let (e, f, done, out) = (ep.clone(), flows.clone(), ended.clone(), x.try_clone()?);
   thread::Builder::new().name("udp".into()).spawn(move || replies(&e, &f, &out, &done, t0))?;
-  let r = datagrams(&x, addr, &ep, &flows, t0);
+  let r = datagrams(&x, (addr, target), &ep, &flows, t0);
   ended.store(true, Ordering::Release);
   r
 }
@@ -88,7 +89,7 @@ fn ms(t0: Instant) -> u64 {
 /// Sends each datagram on the stream from its client's flow, made at its first.
 fn datagrams(
   x: &UnixStream,
-  addr: SocketAddr,
+  (addr, target): (SocketAddr, Option<SocketAddr>),
   ep: &Epoll,
   flows: &Mutex<Flows>,
   t0: Instant,
@@ -97,7 +98,8 @@ fn datagrams(
   let mut buf = vec![0u8; DATAGRAM_MAX];
   while let Some((n, client)) = lodka_proto::read_datagram(&mut r, &mut buf)? {
     let found = flows.lock().unwrap().by_client.get(&client).cloned();
-    let made = || flows.lock().unwrap().add(connect(addr)?, client, ms(t0), ep);
+    let sock = || target.map_or_else(|| connect(addr), sys::udp_connect);
+    let made = || flows.lock().unwrap().add(sock()?, client, ms(t0), ep);
     let flow = match found.map_or_else(made, Ok) {
       Ok(x) => x,
       Err(e) => {
@@ -207,7 +209,7 @@ mod tests {
     let (mac, guest) = UnixStream::pair().unwrap();
     mac.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let served =
-      thread::spawn(move || serve(guest, SocketAddr::from((Ipv6Addr::LOCALHOST, at.port()))));
+      thread::spawn(move || serve(guest, SocketAddr::from((Ipv6Addr::LOCALHOST, at.port())), None));
     let (a, b): (SocketAddr, SocketAddr) =
       ("127.0.0.1:1000".parse().unwrap(), "[::1]:2000".parse().unwrap());
     let (from_a, to) = ask(&mac, a, b"x");

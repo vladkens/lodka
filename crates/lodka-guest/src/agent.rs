@@ -4,7 +4,10 @@
 //! it idles back, and the ports dockerd's proxies ask for), the connections lodka opens: Docker's
 //! API, joined to dockerd's socket, and the forwarded ports: a TCP connection each, or a UDP
 //! port's datagrams (udp.rs); and the Mac's SSH agent, joined to each connection to its socket in
-//! the VM.
+//! the VM. A port published on one of the Mac's own addresses (`-p 192.168.1.20:8080:80`) is
+//! bound by dockerd in the guest, which hasn't the address (`ip_nonlocal_bind`, main.rs), so no
+//! connection reaches it there: lodka listens on the Mac's address, and the guest joins each
+//! connection to the container, whose address the port's proxy tells.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
@@ -19,7 +22,7 @@ use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use lodka_proto::{
-  AGENT_PORT, CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_LINE_MAX, FORWARD_PORT, Proto,
+  AGENT_PORT, CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_LINE_MAX, FORWARD_PORT, Port, Proto,
 };
 
 use crate::{files, idle, log, shutdown, sys, udp};
@@ -46,9 +49,9 @@ struct Link {
   addr: Option<String>,
   docker: bool,
   /// The ports last told, TCP's and UDP's, and when.
-  ports: [Option<(Vec<u16>, Instant)>; 2],
+  ports: [Option<(Vec<Port>, Instant)>; 2],
   /// The `bind` lines waiting for lodka's answer: an id, the port, where the answer goes.
-  asked: Vec<(u64, (Proto, u16), Answer)>,
+  asked: Vec<(u64, (Proto, Port), Answer)>,
   idle: Option<bool>,
   /// lodka knows why dockerd refused daemon.json.
   refused: bool,
@@ -75,6 +78,9 @@ impl Link {
 }
 
 static LINK: Mutex<Link> = Mutex::new(Link::new(None));
+/// Each port published on one of the Mac's addresses, and its container's address, from the
+/// port's proxy; kept while dockerd's socket for the port is.
+static TARGETS: Mutex<Vec<((Proto, SocketAddr), SocketAddr)>> = Mutex::new(Vec::new());
 /// The `bind` lines sent, for each one's id.
 static BINDS: AtomicU64 = AtomicU64::new(0);
 /// Why the guest last didn't sleep, said once.
@@ -230,8 +236,7 @@ fn tell() {
   // Under the lock `bind` sends with: dockerd listens on a port before it starts its proxy, so
   // a `ports` line after the proxy's `bind` lists the port, and lodka keeps it open.
   for proto in [Proto::Tcp, Proto::Udp] {
-    let ports = sys::listening_ports(proto);
-    let ports: Vec<u16> = ports.into_iter().filter(|&x| !OWN_PORTS.contains(&(proto, x))).collect();
+    let ports = published(proto);
     let told = link.ports[proto as usize].as_ref();
     let stale = told.is_none_or(|(x, at)| *x != ports || at.elapsed() >= PORTS_AGAIN);
     if stale && link.send(&Ctl::Ports(proto, ports.clone())) {
@@ -242,6 +247,22 @@ fn tell() {
   if link.idle != Some(idle) && link.send(if idle { &Ctl::Idle } else { &Ctl::Busy }) {
     link.idle = Some(idle);
   }
+}
+
+/// The ports lodka listens on: those on every address or the loopback, but the guest's own, and
+/// those published on the Mac's addresses. Their containers are forgotten as their sockets go,
+/// under TARGETS' lock: a proxy tells one after dockerd binds its port, so the next scan sees it.
+fn published(proto: Proto) -> Vec<Port> {
+  let mut targets = TARGETS.lock().unwrap();
+  let ports = sys::listening_ports(proto);
+  let at = |x: SocketAddr| Port { ip: Some(x.ip()), num: x.port() };
+  targets.retain(|x| x.0.0 != proto || ports.contains(&at(x.0.1)));
+  let known = |ip, num| targets.iter().any(|x| x.0 == (proto, SocketAddr::new(ip, num)));
+  let wanted = |x: &Port| match x.ip {
+    Some(ip) => known(ip, x.num),
+    None => !OWN_PORTS.contains(&(proto, x.num)),
+  };
+  ports.into_iter().filter(wanted).collect()
 }
 
 fn docker_up() -> bool {
@@ -290,20 +311,42 @@ fn proxies() {
   }
 }
 
+/// A proxy's `bind` line; for a port on one of the Mac's addresses, a line with its container's
+/// address follows.
 fn proxy(x: UnixStream) -> io::Result<()> {
+  let mut r = BufReader::new(&x);
   let mut line = String::new();
-  BufReader::new(&x).read_line(&mut line)?;
+  r.read_line(&mut line)?;
   let Some(Ctl::Bind(proto, port)) = Ctl::parse(&line) else {
     return Err(io::Error::other(format!("unexpected {line:?}")));
   };
 
-  writeln!(&x, "{}", Ctl::Bound { proto, port, error: bind(proto, port) })
+  let mut key = None;
+  if let Some(ip) = port.ip {
+    line.clear();
+    r.read_line(&mut line)?;
+    let to = line.trim_end().parse().map_err(|_| io::Error::other(format!("bad {line:?}")))?;
+    let at = (proto, SocketAddr::new(ip, port.num));
+    let mut targets = TARGETS.lock().unwrap();
+    targets.retain(|x| x.0 != at);
+    targets.push((at, to));
+    key = Some(at);
+  }
+
+  let error = bind(proto, port);
+  if let Some(at) = key
+    && error.is_some()
+  {
+    TARGETS.lock().unwrap().retain(|x| x.0 != at);
+  }
+
+  writeln!(&x, "{}", Ctl::Bound { proto, port, error })
 }
 
 /// Asks lodka to listen on a port dockerd publishes, before the container starts: None once it
 /// does, or when it isn't connected or doesn't answer within BIND_WAIT (one older than this
 /// guest doesn't): the port then reaches the Mac with the next scan, as any other.
-fn bind(proto: Proto, port: u16) -> Option<String> {
+fn bind(proto: Proto, port: Port) -> Option<String> {
   let id = BINDS.fetch_add(1, Ordering::Relaxed);
   let (tx, rx) = mpsc::channel();
   {
@@ -331,7 +374,7 @@ fn bind(proto: Proto, port: u16) -> Option<String> {
 }
 
 /// lodka's answer about a port, for each `bind` of it waiting.
-fn answered(proto: Proto, port: u16, error: Option<String>) {
+fn answered(proto: Proto, port: Port, error: Option<String>) {
   let link = LINK.lock().unwrap();
   for (_, _, tx) in link.asked.iter().filter(|x| x.1 == (proto, port)) {
     let _ = tx.send(error.clone());
@@ -425,8 +468,8 @@ fn docker(x: UnixStream) -> io::Result<()> {
 
 /// Joins a connection to the port of the Mac's address its first line names, on the guest's
 /// loopback of the same family first: a container that has only `[::]:8080` and another with
-/// only `0.0.0.0:8080` each get theirs. Whatever listens on every address answers there too.
-/// A UDP port's datagrams go to udp.rs.
+/// only `0.0.0.0:8080` each get theirs; one on another of the Mac's addresses, to the container
+/// published there. Whatever listens on every address answers there too. UDP's go to udp.rs.
 fn forward(mut x: UnixStream) -> io::Result<()> {
   let mut line = Vec::new();
   let mut b = [0u8; 1];
@@ -448,14 +491,28 @@ fn forward(mut x: UnixStream) -> io::Result<()> {
     .ok()
     .and_then(lodka_proto::parse_forward)
     .ok_or_else(|| io::Error::other(format!("forward: bad address {line:?}")))?;
+  let target = match sys::forwarded(addr.ip()) {
+    true => None,
+    false => {
+      let targets = TARGETS.lock().unwrap();
+      let to = targets.iter().find(|x| x.0 == (proto, addr)).map(|x| x.1);
+      Some(to.ok_or_else(|| io::Error::other(format!("forward: nothing published at {addr}")))?)
+    }
+  };
+
   if proto == Proto::Udp {
-    return udp::serve(x, addr);
+    return udp::serve(x, addr, target);
   }
 
   let port = addr.port();
   let (v4, v6) =
     (SocketAddr::from((Ipv4Addr::LOCALHOST, port)), (Ipv6Addr::LOCALHOST, port).into());
-  let to = if addr.is_ipv6() { [v6, v4] } else { [v4, v6] };
+  let to = match target {
+    Some(x) => vec![x],
+    None if addr.is_ipv6() => vec![v6, v4],
+    None => vec![v4, v6],
+  };
+
   let tcp = TcpStream::connect(&to[..])?;
   tcp.set_nodelay(true)?;
   // As the vsock streams: a UnixStream only reads, writes and shuts down its descriptor.
@@ -466,29 +523,34 @@ fn forward(mut x: UnixStream) -> io::Result<()> {
 mod tests {
   use super::*;
 
+  /// The tests that set LINK, one at a time.
+  static SERIAL: Mutex<()> = Mutex::new(());
+
   #[test]
   fn a_proxy_waits_for_lodka() {
+    let _serial = SERIAL.lock().unwrap();
     let (guest, mac) = UnixStream::pair().unwrap();
     *LINK.lock().unwrap() = Link::new(Some(guest));
     LINK.lock().unwrap().ports =
-      [Some((Vec::new(), Instant::now())), Some((vec![53], Instant::now()))];
+      [Some((Vec::new(), Instant::now())), Some((vec![53.into()], Instant::now()))];
     let (proxy_end, ours) = UnixStream::pair().unwrap();
     let served = thread::spawn(move || proxy(ours));
-    writeln!(&proxy_end, "{}", Ctl::Bind(Proto::Tcp, 8080)).unwrap();
+    writeln!(&proxy_end, "{}", Ctl::Bind(Proto::Tcp, 8080.into())).unwrap();
 
     // lodka gets the port and answers; another port's answer isn't this one's, nor UDP's.
     let mut line = String::new();
     BufReader::new(&mac).read_line(&mut line).unwrap();
-    assert_eq!(Ctl::parse(&line), Some(Ctl::Bind(Proto::Tcp, 8080)));
-    answered(Proto::Tcp, 80, None);
-    answered(Proto::Udp, 8080, None);
-    answered(Proto::Tcp, 8080, Some("the Mac's 127.0.0.1:8080: Address in use".into()));
+    assert_eq!(Ctl::parse(&line), Some(Ctl::Bind(Proto::Tcp, 8080.into())));
+    answered(Proto::Tcp, 80.into(), None);
+    answered(Proto::Udp, 8080.into(), None);
+    let e = Some("the Mac's 127.0.0.1:8080: Address in use".into());
+    answered(Proto::Tcp, 8080.into(), e);
     served.join().unwrap().unwrap();
 
     let mut line = String::new();
     BufReader::new(&proxy_end).read_line(&mut line).unwrap();
     let error = Some("the Mac's 127.0.0.1:8080: Address in use".into());
-    assert_eq!(Ctl::parse(&line), Some(Ctl::Bound { proto: Proto::Tcp, port: 8080, error }));
+    assert_eq!(Ctl::parse(&line), Some(Ctl::Bound { proto: Proto::Tcp, port: 8080.into(), error }));
     assert!(LINK.lock().unwrap().asked.is_empty());
 
     let link = LINK.lock().unwrap();
@@ -497,6 +559,47 @@ mod tests {
 
     // Not connected: the proxy goes on without lodka.
     *LINK.lock().unwrap() = Link::new(None);
-    assert_eq!(bind(Proto::Udp, 53), None);
+    assert_eq!(bind(Proto::Udp, 53.into()), None);
+  }
+
+  #[test]
+  fn a_port_on_the_macs_address_goes_to_its_container() {
+    let _serial = SERIAL.lock().unwrap();
+    let ask = |at: &str, to: &str| {
+      let (proxy_end, ours) = UnixStream::pair().unwrap();
+      let served = thread::spawn(move || proxy(ours));
+      writeln!(&proxy_end, "{}\n{to}", Ctl::Bind(Proto::Udp, at.parse().unwrap())).unwrap();
+      served.join().unwrap().unwrap();
+    };
+
+    // Not connected: the container is kept for the port, the newest one's.
+    *LINK.lock().unwrap() = Link::new(None);
+    ask("192.168.1.20:5353", "172.17.0.2:53");
+    ask("192.168.1.20:5353", "172.17.0.3:53");
+    let at: SocketAddr = "192.168.1.20:5353".parse().unwrap();
+    let to: SocketAddr = "172.17.0.3:53".parse().unwrap();
+    assert_eq!(*TARGETS.lock().unwrap(), [((Proto::Udp, at), to)]);
+
+    // Refused: forgotten. Gone from the guest's sockets: forgotten by the next scan.
+    let (guest, mac) = UnixStream::pair().unwrap();
+    *LINK.lock().unwrap() = Link::new(Some(guest));
+    let (proxy_end, ours) = UnixStream::pair().unwrap();
+    let served = thread::spawn(move || proxy(ours));
+    let bind = Ctl::Bind(Proto::Tcp, "192.168.1.30:80".parse().unwrap());
+    writeln!(&proxy_end, "{bind}\n172.17.0.4:80").unwrap();
+
+    let mut line = String::new();
+    BufReader::new(&mac).read_line(&mut line).unwrap();
+    assert_eq!(Ctl::parse(&line), Some(bind));
+    let port = "192.168.1.30:80".parse().unwrap();
+    answered(
+      Proto::Tcp,
+      port,
+      Some("the Mac's 192.168.1.30:80: the Mac has no such address".into()),
+    );
+    served.join().unwrap().unwrap();
+    assert_eq!(TARGETS.lock().unwrap().len(), 1);
+    assert!(!published(Proto::Udp).iter().any(|x| x.ip.is_some()));
+    assert!(TARGETS.lock().unwrap().is_empty());
   }
 }

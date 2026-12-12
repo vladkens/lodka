@@ -10,6 +10,9 @@
 //! lets a process that isn't root take such a port only on every address (since 10.14).
 //! With the Mac's firewall on, macOS then asks whether lodka may take connections from the
 //! network; the loopback works whatever the answer.
+//! A port published on one of the Mac's own addresses (`-p 192.168.1.20:8080:80`) listens on
+//! that address alone, for the network too, as on Docker Desktop; on one the Mac hasn't, it
+//! fails the container's start.
 //! The other way, a container's connection to the Mac's address (`host.docker.internal`) comes
 //! out of the guest over vsock and goes to the Mac's localhost (`reach`).
 
@@ -26,7 +29,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use lodka_proto::{DATAGRAM_HDR, DATAGRAM_MAX, Proto};
+use lodka_proto::{DATAGRAM_HDR, DATAGRAM_MAX, Port, Proto};
 
 /// Opens a stream to the guest's port for a connection to this address on the Mac, or for a UDP
 /// port's datagrams there.
@@ -56,10 +59,10 @@ const LOCAL: [IpAddr; 2] = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr
 
 pub struct Ports {
   dial: Dial,
-  /// Each port's listeners, one for each address of LOCAL the Mac has.
-  open: HashMap<(Proto, u16), Vec<Fwd>>,
+  /// Each port's listeners, one for each address of LOCAL the Mac has, or one on its own address.
+  open: HashMap<(Proto, Port), Vec<Fwd>>,
   /// Those that couldn't be listened on, logged once.
-  failed: HashSet<(Proto, u16)>,
+  failed: HashSet<(Proto, Port)>,
 }
 
 impl Ports {
@@ -69,8 +72,8 @@ impl Ports {
 
   /// The ports of a protocol the guest listens on now. The guest tells them again every few
   /// seconds, so a port taken on the Mac gets its listeners once it is free.
-  pub fn update(&mut self, proto: Proto, ports: &[u16]) {
-    let keep = |x: &(Proto, u16)| x.0 != proto || ports.contains(&x.1);
+  pub fn update(&mut self, proto: Proto, ports: &[Port]) {
+    let keep = |x: &(Proto, Port)| x.0 != proto || ports.contains(&x.1);
     self.open.retain(|x, _| keep(x));
     self.failed.retain(keep);
     for &port in ports {
@@ -88,7 +91,7 @@ impl Ports {
 
   /// A port Docker publishes, asked for before the container starts: listened on once this
   /// returns, or the reason it can't be, which fails the container's start, as on Docker Desktop.
-  pub fn bind(&mut self, proto: Proto, port: u16) -> Result<(), String> {
+  pub fn bind(&mut self, proto: Proto, port: Port) -> Result<(), String> {
     if self.open.contains_key(&(proto, port)) {
       return Ok(());
     }
@@ -103,21 +106,33 @@ impl Ports {
   /// Listens on the port at every address of LOCAL or at none: with one of them taken, localhost
   /// would reach the Mac's server on one and the guest's port on the other. The listeners are
   /// all bound before any is served, so a refused one leaves nothing open.
-  fn add(&mut self, proto: Proto, port: u16) -> io::Result<()> {
-    let addrs = LOCAL.map(|ip| SocketAddr::new(ip, port));
+  fn add(&mut self, proto: Proto, port: Port) -> io::Result<()> {
+    let addrs = match port.ip {
+      Some(ip) => vec![SocketAddr::new(ip, port.num)],
+      None => LOCAL.map(|ip| SocketAddr::new(ip, port.num)).to_vec(),
+    };
+
+    // Before the check below, which would reach another machine at an address the Mac hasn't.
+    if let Some(ip) = port.ip
+      && UdpSocket::bind((ip, 0)).is_err_and(|e| e.kind() == io::ErrorKind::AddrNotAvailable)
+    {
+      let e = format!("{}{}: the Mac has no such address", addrs[0], proto.suffix());
+      return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, e));
+    }
+
     // UDP's bind fails by itself beside a socket of the Mac's, on every address too.
     if proto == Proto::Tcp
-      && let Some(addr) = addrs.into_iter().find(|&x| answers(x))
+      && let Some(&addr) = addrs.iter().find(|&&x| answers(x))
     {
       let e = io::Error::from_raw_os_error(libc::EADDRINUSE);
       return Err(io::Error::new(e.kind(), format!("{addr}: {e}")));
     }
 
     let mut bound = Vec::new();
-    for addr in addrs {
+    for &addr in &addrs {
       match listen(proto, addr) {
         Ok(x) => bound.push((x, addr)),
-        Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => {} // a Mac without IPv6
+        Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable && port.ip.is_none() => {} // no IPv6
         Err(e) => return Err(io::Error::new(e.kind(), format!("{addr}{}: {e}", proto.suffix()))),
       }
     }
@@ -191,8 +206,8 @@ impl Drop for Fwd {
   }
 }
 
-/// A socket on `addr`, a loopback address, or on every address of its family where macOS refuses
-/// a port below 1024 on the loopback: the port then drops what doesn't come from the Mac.
+/// A socket on `addr`, or on every address of its family where macOS refuses a port below 1024 on
+/// the loopback: the port then drops what doesn't come from the Mac.
 fn listen(proto: Proto, addr: SocketAddr) -> io::Result<Sock> {
   let bind = |addr| match proto {
     Proto::Tcp => TcpListener::bind(addr).map(Sock::Tcp),
@@ -200,7 +215,11 @@ fn listen(proto: Proto, addr: SocketAddr) -> io::Result<Sock> {
   };
 
   match bind(addr) {
-    Err(e) if e.kind() == io::ErrorKind::PermissionDenied && addr.port() < 1024 => {
+    Err(e)
+      if e.kind() == io::ErrorKind::PermissionDenied
+        && addr.port() < 1024
+        && addr.ip().is_loopback() =>
+    {
       let any =
         if addr.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
       bind(SocketAddr::new(any, addr.port()))
@@ -251,6 +270,7 @@ fn from_mac(peer: SocketAddr) -> bool {
 /// that a listener hasn't taken (kern.ipc.somaxconn) and resets some past that, and a burst comes
 /// faster than threads are made.
 fn accept(l: TcpListener, addr: SocketAddr, to: &Sender<TcpStream>, stop: &AtomicBool) {
+  let any = l.local_addr().is_ok_and(|x| x.ip().is_unspecified());
   for x in l.incoming() {
     if stop.load(Ordering::Acquire) {
       return;
@@ -267,8 +287,8 @@ fn accept(l: TcpListener, addr: SocketAddr, to: &Sender<TcpStream>, stop: &Atomi
       }
     };
 
-    // Only a listener on every address gets others than the Mac's: they close as they drop.
-    if x.peer_addr().is_ok_and(from_mac) {
+    // A listener on every address takes the Mac's own alone: the others close as they drop.
+    if !any || x.peer_addr().is_ok_and(from_mac) {
       let _ = to.send(x);
     }
   }
@@ -373,6 +393,7 @@ impl Drop for Stream {
 /// one stream, opened at the first and again should the guest end it.
 fn datagrams(l: &UdpSocket, addr: SocketAddr, dial: &Dial, stop: &AtomicBool) {
   let _ = l.set_read_timeout(Some(RECHECK));
+  let any = l.local_addr().is_ok_and(|x| x.ip().is_unspecified());
   let mut buf = vec![0u8; DATAGRAM_HDR + DATAGRAM_MAX];
   let (mut guest, mut failing) = (None::<Stream>, false);
   loop {
@@ -398,8 +419,8 @@ fn datagrams(l: &UdpSocket, addr: SocketAddr, dial: &Dial, stop: &AtomicBool) {
       }
     };
 
-    // Only a socket on every address gets others than the Mac's.
-    if !from_mac(from) {
+    // A socket on every address takes the Mac's own alone.
+    if any && !from_mac(from) {
       continue;
     }
 
@@ -520,7 +541,7 @@ mod tests {
     });
 
     let mut ports = Ports::new(dial);
-    ports.update(Proto::Tcp, &[free]);
+    ports.update(Proto::Tcp, &[free.into()]);
     let mut c = TcpStream::connect(("127.0.0.1", free)).unwrap();
     c.write_all(b"ping").unwrap();
     let mut buf = [0u8; 4];
@@ -588,7 +609,7 @@ mod tests {
     });
 
     let mut ports = Ports::new(dial);
-    ports.update(Proto::Tcp, &[free]);
+    ports.update(Proto::Tcp, &[free.into()]);
     let mut all: Vec<TcpStream> = (0..500u32)
       .map(|i| {
         let mut c = TcpStream::connect(("127.0.0.1", free)).unwrap();
@@ -620,7 +641,7 @@ mod tests {
     });
 
     let mut ports = Ports::new(dial);
-    ports.update(Proto::Tcp, &[port]);
+    ports.update(Proto::Tcp, &[port.into()]);
     assert!(ports.failed.is_empty(), "{:?}", ports.failed);
     for ip in LOCAL {
       let mut buf = [0u8; 2];
@@ -668,13 +689,13 @@ mod tests {
     let taken = TcpListener::bind("[::1]:0").unwrap();
     let port = taken.local_addr().unwrap().port();
     let mut ports = Ports::new(dial);
-    ports.update(Proto::Tcp, &[port]);
+    ports.update(Proto::Tcp, &[port.into()]);
     assert!(ports.open.is_empty());
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
 
     drop(taken);
-    ports.update(Proto::Tcp, &[port]);
-    assert_eq!(ports.open[&(Proto::Tcp, port)].len(), 2);
+    ports.update(Proto::Tcp, &[port.into()]);
+    assert_eq!(ports.open[&(Proto::Tcp, port.into())].len(), 2);
     assert!(ports.failed.is_empty());
   }
 
@@ -687,7 +708,7 @@ mod tests {
     let mut ports = Ports::new(dial);
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     for _ in 0..100 {
-      assert_eq!(ports.bind(Proto::Tcp, port), Ok(()));
+      assert_eq!(ports.bind(Proto::Tcp, port.into()), Ok(()));
       ports.update(Proto::Tcp, &[]);
     }
   }
@@ -724,9 +745,9 @@ mod tests {
     for any in ["0.0.0.0:0", "[::]:0"] {
       let server = TcpListener::bind(any).unwrap();
       let port = server.local_addr().unwrap().port();
-      let e = ports.bind(Proto::Tcp, port).unwrap_err();
+      let e = ports.bind(Proto::Tcp, port.into()).unwrap_err();
       assert!(e.starts_with("the Mac's ") && e.contains("Address already in use"), "{e}");
-      assert!(!ports.open.contains_key(&(Proto::Tcp, port)), "{any}");
+      assert!(!ports.open.contains_key(&(Proto::Tcp, port.into())), "{any}");
     }
   }
 
@@ -736,23 +757,23 @@ mod tests {
     let dial: Dial = Arc::new(|_, _| Ok(UnixStream::pair()?.0));
     let mut ports = Ports::new(dial);
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    assert_eq!(ports.bind(Proto::Tcp, port), Ok(()));
+    assert_eq!(ports.bind(Proto::Tcp, port.into()), Ok(()));
     for ip in LOCAL {
       assert!(TcpStream::connect((ip, port)).is_ok(), "{ip}");
     }
 
     // Asked again, by dockerd's proxy for the other family: the same listeners.
-    assert_eq!(ports.bind(Proto::Tcp, port), Ok(()));
-    ports.update(Proto::Tcp, &[port]);
-    assert_eq!(ports.open[&(Proto::Tcp, port)].len(), 2);
+    assert_eq!(ports.bind(Proto::Tcp, port.into()), Ok(()));
+    ports.update(Proto::Tcp, &[port.into()]);
+    assert_eq!(ports.open[&(Proto::Tcp, port.into())].len(), 2);
 
     // Taken on 127.0.0.1, as by a server on the Mac: refused, and ::1 not taken either.
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port();
-    let e = ports.bind(Proto::Tcp, port).unwrap_err();
+    let e = ports.bind(Proto::Tcp, port.into()).unwrap_err();
     assert!(e.starts_with(&format!("the Mac's 127.0.0.1:{port}: ")), "{e}");
     assert!(TcpStream::connect(("::1", port)).is_err());
-    assert!(!ports.open.contains_key(&(Proto::Tcp, port)));
+    assert!(!ports.open.contains_key(&(Proto::Tcp, port.into())));
   }
 
   /// A guest's side of a UDP port: answers each datagram with `echo ` and it, one past 1000
@@ -797,7 +818,7 @@ mod tests {
     let dials = Arc::new(AtomicUsize::new(0));
     let mut ports = Ports::new(udp_guest(dials.clone()));
     let port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    ports.update(Proto::Udp, &[port]);
+    ports.update(Proto::Udp, &[port.into()]);
     for ip in LOCAL {
       for i in 0..3 {
         let (rep, from) = ask(ip, port, format!("hi {i}").as_bytes());
@@ -825,9 +846,9 @@ mod tests {
     for (at, other) in [("0.0.0.0:0", v6), ("[::]:0", None), ("127.0.0.1:0", v6), ("[::1]:0", v4)] {
       let mac = UdpSocket::bind(at).unwrap();
       let port = mac.local_addr().unwrap().port();
-      let e = ports.bind(Proto::Udp, port).unwrap_err();
+      let e = ports.bind(Proto::Udp, port.into()).unwrap_err();
       assert!(e.starts_with("the Mac's ") && e.contains("/udp: Address already in use"), "{e}");
-      assert!(!ports.open.contains_key(&(Proto::Udp, port)), "{at}");
+      assert!(!ports.open.contains_key(&(Proto::Udp, port.into())), "{at}");
       // Nothing of lodka's left on the other address; [::] holds 127.0.0.1 too.
       if let Some(ip) = other {
         assert!(UdpSocket::bind((ip, port)).is_ok(), "{at}: {ip}");
@@ -859,7 +880,7 @@ mod tests {
         Ok(a)
       }));
       let port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-      assert_eq!(ports.bind(Proto::Udp, port), Ok(()));
+      assert_eq!(ports.bind(Proto::Udp, port.into()), Ok(()));
       let c = udp_bind("127.0.0.1:0".parse().unwrap()).unwrap();
       for _ in 0..20 {
         c.send_to(&[0; 60_000], ("127.0.0.1", port)).unwrap();
@@ -879,7 +900,7 @@ mod tests {
     let mut ports = Ports::new(udp_guest(Arc::default()));
     let port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     for i in 0..100 {
-      assert_eq!(ports.bind(Proto::Udp, port), Ok(()), "round {i}");
+      assert_eq!(ports.bind(Proto::Udp, port.into()), Ok(()), "round {i}");
       assert_eq!(ask(LOCAL[i % 2], port, b"x").0, b"echo x");
       ports.update(Proto::Udp, &[]);
     }
@@ -889,7 +910,7 @@ mod tests {
   fn forwards_a_low_udp_port() {
     let _lock = crate::tests::binding();
     let mut ports = Ports::new(udp_guest(Arc::default()));
-    let port = (900..1024).find(|&p| ports.bind(Proto::Udp, p).is_ok()).unwrap();
+    let port = (900..1024).find(|&p| ports.bind(Proto::Udp, p.into()).is_ok()).unwrap();
     for ip in LOCAL {
       assert_eq!(ask(ip, port, b"low"), (b"echo low".to_vec(), SocketAddr::new(ip, port)));
     }

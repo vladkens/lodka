@@ -495,6 +495,11 @@ const SYSCTLS: &[(&str, &str)] = &[
   ("fs.inotify.max_user_instances", "8192"),
   ("net.core.somaxconn", "4096"),
   ("net.ipv4.ip_forward", "1"),
+  // dockerd binds a port published on one of the Mac's own addresses (`-p 192.168.1.20:80:80`)
+  // in the guest, which hasn't it; the Mac listens there (proxy.rs). Set before dockerd starts,
+  // the containers it starts at once keep their ports.
+  ("net.ipv4.ip_nonlocal_bind", "1"),
+  ("net.ipv6.ip_nonlocal_bind", "1"),
   // Some networks drop full-size packets without telling (seen on a link with a 1420 MTU):
   // TCP lowers its segment size once it sees them lost.
   ("net.ipv4.tcp_mtu_probing", "1"),
