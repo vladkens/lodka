@@ -206,8 +206,9 @@ fn write_agent(path: &Path, sock: Option<OsString>) -> io::Result<()> {
     };
   };
 
-  // Through a rename: the VM reads it at any time.
-  let tmp = path.with_extension("new");
+  // Through a rename, from a file of this process's own: the VM reads it at any time, and two
+  // `lodka start` may write it at once.
+  let tmp = path.with_extension(format!("new{}", std::process::id()));
   fs::write(&tmp, sock.as_os_str().as_bytes())?;
   fs::rename(tmp, path)
 }
