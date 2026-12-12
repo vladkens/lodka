@@ -11,8 +11,8 @@
 //! With the Mac's firewall on, macOS then asks whether lodka may take connections from the
 //! network; the loopback works whatever the answer.
 //! A port published on one of the Mac's own addresses (`-p 192.168.1.20:8080:80`) listens on
-//! that address alone, for the network too, as on Docker Desktop; on one the Mac hasn't, it
-//! fails the container's start.
+//! that address alone, for the network too, as on Docker Desktop; on one the Mac hasn't, or
+//! below 1024, which only root may take on one address, it fails the container's start.
 //! The other way, a container's connection to the Mac's address (`host.docker.internal`) comes
 //! out of the guest over vsock and goes to the Mac's localhost (`reach`).
 
@@ -130,9 +130,14 @@ impl Ports {
 
     let mut bound = Vec::new();
     for &addr in &addrs {
-      match listen(proto, addr) {
+      match listen(proto, addr, port.ip.is_none()) {
         Ok(x) => bound.push((x, addr)),
         Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable && port.ip.is_none() => {} // no IPv6
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && port.ip.is_some() => {
+          let why =
+            format!("{addr}{}: below 1024 only root may listen on one address", proto.suffix());
+          return Err(io::Error::new(e.kind(), why));
+        }
         Err(e) => return Err(io::Error::new(e.kind(), format!("{addr}{}: {e}", proto.suffix()))),
       }
     }
@@ -206,20 +211,17 @@ impl Drop for Fwd {
   }
 }
 
-/// A socket on `addr`, or on every address of its family where macOS refuses a port below 1024 on
-/// the loopback: the port then drops what doesn't come from the Mac.
-fn listen(proto: Proto, addr: SocketAddr) -> io::Result<Sock> {
+/// A socket on `addr`, or for the Mac's localhost (`local`) on every address of its family where
+/// macOS refuses a port below 1024 on the loopback: the port then drops what doesn't come from
+/// the Mac.
+fn listen(proto: Proto, addr: SocketAddr, local: bool) -> io::Result<Sock> {
   let bind = |addr| match proto {
     Proto::Tcp => TcpListener::bind(addr).map(Sock::Tcp),
     Proto::Udp => udp_bind(addr).map(Sock::Udp),
   };
 
   match bind(addr) {
-    Err(e)
-      if e.kind() == io::ErrorKind::PermissionDenied
-        && addr.port() < 1024
-        && addr.ip().is_loopback() =>
-    {
+    Err(e) if e.kind() == io::ErrorKind::PermissionDenied && addr.port() < 1024 && local => {
       let any =
         if addr.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
       bind(SocketAddr::new(any, addr.port()))
@@ -914,5 +916,22 @@ mod tests {
     for ip in LOCAL {
       assert_eq!(ask(ip, port, b"low"), (b"echo low".to_vec(), SocketAddr::new(ip, port)));
     }
+  }
+
+  #[test]
+  fn a_low_port_on_one_address_says_why() {
+    let _lock = crate::tests::binding();
+    let mut ports = Ports::new(Arc::new(|_, _| Ok(UnixStream::pair()?.0)));
+    // Below the other tests' low ports.
+    let port = (800..900).find(|&p| TcpListener::bind(("0.0.0.0", p)).is_ok()).unwrap();
+    if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+      return; // run as root
+    }
+
+    let e = ports.bind(Proto::Tcp, Port { ip: Some(Ipv4Addr::LOCALHOST.into()), num: port });
+    assert_eq!(
+      e,
+      Err(format!("the Mac's 127.0.0.1:{port}: below 1024 only root may listen on one address"))
+    );
   }
 }

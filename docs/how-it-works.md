@@ -40,10 +40,11 @@
   lodka listens on the Mac before the container starts, or `docker run` fails with why, as on
   Docker Desktop. For a TCP port it is the proxy, in place of docker-proxy: idle, one thread and
   about 0.3 MB of the VM's memory, docker-proxy 4.5 MB; a UDP port then goes to docker-proxy.
-  A port published on one of the Mac's own addresses (`-p 192.168.1.20:80:80`) is bound in the
+  A port published on one of the Mac's own addresses (`-p 192.168.1.20:8080:80`) is bound in the
   guest without the address (`ip_nonlocal_bind`, set before dockerd starts); lodka listens on
   that address alone, for the network too, and the guest joins each connection or datagram to
-  the container the proxy names. An address the Mac hasn't fails `docker run`.
+  the container the proxy names. An address the Mac hasn't, or a port below 1024 there, which
+  only root may take on one address, fails `docker run`.
 - Sleep: once nothing of the person's runs in the guest (a container, `docker exec`, a build, a `lodka ssh` session), no Docker API connection is open and no container would start with dockerd (`--restart always`, even stopped), for the time `sleep` sets, the guest powers off. `lodka _vm` stays, holding the VM's lock, its disk and Docker's socket, whose next connection waits in the socket's queue while the VM boots again in the same process. `lodka ssh` and `lodka start` wake it that way, `lodka status` doesn't. What the guest kept in memory goes, as at a stop.
 - Out of memory in the guest, the kernel kills any container's or `lodka ssh` session's process
   before dockerd and what it starts (containerd, the shims, the proxies, a build's RUN steps):

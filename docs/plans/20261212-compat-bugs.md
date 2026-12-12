@@ -7,7 +7,8 @@ as #46 was: each is a thing that worked on Docker Desktop and broke on lodka.
   lodka prints goes through `ui::out`, which ends lodka quietly when the reader has gone.
 - [x] The flaky test `files_open_by_path_found_nowhere_are_read_only` (about 2 runs in 10):
   `F_GETPATH` on a hard-linked file gives any of its names, and under load one it no longer has.
-  A name is trusted only if it is the guest's own and still this file's; else the strictest.
+  The class is the strictest of the name it gives, if still this file's, and the guest's own
+  name's; with the guest's name no longer this file's, read-only.
 - [x] K2: the data disk is backed up by Time Machine, all of it at each change. Exclude it with
   the sticky xattr, as Docker Desktop does and OrbStack does for new installs (orbstack#29):
   set once per disk, new or old, so `tmutil removeexclusion` keeps it in backups for good.
@@ -23,8 +24,10 @@ as #46 was: each is a thing that worked on Docker Desktop and broke on lodka.
   guest lets dockerd bind any address (`ip_nonlocal_bind`, set before dockerd starts); the
   proxy asks lodka for the port on that address, with its container; lodka listens there alone
   and the guest joins each connection or datagram to the container. The guest's own addresses
-  stay as they were; one the Mac hasn't fails `docker run`. The address stays the Mac's for
-  containers: only lodka's connections go to the published one.
+  stay as they were; one the Mac hasn't fails `docker run`, and so does a port below 1024
+  there, which macOS gives on one address to root alone (Docker Desktop has a root helper for
+  it). The address stays the Mac's for containers: only lodka's connections go to the
+  published one.
 - [ ] Unit tests, `make check`, `make test`.
 - [ ] M2: each bug by its case, after `lodka stop`/`start` and a sleep where it matters.
 - [ ] Fable's review of the branch, fixes, PR.
