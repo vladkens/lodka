@@ -1,20 +1,23 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! The guest's side of the link to lodka on the Mac: the control channel (the clock, the SSH
 //! key, power off and sleep; the guest's address, Docker's state, its listening ports and whether
-//! it idles back, and the ports dockerd's proxies ask for), and the connections lodka opens:
-//! Docker's API, joined to dockerd's socket, and the forwarded ports.
+//! it idles back, and the ports dockerd's proxies ask for), the connections lodka opens: Docker's
+//! API, joined to dockerd's socket, and the forwarded ports; and the Mac's SSH agent, joined to
+//! each connection to its socket in the VM.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
-use lodka_proto::{CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_PORT};
+use lodka_proto::{AGENT_PORT, CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_PORT};
 
 use crate::{idle, log, shutdown, sys};
 
@@ -28,6 +31,8 @@ const PORTS_AGAIN: Duration = Duration::from_secs(10);
 pub const PROXY_SOCK: &str = "/run/lodka/proxy.sock";
 /// How long a proxy's port waits for lodka's answer; dockerd gives a proxy 16 s to start.
 const BIND_WAIT: Duration = Duration::from_secs(5);
+/// The Mac's SSH agent, where Docker Desktop has it: a container that mounts it gets the agent.
+pub const AGENT_SOCK: &str = "/run/host-services/ssh-auth.sock";
 
 /// The current control connection and what it was last told.
 struct Link {
@@ -66,7 +71,14 @@ static BINDS: AtomicU64 = AtomicU64::new(0);
 /// Why the guest last didn't sleep, said once.
 static NOT_ASLEEP: Mutex<String> = Mutex::new(String::new());
 
-pub fn start() {
+pub fn start(agent: Option<UnixListener>) {
+  if let Some(x) = agent {
+    let run = move || ssh_agent(x);
+    if let Err(e) = thread::Builder::new().name("agent".into()).spawn(run) {
+      log!("agent: {e}");
+    }
+  }
+
   spawn("control", control);
   spawn("report", report);
   spawn("proxies", proxies);
@@ -293,6 +305,45 @@ fn answered(port: u16, error: Option<String>) {
   let link = LINK.lock().unwrap();
   for (_, _, tx) in link.asked.iter().filter(|x| x.1 == port) {
     let _ = tx.send(error.clone());
+  }
+}
+
+// MARK: SSH agent
+
+/// The SSH agent's socket, made before dockerd starts: a container it starts at boot that mounts
+/// the path finds it there, where Docker would make a folder. Any user of a container that mounts
+/// it may use it, root or not (a devcontainer's `vscode`); its folder is root's.
+pub fn agent_socket() -> io::Result<UnixListener> {
+  let dir = Path::new(AGENT_SOCK).parent().unwrap_or(Path::new("/"));
+  fs::create_dir_all(dir)?;
+  fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+  let l = UnixListener::bind(AGENT_SOCK)?;
+  fs::set_permissions(AGENT_SOCK, fs::Permissions::from_mode(0o777))?;
+  Ok(l)
+}
+
+/// Joins each connection to the agent's socket to the Mac's agent, which lodka connects to anew
+/// each time. One lodka refuses, with no agent on the Mac or its agent gone, closes.
+fn ssh_agent(l: UnixListener) {
+  for x in l.incoming() {
+    let x = match x {
+      Ok(x) => x,
+      Err(e) => {
+        log!("{AGENT_SOCK}: {e}");
+        thread::sleep(Duration::from_millis(100));
+        continue;
+      }
+    };
+
+    let run = move || {
+      if let Ok(mac) = sys::vsock_connect(AGENT_PORT) {
+        let _ = splice(x, mac);
+      }
+    };
+    // Out of threads, the connection closes as `run` drops.
+    if let Err(e) = thread::Builder::new().spawn(run) {
+      log!("{AGENT_SOCK}: {e}");
+    }
   }
 }
 

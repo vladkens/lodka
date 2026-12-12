@@ -17,6 +17,10 @@
   1000 Hz and expedites RCU's grace periods, which each iptables change Docker makes waits for.
 - Docker's socket and containers' ports on the Mac: each connection goes over vsock into the
   guest, to dockerd's socket or the port on the guest's loopback.
+- The Mac's SSH agent: the guest listens at `/run/host-services/ssh-auth.sock`, made before
+  dockerd starts a container that mounts it; each connection goes over vsock to the Mac, where
+  lodka connects anew to the agent `lodka start` saved (`agent` in the state folder), so one that
+  went away and came back at its path answers again.
 - In the guest, `lodka-guest` is PID 1: it mounts the file systems, starts DHCP, sshd and dockerd
   (once DHCP gave DNS, as Docker's systemd unit waits for the network) and keeps them running, and tells lodka the guest's address and listening ports. At boot it
   takes the Mac's time zone, and puts a link to dockerd's socket at the path of the Mac's, which
@@ -34,8 +38,8 @@
   -1000; PID 1 it never kills.
 
 Files, by the XDG Base Directory spec: settings in `~/.config/lodka/lodka.conf`, the disk and SSH
-key in `~/.local/share/lodka`, logs (`lodka.log`, `console.log`) and the Docker socket in
-`~/.local/state/lodka`. lodka.conf holds only what the user chose: lines written by hand, and
+key in `~/.local/share/lodka`, logs (`lodka.log`, `console.log`), the Docker socket and the SSH
+agent's path in `~/.local/state/lodka`. lodka.conf holds only what the user chose: lines written by hand, and
 the sizes given to `lodka start`, which `lodka delete` drops; the rest are lodka's defaults, so a
 new lodka's reach everyone. One saved by lodka 0.1 or 0.2, which wrote the defaults too, loses
 `share = ~` alone and `rosetta = true` at the next start; its sizes stay.

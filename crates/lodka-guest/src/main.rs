@@ -1,8 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! PID 1 of lodka's VM: mounts the file systems (a read-only erofs root, the data disk at
 //! /var/lib), sets the Mac's time zone, starts the network, sshd and dockerd and keeps them
-//! running, reaps orphans, and talks to lodka on the Mac over vsock. Trims its page cache when
-//! idle, and powers the VM off when lodka asks, or asks it to sleep and nothing runs (idle.rs).
+//! running, reaps orphans, and talks to lodka on the Mac over vsock, which brings the Mac's SSH
+//! agent too. Trims its page cache when idle, and powers the VM off when lodka asks, or asks it to
+//! sleep and nothing runs (idle.rs).
 //! Run by dockerd, it is its userland proxy for a published port (proxy.rs).
 
 mod agent;
@@ -80,6 +81,8 @@ fn main() {
     sys::poweroff(false);
   }
 
+  let agent = agent::agent_socket().inspect_err(|e| log!("{}: {e}", agent::AGENT_SOCK)).ok();
+
   for &(name, cmd, files, oom) in SERVICES {
     // dockerd after DHCP, as Docker's systemd unit after network-online.target: a pull right
     // after `lodka start` looks its registry up with resolv.conf, and the containers dockerd
@@ -91,7 +94,7 @@ fn main() {
     start(name, cmd, files, oom);
   }
 
-  agent::start();
+  agent::start(agent);
   trim::start();
   reap();
 }
