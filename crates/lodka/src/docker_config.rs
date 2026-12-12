@@ -237,18 +237,25 @@ fn executable(path: &Path) -> bool {
 }
 
 /// Writes config.json through a rename beside the file it is, past a link to it, with its mode.
-/// The new file is the owner's only until it has that mode: logins may be in it.
+/// The new file is the owner's only until it has that mode, as logins may be in it, and this
+/// process's own, as another lodka start may write at the same time.
 fn write(path: &Path, text: &str) -> io::Result<()> {
   let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
   let mode = fs::metadata(&path).map(|x| x.permissions().mode() & 0o7777).unwrap_or(0o600);
   let dir = path.parent().ok_or_else(|| bad("config.json in no folder"))?;
   fs::create_dir_all(dir)?;
-  let tmp = dir.join(".config.json.lodka");
+  let tmp = dir.join(format!(".config.json.lodka-{}", std::process::id()));
   let _ = fs::remove_file(&tmp);
   let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-  file.write_all(text.as_bytes())?;
-  file.set_permissions(fs::Permissions::from_mode(mode))?;
-  fs::rename(&tmp, &path)
+  let done = file
+    .write_all(text.as_bytes())
+    .and_then(|()| file.set_permissions(fs::Permissions::from_mode(mode)))
+    .and_then(|()| fs::rename(&tmp, &path));
+  if done.is_err() {
+    let _ = fs::remove_file(&tmp);
+  }
+
+  done
 }
 
 #[cfg(test)]
