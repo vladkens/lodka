@@ -17,11 +17,12 @@ pub const CONTROL_PORT: u32 = 1024;
 /// The host dials this for each Docker API connection; the guest joins it to dockerd's socket.
 pub const DOCKER_PORT: u32 = 1025;
 /// The host dials this for each connection to a forwarded port, and first sends the address it
-/// came to as a line, `127.0.0.1:8080` or `[::1]:8080`; the guest joins it to that port on its
-/// loopback of the same family, else the other one's. A UDP port's datagrams: `[::1]:53/udp`.
+/// came to as a line, `127.0.0.1:8080`, `[::1]:53/udp` or `192.168.1.20:8080` (agent.rs's
+/// `forward`).
 pub const FORWARD_PORT: u32 = 1026;
 /// The longest first line of a connection to FORWARD_PORT.
-pub const FORWARD_LINE_MAX: usize = "127.0.0.1:65535/udp".len();
+pub const FORWARD_LINE_MAX: usize =
+  "[ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255]:65535/udp".len();
 /// The guest dials this once at boot, before dockerd starts, for the files lodka gives it
 /// (`pack`); lodka sends them and closes.
 pub const FILES_PORT: u32 = 1027;
@@ -67,6 +68,40 @@ impl Proto {
   }
 }
 
+/// A port the Mac listens on for the guest: on its localhost, written `8080`, or on one of its own
+/// addresses a port is published on (`-p 192.168.1.20:8080:80`), written as that address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Port {
+  pub ip: Option<IpAddr>,
+  pub num: u16,
+}
+
+impl From<u16> for Port {
+  fn from(num: u16) -> Port {
+    Port { ip: None, num }
+  }
+}
+
+impl std::fmt::Display for Port {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self.ip {
+      Some(ip) => write!(f, "{}", SocketAddr::new(ip, self.num)),
+      None => write!(f, "{}", self.num),
+    }
+  }
+}
+
+impl std::str::FromStr for Port {
+  type Err = std::net::AddrParseError;
+
+  fn from_str(x: &str) -> Result<Port, Self::Err> {
+    match x.parse() {
+      Ok(num) => Ok(Port { ip: None, num }),
+      Err(_) => x.parse::<SocketAddr>().map(|x| Port { ip: Some(x.ip()), num: x.port() }),
+    }
+  }
+}
+
 /// The first line of a connection to FORWARD_PORT, without its end.
 pub fn forward_line(proto: Proto, addr: SocketAddr) -> String {
   format!("{addr}{}", proto.suffix())
@@ -101,15 +136,15 @@ pub enum Ctl {
   Refused(String),
   /// dockerd answers on its socket.
   Docker,
-  /// The ports the guest listens on for every address or the loopback, sorted: TCP's listeners,
-  /// UDP's unconnected sockets.
-  Ports(Proto, Vec<u16>),
+  /// The ports the guest listens on for every address or the loopback, and those published on
+  /// the Mac's own addresses, sorted: TCP's listeners, UDP's unconnected sockets.
+  Ports(Proto, Vec<Port>),
   /// A port dockerd publishes, before it starts the container: the Mac listens on it now.
-  Bind(Proto, u16),
+  Bind(Proto, Port),
   /// The answer to `Bind`: no error once the Mac listens on the port, else why it can't.
   Bound {
     proto: Proto,
-    port: u16,
+    port: Port,
     error: Option<String>,
   },
   /// Nothing of the person's runs in the guest, and no Docker API connection is open; told as
@@ -625,6 +660,7 @@ mod tests {
 
   #[test]
   fn ctl_lines_round_trip() {
+    let at = |x: &str| x.parse::<Port>().unwrap();
     let cases = [
       Ctl::Time { secs: 1_700_000_000, nanos: 5 },
       Ctl::Key("ssh-ed25519 AAAA lodka".into()),
@@ -633,17 +669,18 @@ mod tests {
       Ctl::Addr("192.168.64.2".into()),
       Ctl::Refused("invalid JSON: invalid character '}'".into()),
       Ctl::Docker,
-      Ctl::Ports(Proto::Tcp, vec![80, 443, 8080]),
+      Ctl::Ports(Proto::Tcp, vec![80.into(), 443.into(), 8080.into()]),
       Ctl::Ports(Proto::Tcp, vec![]),
-      Ctl::Ports(Proto::Udp, vec![53, 19999]),
+      Ctl::Ports(Proto::Udp, vec![53.into(), at("192.168.1.20:53"), at("[2001:db8::7]:53")]),
       Ctl::Ports(Proto::Udp, vec![]),
-      Ctl::Bind(Proto::Tcp, 8080),
-      Ctl::Bind(Proto::Udp, 53),
-      Ctl::Bound { proto: Proto::Tcp, port: 8080, error: None },
-      Ctl::Bound { proto: Proto::Udp, port: 53, error: None },
+      Ctl::Bind(Proto::Tcp, 8080.into()),
+      Ctl::Bind(Proto::Tcp, at("192.168.1.20:8083")),
+      Ctl::Bind(Proto::Udp, 53.into()),
+      Ctl::Bound { proto: Proto::Tcp, port: 8080.into(), error: None },
+      Ctl::Bound { proto: Proto::Udp, port: at("[2001:db8::7]:53"), error: None },
       Ctl::Bound {
         proto: Proto::Tcp,
-        port: 80,
+        port: 80.into(),
         error: Some("the Mac's 127.0.0.1:80: Address in use".into()),
       },
       Ctl::Idle,
@@ -656,12 +693,15 @@ mod tests {
     }
 
     // TCP's as they were, which an older guest or lodka sends.
-    assert_eq!(Ctl::Bind(Proto::Tcp, 8080).to_string(), "bind 8080");
-    assert_eq!(Ctl::Ports(Proto::Udp, vec![53, 67]).to_string(), "ports/udp 53 67");
+    assert_eq!(Ctl::Bind(Proto::Tcp, 8080.into()).to_string(), "bind 8080");
+    assert_eq!(Ctl::Ports(Proto::Udp, vec![53.into(), 67.into()]).to_string(), "ports/udp 53 67");
     let e = Some("the Mac's 127.0.0.1:53/udp: Address in use".into());
-    let line = Ctl::Bound { proto: Proto::Udp, port: 53, error: e.clone() }.to_string();
+    let line = Ctl::Bound { proto: Proto::Udp, port: 53.into(), error: e.clone() }.to_string();
     assert_eq!(line, "bound/udp 53 the Mac's 127.0.0.1:53/udp: Address in use");
-    assert_eq!(Ctl::parse(&line), Some(Ctl::Bound { proto: Proto::Udp, port: 53, error: e }));
+    let want = Ctl::Bound { proto: Proto::Udp, port: 53.into(), error: e };
+    assert_eq!(Ctl::parse(&line), Some(want));
+    let line = Ctl::Bind(Proto::Udp, at("[2001:db8::7]:53")).to_string();
+    assert_eq!(line, "bind/udp [2001:db8::7]:53");
   }
 
   #[test]
@@ -674,6 +714,8 @@ mod tests {
       "ports 80 http",
       "bind",
       "bind 70000",
+      "bind 192.168.1.20",
+      "bind 192.168.1.20:70000",
       "bound x",
       "bind/tcp 80",
       "bind/udp",
@@ -693,6 +735,11 @@ mod tests {
       (Proto::Tcp, "127.0.0.1:8080", "127.0.0.1:8080"),
       (Proto::Udp, "127.0.0.1:65535", "127.0.0.1:65535/udp"),
       (Proto::Udp, "[::1]:53", "[::1]:53/udp"),
+      (
+        Proto::Udp,
+        "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535",
+        "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535/udp",
+      ),
     ] {
       let addr = addr.parse().unwrap();
       assert_eq!(forward_line(proto, addr), line);

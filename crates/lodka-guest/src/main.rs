@@ -58,6 +58,8 @@ const _: () = assert!(
   DOCKERD_STOP_WAIT.as_secs() + REST_WAIT.as_secs() + KILL_WAIT.as_secs() + TRIM_WAIT.as_secs()
     < POWEROFF_WAIT.as_secs()
 );
+/// How long dockerd may take to make its socket.
+const DOCKER_SOCK_WAIT: Duration = Duration::from_secs(60);
 /// The zone files, from Alpine's tzdata.
 const ZONEINFO: &str = "/usr/share/zoneinfo";
 
@@ -493,6 +495,11 @@ const SYSCTLS: &[(&str, &str)] = &[
   ("fs.inotify.max_user_instances", "8192"),
   ("net.core.somaxconn", "4096"),
   ("net.ipv4.ip_forward", "1"),
+  // dockerd binds a port published on one of the Mac's own addresses (`-p 192.168.1.20:8080:80`)
+  // in the guest, which hasn't it; the Mac listens there (proxy.rs). Set before dockerd starts,
+  // the containers it starts at once keep their ports.
+  ("net.ipv4.ip_nonlocal_bind", "1"),
+  ("net.ipv6.ip_nonlocal_bind", "1"),
   // Some networks drop full-size packets without telling (seen on a link with a 1420 MTU):
   // TCP lowers its segment size once it sees them lost.
   ("net.ipv4.tcp_mtu_probing", "1"),
@@ -540,6 +547,9 @@ const SERVICES: &[(&str, &[&str], Option<u64>, i32)] = &[
 fn start(name: &'static str, cmd: &[&str], files: Option<u64>, oom: i32) {
   let files = files.map(|n| libc::rlimit { rlim_cur: n, rlim_max: n });
   let files = files.or(FIRST_FILES.get().copied());
+  // dockerd's socket from a dockerd before, which it makes anew.
+  let old_sock =
+    (name == "dockerd").then(|| fs::metadata(agent::DOCKER_SOCK).map(|x| x.ino()).ok());
   let mut c = Command::new(cmd[0]);
   // Temp files in the VM's own /var/tmp: /tmp may be the Mac's, and dockerd mounts image layers
   // in a temp folder.
@@ -580,11 +590,43 @@ fn start(name: &'static str, cmd: &[&str], files: Option<u64>, oom: i32) {
   }
 
   match c.spawn() {
-    Ok(x) => list.push((x.id(), name)),
+    Ok(x) => {
+      list.push((x.id(), name));
+      if let Some(old) = old_sock {
+        open_docker_sock(x.id(), old);
+      }
+    }
     Err(e) => {
       log!("{name}: {e}, starting it again");
       again(name);
     }
+  }
+}
+
+/// Opens the socket dockerd `pid` makes, not the `old` one, to every user, as Docker Desktop does:
+/// a container that mounts it may run as `-u 1000` or its image's own user. dockerd makes it 0660
+/// before it starts the containers it restarts, which take it at once; this sees it within ms.
+fn open_docker_sock(pid: u32, old: Option<u64>) {
+  let open = move || {
+    let t0 = Instant::now();
+    while t0.elapsed() < DOCKER_SOCK_WAIT && services().contains(&(pid, "dockerd")) {
+      // 0 until dockerd sets its mode, after it binds.
+      let made = fs::metadata(agent::DOCKER_SOCK).ok().filter(|x| x.mode() & 0o777 != 0);
+      if made.is_some_and(|x| Some(x.ino()) != old) {
+        let all = fs::Permissions::from_mode(0o666);
+        if let Err(e) = fs::set_permissions(agent::DOCKER_SOCK, all) {
+          log!("{}: {e}", agent::DOCKER_SOCK);
+        }
+
+        return;
+      }
+
+      thread::sleep(Duration::from_millis(2));
+    }
+  };
+
+  if let Err(e) = thread::Builder::new().spawn(open) {
+    log!("{}: {e}", agent::DOCKER_SOCK);
   }
 }
 

@@ -1,9 +1,10 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! The terminal's look: colors and marks when the output is a terminal and NO_COLOR isn't set
-//! (https://no-color.org); plain text in a pipe or a log.
+//! (https://no-color.org); plain text in a pipe or a log. What lodka prints goes through `out`.
 
-use std::fmt::Display;
-use std::io::{self, IsTerminal};
+use std::fmt::{self, Display};
+use std::io::{self, IsTerminal, Write};
+use std::process;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -12,6 +13,31 @@ static ERR: LazyLock<bool> = LazyLock::new(|| colors(io::stderr().is_terminal())
 
 fn colors(tty: bool) -> bool {
   tty && std::env::var_os("NO_COLOR").is_none_or(|x| x.is_empty())
+}
+
+/// `println!` for what lodka prints to the person.
+macro_rules! outln {
+  ($($arg:tt)*) => { $crate::ui::out(format_args!("{}\n", format_args!($($arg)*))) };
+}
+pub(crate) use outln;
+
+/// Writes to stdout, as `print!` does. A reader that has gone, as `head -1` after its line, ends
+/// lodka quietly, as it ends `ls | head -1`: Rust ignores SIGPIPE, and `print!` panics there.
+pub fn out(args: fmt::Arguments) {
+  put(&mut io::stdout().lock(), args);
+}
+
+/// Writes to stderr, as `eprint!` does, and ends lodka as `out` does.
+fn err(args: fmt::Arguments) {
+  put(&mut io::stderr().lock(), args);
+}
+
+fn put(w: &mut dyn Write, args: fmt::Arguments) {
+  if let Err(e) = w.write_fmt(args).and_then(|()| w.flush())
+    && e.kind() == io::ErrorKind::BrokenPipe
+  {
+    process::exit(0);
+  }
 }
 
 fn paint(on: bool, code: &str, s: impl Display) -> String {
@@ -43,21 +69,21 @@ pub fn yellow(s: impl Display) -> String {
 
 /// A step done.
 pub fn ok(msg: impl Display) {
-  println!("{} {msg}", green("✓"));
+  outln!("{} {msg}", green("✓"));
 }
 
 /// Nothing to do, or nothing done.
 pub fn note(msg: impl Display) {
-  println!("{} {msg}", dim("•"));
+  outln!("{} {msg}", dim("•"));
 }
 
 /// Done, but something stands in the way of what the person wants.
 pub fn warn(msg: impl Display) {
-  eprintln!("{} {msg}", paint(*ERR, "33", "!"));
+  err(format_args!("{} {msg}\n", paint(*ERR, "33", "!")));
 }
 
 pub fn error(msg: impl Display) {
-  eprintln!("{} {msg}", paint(*ERR, "1;31", "error:"));
+  err(format_args!("{} {msg}\n", paint(*ERR, "1;31", "error:")));
 }
 
 /// A time span in two units at most: `42s`, `5m`, `3h 12m`, `2d 4h`.

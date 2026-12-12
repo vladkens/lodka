@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, thread};
 
-use lodka_proto::Proto;
+use lodka_proto::{Port, Proto};
 
 fn cstr(s: &str) -> CString {
   CString::new(s).unwrap_or_default()
@@ -488,31 +488,55 @@ impl Epoll {
 
 /// The IPv4 address of interface `name`, once it has one.
 pub fn ipv4(name: &str) -> Option<Ipv4Addr> {
+  addresses().into_iter().find_map(|x| match x {
+    (n, IpAddr::V4(ip)) if n == name.as_bytes() => Some(ip),
+    _ => None,
+  })
+}
+
+/// Whether one of the guest's interfaces has this address.
+pub fn has_address(ip: IpAddr) -> bool {
+  addresses().iter().any(|x| x.1 == ip)
+}
+
+/// The interfaces' addresses, by their names.
+fn addresses() -> Vec<(Vec<u8>, IpAddr)> {
   let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
-  // SAFETY: getifaddrs fills a list freed below; each entry is read while it lives.
+  let mut found = Vec::new();
+  // SAFETY: getifaddrs fills a list freed below; each entry is read while it lives, its address
+  // as the struct its family names.
   unsafe {
     if libc::getifaddrs(&mut list) != 0 {
-      return None;
+      return found;
     }
 
-    let mut found = None;
     let mut cur = list;
     while !cur.is_null() {
       let x = &*cur;
-      let addr = x.ifa_addr;
-      let ours = std::ffi::CStr::from_ptr(x.ifa_name).to_bytes() == name.as_bytes();
-      if ours && !addr.is_null() && (*addr).sa_family as i32 == libc::AF_INET {
-        let sin = &*(addr as *const libc::sockaddr_in);
-        found = Some(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)));
-        break;
+      let (name, addr) = (std::ffi::CStr::from_ptr(x.ifa_name).to_bytes(), x.ifa_addr);
+      let ip = match addr.as_ref().map(|x| x.sa_family as i32) {
+        Some(libc::AF_INET) => {
+          let sin = &*(addr as *const libc::sockaddr_in);
+          Some(IpAddr::from(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))))
+        }
+        Some(libc::AF_INET6) => {
+          let sin6 = &*(addr as *const libc::sockaddr_in6);
+          Some(IpAddr::from(Ipv6Addr::from(sin6.sin6_addr.s6_addr)))
+        }
+        _ => None,
+      };
+
+      if let Some(ip) = ip {
+        found.push((name.to_vec(), ip));
       }
 
       cur = x.ifa_next;
     }
 
     libc::freeifaddrs(list);
-    found
   }
+
+  found
 }
 
 /// The default route's gateway, once DHCP set it.
@@ -573,31 +597,33 @@ pub fn reset(s: TcpStream) {
   };
 }
 
-/// The ports of a protocol listened on for every address or the loopback, those
-/// `agent::forward` reaches, but for this process's own sockets.
-pub fn listening_ports(proto: Proto) -> Vec<u16> {
+/// The ports of a protocol listened on, but for this process's own sockets, sorted: those on
+/// every address or the loopback, which `agent::forward` reaches there, by their number alone;
+/// the others by their address too.
+pub fn listening_ports(proto: Proto) -> io::Result<Vec<Port>> {
   let own = own_sockets();
-  let mut ports: Vec<u16> =
-    sockets(proto).filter(|x| !own.contains(&x.1)).map(|x| x.0.port()).collect();
+  let at = |x: SocketAddr| Port { ip: (!forwarded(x.ip())).then_some(x.ip()), num: x.port() };
+  let all = sockets(proto)?;
+  let mut ports: Vec<Port> =
+    all.into_iter().filter(|x| !own.contains(&x.1)).map(|x| at(x.0)).collect();
   ports.sort_unstable();
   ports.dedup();
-  ports
+  Ok(ports)
 }
 
 /// Where sockets of a protocol listen on every address or the loopback: TCP's listeners, UDP's
 /// unconnected sockets. From sock_diag(7), those alone: /proc/net/tcp's 11 000 TIME_WAIT lines
 /// after 20 000 requests, read every second, kept 3% of a CPU busy for a minute.
 pub fn listening(proto: Proto) -> Vec<SocketAddr> {
-  sockets(proto).map(|x| x.0).collect()
+  let all = sockets(proto).unwrap_or_default();
+  all.into_iter().map(|x| x.0).filter(|x| forwarded(x.ip())).collect()
 }
 
-/// Those sockets' addresses and inodes.
-fn sockets(proto: Proto) -> impl Iterator<Item = (SocketAddr, u32)> {
-  [libc::AF_INET, libc::AF_INET6]
-    .into_iter()
-    .filter_map(move |x| listeners(x, proto).ok())
-    .flatten()
-    .filter(|x| forwarded(x.0.ip()))
+/// The addresses and inodes of the sockets of a protocol that listen, at any address.
+fn sockets(proto: Proto) -> io::Result<Vec<(SocketAddr, u32)>> {
+  let mut all = listeners(libc::AF_INET, proto)?;
+  all.extend(listeners(libc::AF_INET6, proto)?);
+  Ok(all)
 }
 
 /// The inodes of this process's sockets: /proc/self/fd links each to `socket:[inode]`.
@@ -610,8 +636,8 @@ fn own_sockets() -> HashSet<u32> {
     .collect()
 }
 
-/// Whether lodka forwards a port listened on at this address: every address or the loopback,
-/// those `agent::forward` dials.
+/// Whether a port listened on at this address is the Mac's localhost's: every address or the
+/// loopback, those `agent::forward` dials.
 pub fn forwarded(ip: IpAddr) -> bool {
   ip.is_unspecified() || ip == Ipv4Addr::LOCALHOST || ip == Ipv6Addr::LOCALHOST
 }
@@ -759,7 +785,7 @@ mod tests {
     let found = listening(Proto::Tcp);
     assert!(found.contains(&l.local_addr().unwrap()) && found.contains(&six.local_addr().unwrap()));
     assert!(!found.contains(&other.local_addr().unwrap()), "127.0.0.2 isn't forwarded");
-    assert!(!listening_ports(Proto::Tcp).contains(&port), "this process's own");
+    assert!(!listening_ports(Proto::Tcp).unwrap().contains(&port.into()), "this process's own");
   }
 
   #[test]
@@ -776,8 +802,8 @@ mod tests {
 
     assert!(!found.contains(&other.local_addr().unwrap()), "127.0.0.2 isn't forwarded");
     assert!(!found.iter().any(|x| x.port() == flow.local_addr().unwrap().port()), "connected");
-    assert!(!listening_ports(Proto::Udp).contains(&port), "this process's own");
-    assert!(!listening_ports(Proto::Tcp).contains(&port));
+    assert!(!listening_ports(Proto::Udp).unwrap().contains(&port.into()), "this process's own");
+    assert!(!listening_ports(Proto::Tcp).unwrap().contains(&port.into()));
 
     // A flow's socket: readable once the port answers.
     let ep = Epoll::new().unwrap();
