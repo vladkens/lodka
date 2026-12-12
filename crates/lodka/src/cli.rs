@@ -126,22 +126,29 @@ fn point_docker(sock: &Path) {
     return;
   }
 
-  match context::make_current() {
-    Ok(()) => ui::ok(format!("Docker context set to {}", ui::bold(context::NAME))),
+  let cli = match context::make_current() {
+    Ok(()) => {
+      ui::ok(format!("Docker context set to {}", ui::bold(context::NAME)));
+      true
+    }
     Err(e) if e.kind() == io::ErrorKind::NotFound => {
       ui::warn("no Docker CLI to talk to the VM: brew install docker");
-      return;
+      false
     }
-    Err(e) => ui::warn(e),
-  }
+    Err(e) => {
+      ui::warn(e);
+      true
+    }
+  };
 
-  match docker_config::fix(&context::docker_dir()) {
-    Ok(said) => {
+  match cli.then(|| docker_config::fix(&context::docker_dir())) {
+    Some(Ok(said)) => {
       let path = context::docker_dir().join("config.json");
       said.changed.into_iter().for_each(|x| ui::ok(format!("{}: {x}", path.display())));
       said.missing.into_iter().for_each(ui::warn);
     }
-    Err(e) => ui::warn(format!("{e}; lodka left it as it is")),
+    Some(Err(e)) => ui::warn(format!("{e}; lodka left it as it is")),
+    None => {}
   }
 
   if let Some(x) = context::overridden(sock) {

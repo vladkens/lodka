@@ -4,7 +4,9 @@
 //! Homebrew's `compose` and `buildx`, which the CLI finds only when the file names their folder.
 //! Each change goes in the place of the text it changes, the rest of the file as it was.
 
-use std::os::unix::fs::PermissionsExt;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
@@ -73,9 +75,11 @@ struct Mac<'a> {
 
 /// config.json's text with lodka's fixes, and what to tell the person.
 fn plan(text: &str, mac: &Mac) -> Result<(String, Said), String> {
+  let file = text;
   let text = if text.trim().is_empty() { "{}" } else { text };
   let members = json::members(text)?;
-  let get = |key: &str| members.iter().find(|x| x.0 == key).map(|x| json::value(x.1));
+  // The last of a key, as the Docker CLI's Go decoder takes it.
+  let get = |key: &str| members.iter().rev().find(|x| x.0 == key).map(|x| json::value(x.1));
   let mut said = Said::default();
   let mut edits = Vec::new();
 
@@ -157,6 +161,10 @@ fn plan(text: &str, mac: &Mac) -> Result<(String, Said), String> {
     ));
   }
 
+  if edits.is_empty() {
+    return Ok((file.to_string(), said));
+  }
+
   // From the end, so each edit's place stays where it was found.
   let mut out = text.to_string();
   edits.sort_by_key(|x| std::cmp::Reverse(x.0));
@@ -229,14 +237,17 @@ fn executable(path: &Path) -> bool {
 }
 
 /// Writes config.json through a rename beside the file it is, past a link to it, with its mode.
+/// The new file is the owner's only until it has that mode: logins may be in it.
 fn write(path: &Path, text: &str) -> io::Result<()> {
   let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
   let mode = fs::metadata(&path).map(|x| x.permissions().mode() & 0o7777).unwrap_or(0o600);
   let dir = path.parent().ok_or_else(|| bad("config.json in no folder"))?;
   fs::create_dir_all(dir)?;
   let tmp = dir.join(".config.json.lodka");
-  fs::write(&tmp, text)?;
-  fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+  let _ = fs::remove_file(&tmp);
+  let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+  file.write_all(text.as_bytes())?;
+  file.set_permissions(fs::Permissions::from_mode(mode))?;
   fs::rename(&tmp, &path)
 }
 
@@ -311,7 +322,17 @@ mod tests {
       let new = plan_on(text, &[], &BOTH).0;
       assert!(new.contains(&format!("{{\n\t\"cliPluginsExtraDirs\": [\n\t\t\"{BREW}\"\n\t]\n}}")));
       json::members(&new).unwrap();
+      // With nothing to add, it stays as it was, an empty file too.
+      assert_eq!(plan_on(text, &[], &THERE), (text.to_string(), Said::default()));
     }
+  }
+
+  #[test]
+  fn changes_the_last_of_a_key_as_docker_reads_it() {
+    let text = r#"{"credsStore": "gone", "credsStore": "desktop"}"#;
+    let (new, said) = plan_on(text, &["osxkeychain"], &THERE);
+    assert_eq!(new, r#"{"credsStore": "gone", "credsStore": "osxkeychain"}"#);
+    assert!(said.missing.is_empty());
   }
 
   #[test]
