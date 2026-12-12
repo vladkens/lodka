@@ -59,13 +59,14 @@ struct Found {
 
 /// The certificates in `dir`: a `.crt` file at its top is a root CA, as Colima takes it; a
 /// folder's files are its registry's, as dockerd's certs.d has them. Other files are no one's.
+/// An entry that can't be looked at, such as a link to nothing, is left out.
 fn certs(dir: &Path) -> io::Result<Found> {
   let mut found = Found::default();
   for (path, name) in listed(dir)? {
-    let meta = fs::metadata(&path)?;
+    let Some(meta) = found.meta(&path) else { continue };
     if meta.is_dir() {
       for (path, file) in listed(&path)? {
-        if fs::metadata(&path)?.is_file() {
+        if found.meta(&path).is_some_and(|x| x.is_file()) {
           found.read(&path, format!("certs.d/{name}/{file}"))?;
         }
       }
@@ -100,6 +101,13 @@ fn listed(dir: &Path) -> io::Result<Vec<(PathBuf, String)>> {
 }
 
 impl Found {
+  /// What `path` is, following links; None, and why it is left out, when that can't be had.
+  fn meta(&mut self, path: &Path) -> Option<fs::Metadata> {
+    fs::metadata(path)
+      .map_err(|e| self.notes.push(format!("{}: {e}, left out", path.display())))
+      .ok()
+  }
+
   /// Adds a file as `name` when it is text and a name `pack` takes; a root CA only when it is a
   /// PEM certificate, as `update-ca-certificates` takes one.
   fn read(&mut self, path: &Path, name: String) -> io::Result<()> {
@@ -400,6 +408,8 @@ mod tests {
     ] {
       fs::write(dir.join(path), text).unwrap();
     }
+    std::os::unix::fs::symlink(dir.join("gone.crt"), dir.join("link.crt")).unwrap();
+    std::os::unix::fs::symlink(reg.join("gone"), reg.join("link.cert")).unwrap();
 
     let Found { files, notes } = certs(&dir).unwrap();
     let names: Vec<&str> = files.iter().map(|x| x.0.as_str()).collect();
@@ -408,9 +418,11 @@ mod tests {
       ["ca/corp.crt", "certs.d/myreg.local:5000/ca.crt", "certs.d/myreg.local:5000/client.key"]
     );
     assert_eq!(files[0].1, pem);
-    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_eq!(notes.len(), 4, "{notes:?}");
     assert!(notes[0].ends_with("der.crt: not PEM text, left out"), "{notes:?}");
-    assert!(notes[1].ends_with("plain.crt: not a PEM certificate, left out"), "{notes:?}");
+    assert!(notes[1].ends_with("link.crt: No such file or directory (os error 2), left out"));
+    assert!(notes[2].ends_with("link.cert: No such file or directory (os error 2), left out"));
+    assert!(notes[3].ends_with("plain.crt: not a PEM certificate, left out"), "{notes:?}");
     assert_eq!(certs(&dir.join("none")).unwrap(), Found::default());
     fs::remove_dir_all(&dir).unwrap();
   }
