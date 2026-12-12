@@ -1,8 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! The wire between lodka on the Mac and lodka-guest in its VM: vsock ports, control lines, a UDP
-//! port's datagrams, how long a power off takes, and what the kernel command line tells the
-//! guest: the shared folders, the Mac's time zone and the path of its Docker socket, which both
-//! sides walk alike.
+//! port's datagrams, how long a power off takes, what the kernel command line tells the guest:
+//! the shared folders, the Mac's time zone and the path of its Docker socket, which both sides
+//! walk alike; and the files lodka gives the guest at boot: dockerd's daemon.json and
+//! certificates.
 
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -19,6 +20,9 @@ pub const DOCKER_PORT: u32 = 1025;
 pub const FORWARD_PORT: u32 = 1026;
 /// The longest first line of a connection to FORWARD_PORT.
 pub const FORWARD_LINE_MAX: usize = "127.0.0.1:65535/udp".len();
+/// The guest dials this once at boot, before dockerd starts, for the files lodka gives it
+/// (`pack`); lodka sends them and closes.
+pub const FILES_PORT: u32 = 1027;
 
 /// How long the guest gives dockerd to stop the containers as it powers off: systemd's default
 /// stop timeout, which Docker's unit keeps. dockerd stops them all at once, each within its own
@@ -66,7 +70,8 @@ pub fn parse_forward(line: &str) -> Option<(Proto, SocketAddr)> {
 }
 
 /// One line on the control channel. Host to guest: `Time`, `Key`, `Poweroff`, `Bound`, `Sleep`;
-/// guest to host: `Hello`, `Addr`, `Docker`, `Ports`, `Bind`, `Idle`, `Busy`, `Sleep`, `Awake`.
+/// guest to host: `Hello`, `Addr`, `Refused`, `Docker`, `Ports`, `Bind`, `Idle`, `Busy`,
+/// `Sleep`, `Awake`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ctl {
   /// The Mac's clock, as seconds and nanoseconds since the epoch.
@@ -82,6 +87,9 @@ pub enum Ctl {
   },
   /// The guest's IPv4 address on the shared network, once DHCP gave it one.
   Addr(String),
+  /// dockerd refused the user's daemon.json, in its words, and runs with lodka's defaults; told
+  /// before `Docker`.
+  Refused(String),
   /// dockerd answers on its socket.
   Docker,
   /// The ports the guest listens on for every address or the loopback, sorted: TCP's listeners,
@@ -137,6 +145,7 @@ impl Ctl {
       "poweroff" => Ctl::Poweroff,
       "hello" => Ctl::Hello { version: arg.to_string() },
       "addr" if !arg.is_empty() => Ctl::Addr(arg.to_string()),
+      "refused" if !arg.is_empty() => Ctl::Refused(arg.to_string()),
       "docker" => Ctl::Docker,
       "idle" => Ctl::Idle,
       "busy" => Ctl::Busy,
@@ -157,6 +166,8 @@ impl std::fmt::Display for Ctl {
       Ctl::Poweroff => write!(f, "poweroff"),
       Ctl::Hello { version } => write!(f, "hello {version}"),
       Ctl::Addr(addr) => write!(f, "addr {addr}"),
+      // One line, whatever dockerd says.
+      Ctl::Refused(why) => write!(f, "refused {}", why.replace('\n', " ")),
       Ctl::Docker => write!(f, "docker"),
       Ctl::Ports(proto, ports) => {
         let ports: Vec<_> = ports.iter().map(|x| x.to_string()).collect();
@@ -346,6 +357,60 @@ fn unhex(s: &str) -> Option<String> {
   String::from_utf8(bytes.collect::<Option<Vec<u8>>>()?).ok()
 }
 
+// MARK: Files
+
+/// The files lodka gives the guest at boot, as `NAME LENGTH\n` then the text, each: `daemon.json`,
+/// `ca/NAME` a root CA the VM trusts, `certs.d/REGISTRY/NAME` a registry's certificate or key for
+/// dockerd. Text only, which an environment variable can hold too.
+pub fn pack(files: &[(String, String)]) -> String {
+  files.iter().map(|(name, text)| format!("{name} {}\n{text}", text.len())).collect()
+}
+
+/// The files `pack` packed; None if the text isn't that, or a name isn't one of a file's.
+pub fn unpack(mut s: &str) -> Option<Vec<(String, String)>> {
+  let mut out = Vec::new();
+  while !s.is_empty() {
+    let (head, rest) = s.split_once('\n')?;
+    let (name, len) = head.rsplit_once(' ')?;
+    let len: usize = len.parse().ok()?;
+    let text = rest.get(..len)?;
+    if !is_file_name(name) {
+      return None;
+    }
+
+    out.push((name.to_string(), text.to_string()));
+    s = &rest[len..];
+  }
+
+  Some(out)
+}
+
+/// Whether a file `pack` takes may have this name: `daemon.json`, `ca/X` or `certs.d/X/Y`, each
+/// part a name of a file in a folder.
+pub fn is_file_name(name: &str) -> bool {
+  let part = |x: &str| !matches!(x, "" | "." | "..") && !x.contains(['\0', '\n']);
+  match name.split('/').collect::<Vec<_>>()[..] {
+    ["daemon.json"] => true,
+    ["ca", x] => part(x),
+    ["certs.d", registry, x] => part(registry) && part(x),
+    _ => false,
+  }
+}
+
+/// What lodka sets in daemon.json unless the user's sets one of the keys after it: dockerd logs
+/// only warnings and errors to the VM's console.
+const DOCKERD_DEFAULTS: &[(&str, &[&str])] = &[(r#""log-level": "warn""#, &["log-level", "debug"])];
+
+/// dockerd's daemon.json: lodka's defaults, then the members of the user's, each its key and
+/// its text, `"key": value`, as written. dockerd refuses a key set both by a flag and in the
+/// file, so lodka's settings are here, not flags.
+pub fn daemon_json(user: &[(String, String)]) -> String {
+  let set = |keys: &[&str]| user.iter().any(|x| keys.contains(&x.0.as_str()));
+  let defaults = DOCKERD_DEFAULTS.iter().filter(|x| !set(x.1)).map(|x| x.0.to_string());
+  let members: Vec<String> = defaults.chain(user.iter().map(|x| x.1.clone())).collect();
+  format!("{{\n  {}\n}}\n", members.join(",\n  "))
+}
+
 /// The tag of the virtio-fs device with Rosetta's folder, which runs x86-64 programs; the kernel
 /// command line has `ROSETTA_ARG` when the VM has it.
 pub const ROSETTA_TAG: &str = "rosetta";
@@ -440,6 +505,81 @@ mod tests {
   }
 
   #[test]
+  fn ports_differ() {
+    let ports = [CONTROL_PORT, DOCKER_PORT, FORWARD_PORT, FILES_PORT];
+    for (i, x) in ports.iter().enumerate() {
+      assert!(!ports[i + 1..].contains(x), "{x}");
+    }
+  }
+
+  #[test]
+  fn files_round_trip() {
+    let files: Vec<(String, String)> = [
+      ("daemon.json", "{\n  \"log-level\": \"debug\"\n}\n"),
+      ("ca/corp root.crt", "-----BEGIN CERTIFICATE-----\nЖ\n"),
+      ("certs.d/myreg.local:5000/ca.crt", ""),
+      ("certs.d/myreg.local:5000/client.key", "key 12\n"),
+    ]
+    .into_iter()
+    .map(|(name, text)| (name.to_string(), text.to_string()))
+    .collect();
+    assert_eq!(unpack(&pack(&files)), Some(files));
+    assert_eq!(unpack(""), Some(vec![]));
+
+    for x in [
+      "daemon.json 5\nab",
+      "daemon.json\n",
+      "daemon.json x\n",
+      "ca/x 1\nЖ",
+      "ca/../x 1\na",
+      "etc/passwd 1\na",
+      "ca 1\na",
+    ] {
+      assert_eq!(unpack(x), None, "{x}");
+    }
+  }
+
+  #[test]
+  fn file_names() {
+    for x in ["daemon.json", "ca/a.crt", "ca/.. x", "certs.d/myreg:5000/ca.crt", "certs.d/a b/c"] {
+      assert!(is_file_name(x), "{x}");
+    }
+
+    for x in [
+      "",
+      "daemon.json/x",
+      "/daemon.json",
+      "ca",
+      "ca/",
+      "ca/..",
+      "ca/a/b",
+      "certs.d/x",
+      "certs.d/../ca.crt",
+      "certs.d/./ca.crt",
+      "certs.d/x/",
+      "certs.d/x/a\nb",
+      "certs.d/x/y/z",
+      "other/x",
+    ] {
+      assert!(!is_file_name(x), "{x:?}");
+    }
+  }
+
+  #[test]
+  fn daemon_json_has_lodkas_defaults_unless_set() {
+    let member = |key: &str, text: &str| (key.to_string(), text.to_string());
+    assert_eq!(daemon_json(&[]), "{\n  \"log-level\": \"warn\"\n}\n");
+    let user = [member("insecure-registries", "\"insecure-registries\": [\n    \"a:5000\"\n  ]")];
+    let want =
+      "{\n  \"log-level\": \"warn\",\n  \"insecure-registries\": [\n    \"a:5000\"\n  ]\n}\n";
+    assert_eq!(daemon_json(&user), want);
+    for key in ["log-level", "debug"] {
+      let user = [member(key, &format!("\"{key}\": true"))];
+      assert_eq!(daemon_json(&user), format!("{{\n  \"{key}\": true\n}}\n"));
+    }
+  }
+
+  #[test]
   fn ctl_lines_round_trip() {
     let cases = [
       Ctl::Time { secs: 1_700_000_000, nanos: 5 },
@@ -447,6 +587,7 @@ mod tests {
       Ctl::Poweroff,
       Ctl::Hello { version: "0.1.0".into() },
       Ctl::Addr("192.168.64.2".into()),
+      Ctl::Refused("invalid JSON: invalid character '}'".into()),
       Ctl::Docker,
       Ctl::Ports(Proto::Tcp, vec![80, 443, 8080]),
       Ctl::Ports(Proto::Tcp, vec![]),
@@ -495,6 +636,8 @@ mod tests {
       "ports/udp 53/udp",
       "idle/udp",
       "time/udp 1.2",
+      "refused",
+      "refused/udp x",
     ] {
       assert_eq!(Ctl::parse(x), None, "{x}");
     }

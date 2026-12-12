@@ -70,7 +70,7 @@ fn write(dir: &Path, meta: &str) -> io::Result<()> {
 }
 
 /// The Docker CLI's config folder: $DOCKER_CONFIG, else ~/.docker.
-fn docker_dir() -> PathBuf {
+pub fn docker_dir() -> PathBuf {
   match env::var_os("DOCKER_CONFIG") {
     Some(x) if !x.is_empty() => PathBuf::from(x),
     _ => PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".docker"),

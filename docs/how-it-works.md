@@ -21,7 +21,7 @@
   gets a flow, a socket of its own to the port, which ends after 90 s with no datagram, as
   docker-proxy's do. Replies leave from the port on the Mac.
 - In the guest, `lodka-guest` is PID 1: it mounts the file systems, starts DHCP, sshd and dockerd
-  (once DHCP gave DNS, as Docker's systemd unit waits for the network) and keeps them running, and tells lodka the guest's address and listening ports. At boot it
+  (once DHCP gave DNS, as Docker's systemd unit waits for the network) and keeps them running, and tells lodka the guest's address and listening ports. Before dockerd, it takes from lodka, over vsock, the files `lodka start` read: daemon.json into `/etc/docker`, the root CAs into a tmpfs over `/usr/local/share/ca-certificates` and by `update-ca-certificates` into the system's bundle, registries' certificates into `/etc/docker/certs.d`; the same at each wake. dockerd checks the user's daemon.json first (`--validate`); one it refuses gives way to lodka's defaults, and the guest tells lodka why. dockerd's flags are only its socket and its userland proxy, lodka's other settings (`log-level`) in daemon.json: dockerd refuses a key set both ways. At boot it
   takes the Mac's time zone, and puts a link to dockerd's socket at the path of the Mac's, which
   containers mount (Testcontainers). As the VM stops, dockerd gets up to 90 s, as systemd gives
   it, to stop the containers within their stop timeouts; a second `lodka stop` waits for the
@@ -36,7 +36,9 @@
   those run at oom_score_adj -500, as Docker's packages set it; udhcpc and sshd's listener at
   -1000; PID 1 it never kills.
 
-Files, by the XDG Base Directory spec: settings in `~/.config/lodka/lodka.conf`, the disk and SSH
+Files, by the XDG Base Directory spec: settings in `~/.config/lodka/lodka.conf`, dockerd's in
+`daemon.json` next to it (root CAs and registries' certificates are the Docker CLI's, in
+`~/.docker/certs.d`), the disk and SSH
 key in `~/.local/share/lodka`, logs (`lodka.log`, `console.log`) and the Docker socket in
 `~/.local/state/lodka`. lodka.conf holds only what the user chose: lines written by hand, and
 the sizes given to `lodka start`, which `lodka delete` drops; the rest are lodka's defaults, so a

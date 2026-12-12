@@ -17,7 +17,7 @@ use std::{fs, thread};
 
 use lodka_proto::{CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_LINE_MAX, FORWARD_PORT, Proto};
 
-use crate::{idle, log, shutdown, sys, udp};
+use crate::{files, idle, log, shutdown, sys, udp};
 
 pub const DOCKER_SOCK: &str = "/run/docker.sock";
 const AUTHORIZED_KEYS: &str = "/run/lodka/authorized_keys";
@@ -43,12 +43,15 @@ struct Link {
   /// The `bind` lines waiting for lodka's answer: an id, the port, where the answer goes.
   asked: Vec<(u64, (Proto, u16), Answer)>,
   idle: Option<bool>,
+  /// lodka knows why dockerd refused daemon.json.
+  refused: bool,
 }
 
 impl Link {
   const fn new(out: Option<UnixStream>) -> Link {
     let (addr, ports, idle) = (None, [None, None], None);
-    Link { out, addr, docker: false, ports, asked: Vec::new(), idle }
+    let (docker, refused) = (false, false);
+    Link { out, addr, docker, ports, asked: Vec::new(), idle, refused }
   }
 
   /// Sends a line to lodka; false when it isn't connected.
@@ -185,6 +188,14 @@ fn tell() {
     && link.send(&Ctl::Addr(x.clone()))
   {
     link.addr = addr;
+  }
+
+  // Before `docker`: lodka says why once Docker is up.
+  if !link.refused
+    && let Some(why) = files::refused()
+    && link.send(&Ctl::Refused(why))
+  {
+    link.refused = true;
   }
 
   if up && link.send(&Ctl::Docker) {

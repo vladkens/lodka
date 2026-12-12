@@ -97,6 +97,24 @@ own mode, and the folders on the way to it list only it and are read-only. lodka
 holds to this, not the guest: root in the VM sees nothing hidden and changes nothing read-only.
 `lodka status` lists what is shared.
 
+## ⚙️ Docker's settings and certificates
+
+dockerd's settings go in `~/.config/lodka/daemon.json`, in the format of Linux's `/etc/docker/daemon.json`: Docker Desktop's Docker Engine settings, Colima's `docker:` key and OrbStack's `docker.json` work as they are. Root CAs, such as a corporate proxy's, are PEM `.crt` files in `~/.docker/certs.d`, and a registry's own certificates a folder of its name there, as Docker Desktop and Colima read them. Both reach the VM at each `lodka start`:
+
+```sh
+mkdir -p ~/.config/lodka ~/.docker/certs.d
+echo '{"registry-mirrors": ["https://mirror.gcr.io"], "insecure-registries": ["myreg.local:5000"]}' \
+  > ~/.config/lodka/daemon.json
+# a root CA from the Mac's keychain
+security find-certificate -c "Zscaler Root CA" -p /Library/Keychains/System.keychain \
+  > ~/.docker/certs.d/zscaler.crt
+# a registry's own CA; client.cert and client.key for its client certificate
+mkdir -p ~/.docker/certs.d/myreg.local:5000 && cp ca.crt ~/.docker/certs.d/myreg.local:5000/
+lodka stop && lodka start
+```
+
+The VM trusts the root CAs: dockerd's pulls and pushes, `docker build`'s `FROM` and `ADD`, `lodka ssh`. A container trusts its image's own, as on Linux, unless given the VM's: `docker run -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro`. A daemon.json that isn't JSON fails `lodka start` with its line; one dockerd refuses (a value of the wrong type, `hosts`, which is lodka's) leaves Docker running with lodka's defaults, and `lodka start` and `lodka status` say why.
+
 ## ⚖️ Compared to Docker Desktop, OrbStack and Colima
 
 [Docker Desktop](https://www.docker.com/products/docker-desktop/) and

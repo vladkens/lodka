@@ -7,6 +7,7 @@ mod args;
 mod cli;
 mod context;
 mod dirs;
+mod dockerd;
 mod ports;
 mod share;
 mod ui;
