@@ -399,7 +399,10 @@ fn datagrams(l: &UdpSocket, addr: SocketAddr, dial: &Dial, stop: &AtomicBool) {
 /// to its client, from the port, as the client expects.
 fn open(l: &UdpSocket, addr: SocketAddr, dial: &Dial) -> io::Result<Stream> {
   let x = dial(Proto::Udp, addr)?;
-  x.set_write_timeout(Some(RECHECK))?;
+  // Neither way blocks: a send to a guest that takes a little at a time would wait, holding the
+  // port, for as long as it goes on (macOS restarts a send's timeout at each bit taken, and
+  // ignores MSG_DONTWAIT on a Unix socket).
+  x.set_nonblocking(true)?;
   let (from, l) = (x.try_clone()?, l.try_clone()?);
   let run = move || replies(from, &l);
   let replies = thread::Builder::new().name(format!("udp-{}", addr.port())).spawn(run)?;
@@ -407,8 +410,8 @@ fn open(l: &UdpSocket, addr: SocketAddr, dial: &Dial) -> io::Result<Stream> {
 }
 
 /// Writes a datagram's frame on the stream whole, or none of it when the guest takes nothing for
-/// RECHECK: that datagram is dropped, as UDP may, and the listener can see `stop`. One cut short
-/// fails only once `stop` is set.
+/// RECHECK: that datagram is dropped, as UDP may. One cut short waits for the guest until `stop`
+/// is set.
 fn send(x: &UnixStream, frame: &[u8], stop: &AtomicBool) -> io::Result<()> {
   let mut sent = 0;
   while sent < frame.len() {
@@ -416,25 +419,40 @@ fn send(x: &UnixStream, frame: &[u8], stop: &AtomicBool) -> io::Result<()> {
       Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
       Ok(n) => sent += n,
       Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-      Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-        if sent == 0 {
-          return Ok(());
-        }
-
-        if stop.load(Ordering::Acquire) {
-          return Err(e);
-        }
-      }
-      Err(e) => return Err(e),
+      Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e),
+      Err(e) if stop.load(Ordering::Acquire) => return Err(e),
+      Err(_) if !ready(x, libc::POLLOUT) && sent == 0 => return Ok(()),
+      Err(_) => {}
     }
   }
 
   Ok(())
 }
 
+/// Whether the stream can be read (POLLIN) or written (POLLOUT) within RECHECK.
+fn ready(x: &UnixStream, events: libc::c_short) -> bool {
+  let mut p = libc::pollfd { fd: x.as_raw_fd(), events, revents: 0 };
+  // SAFETY: poll reads and writes the one pollfd it is given.
+  unsafe { libc::poll(&mut p, 1, RECHECK.as_millis() as libc::c_int) > 0 }
+}
+
+/// A non-blocking stream that waits up to RECHECK for something to read.
+struct Waiting<'a>(&'a UnixStream);
+
+impl Read for Waiting<'_> {
+  fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    let mut x = self.0;
+    let r = x.read(buf);
+    if r.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock) {
+      ready(x, libc::POLLIN);
+    }
+
+    r
+  }
+}
+
 fn replies(from: UnixStream, l: &UdpSocket) {
-  let _ = from.set_read_timeout(Some(RECHECK));
-  let mut from = BufReader::with_capacity(256 << 10, from);
+  let mut from = BufReader::with_capacity(256 << 10, Waiting(&from));
   let mut buf = vec![0u8; DATAGRAM_MAX];
   // A send to a client gone fails unseen: an unconnected socket gets no ICMP errors.
   while let Ok(Some((n, to))) = lodka_proto::read_datagram(&mut from, &mut buf) {
@@ -746,25 +764,38 @@ mod tests {
   #[test]
   fn closes_a_udp_port_the_guest_doesnt_read() {
     let _lock = crate::tests::binding();
-    // A guest that takes the stream and never reads it: the Mac's datagrams fill it.
-    let held = Arc::new(Mutex::new(Vec::new()));
-    let h = held.clone();
-    let mut ports = Ports::new(Arc::new(move |_, _| {
-      let (a, b) = UnixStream::pair()?;
-      h.lock().unwrap().push(b);
-      Ok(a)
-    }));
-    let port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    assert_eq!(ports.bind(Proto::Udp, port), Ok(()));
-    let c = UdpSocket::bind("127.0.0.1:0").unwrap();
-    for _ in 0..1000 {
-      let _ = c.send_to(&[0; 1000], ("127.0.0.1", port));
-    }
+    // A guest that never reads its stream, and one that takes 1 KiB at a time: the Mac's
+    // datagrams fill it, and the port closes at once all the same.
+    for slow in [false, true] {
+      let (held, dials) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+      let (h, d) = (held.clone(), dials.clone());
+      let mut ports = Ports::new(Arc::new(move |_, _| {
+        d.fetch_add(1, Ordering::Relaxed);
+        let (a, b) = UnixStream::pair()?;
+        if !slow {
+          h.lock().unwrap().push(b);
+          return Ok(a);
+        }
 
-    thread::sleep(Duration::from_millis(100));
-    ports.update(Proto::Udp, &[]);
-    assert!(UdpSocket::bind(("127.0.0.1", port)).is_ok(), "the port free");
-    assert_eq!(held.lock().unwrap().len(), 1);
+        thread::spawn(move || {
+          while (&b).read(&mut [0; 1024]).is_ok_and(|n| n > 0) {
+            thread::sleep(Duration::from_millis(200));
+          }
+        });
+        Ok(a)
+      }));
+      let port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+      assert_eq!(ports.bind(Proto::Udp, port), Ok(()));
+      let c = udp_bind("127.0.0.1:0".parse().unwrap()).unwrap();
+      for _ in 0..20 {
+        c.send_to(&[0; 60_000], ("127.0.0.1", port)).unwrap();
+      }
+
+      thread::sleep(Duration::from_millis(300));
+      ports.update(Proto::Udp, &[]);
+      assert!(UdpSocket::bind(("127.0.0.1", port)).is_ok(), "slow {slow}: the port free");
+      assert_eq!(dials.load(Ordering::Relaxed), 1, "slow {slow}: the stream kept");
+    }
   }
 
   #[test]
