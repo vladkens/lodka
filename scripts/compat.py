@@ -523,18 +523,35 @@ def p3(t: Lab):
     return max(waits) < 0.1, detail
 
 
+def udp_ask(host: str, port: int) -> str:
+    """A datagram's reply and the port it came from, `nothing` when none comes."""
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM) as s:
+        s.settimeout(0.5)
+        s.sendto(b"hello", (host, port))
+        try:
+            data, frm = s.recvfrom(100)
+        except OSError:
+            return "nothing"
+
+        return f"{data.decode()!r} from :{frm[1]}"
+
+
 @case("P4", "UDP published ports", "feature")
 def p4(t: Lab):
-    code = "import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
-    code += "s.bind(('0.0.0.0', 9999)); print(s.recv(100).decode(), flush=True)"
+    """A datagram to the Mac's 127.0.0.1 and ::1 reaches the container; its reply comes back from
+    the published port."""
+    code = "import socket\ns=socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+    code += "s.bind(('0.0.0.0', 9999))\nwhile True:\n  b, a = s.recvfrom(100)\n"
+    code += "  s.sendto(b'echo ' + b, a)\n"
     t.d("run", "-d", "--name", "lc-p4", "-p", "19999:9999/udp", PY, "python", "-c", code)
-    time.sleep(3)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.sendto(b"hello", ("127.0.0.1", 19999))
+    got = {}
+    for host in ("127.0.0.1", "::1"):
+        until(lambda h=host: udp_ask(h, 19999) != "nothing", 10)
+        got[host] = udp_ask(host, 19999)
 
-    time.sleep(1)
-    got = t.d("logs", "lc-p4").stdout.strip()
-    return "hello" in got, f"a datagram to 127.0.0.1:19999 → the container got {got or 'nothing'!r}"
+    ok = all(x == "'echo hello' from :19999" for x in got.values())
+    return ok, ", ".join(f"{k}:19999 → {v}" for k, v in got.items())
 
 
 @case("P5", "Published ports on the Mac's LAN address", "design")

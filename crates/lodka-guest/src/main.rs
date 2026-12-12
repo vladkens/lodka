@@ -10,6 +10,7 @@ mod idle;
 mod proxy;
 mod sys;
 mod trim;
+mod udp;
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
