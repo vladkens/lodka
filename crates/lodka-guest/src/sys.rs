@@ -600,29 +600,30 @@ pub fn reset(s: TcpStream) {
 /// The ports of a protocol listened on, but for this process's own sockets, sorted: those on
 /// every address or the loopback, which `agent::forward` reaches there, by their number alone;
 /// the others by their address too.
-pub fn listening_ports(proto: Proto) -> Vec<Port> {
+pub fn listening_ports(proto: Proto) -> io::Result<Vec<Port>> {
   let own = own_sockets();
   let at = |x: SocketAddr| Port { ip: (!forwarded(x.ip())).then_some(x.ip()), num: x.port() };
+  let all = sockets(proto)?;
   let mut ports: Vec<Port> =
-    sockets(proto).filter(|x| !own.contains(&x.1)).map(|x| at(x.0)).collect();
+    all.into_iter().filter(|x| !own.contains(&x.1)).map(|x| at(x.0)).collect();
   ports.sort_unstable();
   ports.dedup();
-  ports
+  Ok(ports)
 }
 
 /// Where sockets of a protocol listen on every address or the loopback: TCP's listeners, UDP's
 /// unconnected sockets. From sock_diag(7), those alone: /proc/net/tcp's 11 000 TIME_WAIT lines
 /// after 20 000 requests, read every second, kept 3% of a CPU busy for a minute.
 pub fn listening(proto: Proto) -> Vec<SocketAddr> {
-  sockets(proto).map(|x| x.0).filter(|x| forwarded(x.ip())).collect()
+  let all = sockets(proto).unwrap_or_default();
+  all.into_iter().map(|x| x.0).filter(|x| forwarded(x.ip())).collect()
 }
 
 /// The addresses and inodes of the sockets of a protocol that listen, at any address.
-fn sockets(proto: Proto) -> impl Iterator<Item = (SocketAddr, u32)> {
-  [libc::AF_INET, libc::AF_INET6]
-    .into_iter()
-    .filter_map(move |x| listeners(x, proto).ok())
-    .flatten()
+fn sockets(proto: Proto) -> io::Result<Vec<(SocketAddr, u32)>> {
+  let mut all = listeners(libc::AF_INET, proto)?;
+  all.extend(listeners(libc::AF_INET6, proto)?);
+  Ok(all)
 }
 
 /// The inodes of this process's sockets: /proc/self/fd links each to `socket:[inode]`.
@@ -784,7 +785,7 @@ mod tests {
     let found = listening(Proto::Tcp);
     assert!(found.contains(&l.local_addr().unwrap()) && found.contains(&six.local_addr().unwrap()));
     assert!(!found.contains(&other.local_addr().unwrap()), "127.0.0.2 isn't forwarded");
-    assert!(!listening_ports(Proto::Tcp).contains(&port.into()), "this process's own");
+    assert!(!listening_ports(Proto::Tcp).unwrap().contains(&port.into()), "this process's own");
   }
 
   #[test]
@@ -801,8 +802,8 @@ mod tests {
 
     assert!(!found.contains(&other.local_addr().unwrap()), "127.0.0.2 isn't forwarded");
     assert!(!found.iter().any(|x| x.port() == flow.local_addr().unwrap().port()), "connected");
-    assert!(!listening_ports(Proto::Udp).contains(&port.into()), "this process's own");
-    assert!(!listening_ports(Proto::Tcp).contains(&port.into()));
+    assert!(!listening_ports(Proto::Udp).unwrap().contains(&port.into()), "this process's own");
+    assert!(!listening_ports(Proto::Tcp).unwrap().contains(&port.into()));
 
     // A flow's socket: readable once the port answers.
     let ep = Epoll::new().unwrap();

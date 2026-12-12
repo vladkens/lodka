@@ -236,7 +236,7 @@ fn tell() {
   // Under the lock `bind` sends with: dockerd listens on a port before it starts its proxy, so
   // a `ports` line after the proxy's `bind` lists the port, and lodka keeps it open.
   for proto in [Proto::Tcp, Proto::Udp] {
-    let ports = published(proto);
+    let Some(ports) = published(proto) else { continue };
     let told = link.ports[proto as usize].as_ref();
     let stale = told.is_none_or(|(x, at)| *x != ports || at.elapsed() >= PORTS_AGAIN);
     if stale && link.send(&Ctl::Ports(proto, ports.clone())) {
@@ -250,11 +250,12 @@ fn tell() {
 }
 
 /// The ports lodka listens on: those on every address or the loopback, but the guest's own, and
-/// those published on the Mac's addresses. Their containers are forgotten as their sockets go,
-/// under TARGETS' lock: a proxy tells one after dockerd binds its port, so the next scan sees it.
-fn published(proto: Proto) -> Vec<Port> {
+/// those published on the Mac's addresses; None when the scan fails. Their containers are
+/// forgotten as their sockets go, under TARGETS' lock: a proxy tells one after dockerd binds its
+/// port, so the next scan sees it.
+fn published(proto: Proto) -> Option<Vec<Port>> {
   let mut targets = TARGETS.lock().unwrap();
-  let ports = sys::listening_ports(proto);
+  let ports = sys::listening_ports(proto).ok()?;
   let at = |x: SocketAddr| Port { ip: Some(x.ip()), num: x.port() };
   targets.retain(|x| x.0.0 != proto || ports.contains(&at(x.0.1)));
   let known = |ip, num| targets.iter().any(|x| x.0 == (proto, SocketAddr::new(ip, num)));
@@ -262,7 +263,7 @@ fn published(proto: Proto) -> Vec<Port> {
     Some(ip) => known(ip, x.num),
     None => !OWN_PORTS.contains(&(proto, x.num)),
   };
-  ports.into_iter().filter(wanted).collect()
+  Some(ports.into_iter().filter(wanted).collect())
 }
 
 fn docker_up() -> bool {
@@ -599,7 +600,7 @@ mod tests {
     );
     served.join().unwrap().unwrap();
     assert_eq!(TARGETS.lock().unwrap().len(), 1);
-    assert!(!published(Proto::Udp).iter().any(|x| x.ip.is_some()));
+    assert!(!published(Proto::Udp).unwrap().iter().any(|x| x.ip.is_some()));
     assert!(TARGETS.lock().unwrap().is_empty());
   }
 }
