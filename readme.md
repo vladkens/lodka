@@ -15,7 +15,7 @@ a small Linux VM; lodka is a free, open one, up in about a second from the termi
 shared folders and light when idle: an alternative to Docker Desktop, OrbStack and Colima.
 
 ```sh
-brew install vladkens/tap/lodka docker
+brew install vladkens/tap/lodka docker docker-compose docker-buildx docker-credential-helper
 lodka start                   # Docker is up in about a second
 docker run --rm hello-world   # then the docker commands you know
 ```
@@ -39,7 +39,9 @@ Requires a Mac with Apple silicon on macOS 26 or later.
 ## 📥 Installation
 
 ```sh
-brew install vladkens/tap/lodka docker   # docker: the Docker CLI, if you have none yet
+brew install vladkens/tap/lodka
+# the Docker CLI, if you have none yet: compose, buildx, and logins kept in the Keychain
+brew install docker docker-compose docker-buildx docker-credential-helper
 ```
 
 Or from the sources:
@@ -69,6 +71,8 @@ lodka delete                       # the disk with all images, containers and vo
 
 `lodka help` lists the commands. `lodka start` makes `lodka` Docker's current context, so
 `docker` in every shell talks to the VM.
+
+`lodka start` also fixes what Docker Desktop or a Homebrew install leaves in `~/.docker/config.json`, and says what it changed: Docker Desktop's credentials helper, gone with it, becomes the Keychain's (`osxkeychain`, from `docker-credential-helper`), where Docker Desktop kept your logins, and Homebrew's `docker compose` and `docker buildx` get their folder in `cliPluginsExtraDirs`. What it can't fix, it names with the `brew install` that does.
 
 A tool that reads no Docker context and looks for `/var/run/docker.sock` (an IDE, dive, AWS SAM) finds lodka by `export DOCKER_HOST=unix://$HOME/.local/state/lodka/docker.sock` in the shell's profile, or by that path in its own Docker settings; `lodka status` shows it as `socket`.
 
