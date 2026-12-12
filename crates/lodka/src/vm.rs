@@ -207,18 +207,7 @@ pub fn serve() -> io::Result<()> {
     }),
   );
 
-  // Sent from a thread of its own: the vsock device's waits for no one.
-  let f = files.clone();
-  listeners.insert(
-    FILES_PORT,
-    Box::new(move || {
-      let (mut a, b) = vsock::pair()?;
-      let f = f.clone();
-      thread::Builder::new().name("files".into()).spawn(move || a.write_all(f.as_bytes()))?;
-      Ok(b)
-    }),
-  );
-
+  listeners.insert(FILES_PORT, give_once(files.clone()));
   let vsock = Vsock::new(listeners)?;
   let conn = vsock.connector();
   // In this order the guest names them: hvc0, then /dev/vda (root) and /dev/vdb (data).
@@ -339,6 +328,19 @@ fn woken(fd: RawFd) -> io::Result<bool> {
       }
     }
   }
+}
+
+/// The guest's files to the first connection, PID 1's as it boots; refused to any after, as
+/// no process the guest runs later may read registries' keys past their 0600. Sent from a thread
+/// of its own: the vsock device's waits for no one.
+fn give_once(files: Arc<str>) -> Listener {
+  let mut files = Some(files);
+  Box::new(move || {
+    let f = files.take().ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionRefused))?;
+    let (mut a, b) = vsock::pair()?;
+    thread::Builder::new().name("files".into()).spawn(move || a.write_all(f.as_bytes()))?;
+    Ok(b)
+  })
 }
 
 /// A shared folder's rules, and Docker's socket when it is in the folder, for the guest to put a
@@ -944,6 +946,7 @@ fn step(asked: bool, ask: impl FnOnce() -> bool) -> Step {
 
 #[cfg(test)]
 mod tests {
+  use std::io::Read;
   use std::net::{TcpListener, TcpStream, UdpSocket};
 
   use lodka_vmm::fs::Class;
@@ -1003,6 +1006,15 @@ mod tests {
     gate.awake();
     let st = gate.lock();
     assert!(st.open() && st.idle.is_none());
+  }
+
+  #[test]
+  fn the_files_go_once() {
+    let mut give = give_once("daemon.json 2\n{}".into());
+    let mut got = String::new();
+    give().unwrap().read_to_string(&mut got).unwrap();
+    assert_eq!(got, "daemon.json 2\n{}");
+    assert!(give().is_err(), "a second connection");
   }
 
   #[test]
