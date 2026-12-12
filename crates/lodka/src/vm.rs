@@ -78,14 +78,21 @@ pub fn serve() -> io::Result<()> {
   };
 
   let s = Settings::parse(&conf)?;
-  // The guest's files as `lodka start` read them; a reboot's VM reads them again.
+  // The guest's files as `lodka start` read them; a reboot's VM reads them again, or keeps those
+  // it ran with: a file half edited, say, doesn't end the VM.
   let files: Arc<str> = match env::var(dirs::FILES_VAR) {
     Ok(x) => x.into(),
-    Err(_) => {
-      let (files, notes) = dockerd::load()?;
-      notes.iter().for_each(|x| eprintln!("lodka: {x}"));
-      files.into()
-    }
+    Err(_) => match (dockerd::load(), env::var(dirs::OLD_FILES_VAR)) {
+      (Ok((files, notes)), _) => {
+        notes.iter().for_each(|x| eprintln!("lodka: {x}"));
+        files.into()
+      }
+      (Err(e), Ok(old)) => {
+        eprintln!("lodka: {e}; the VM keeps the files it ran with");
+        old.into()
+      }
+      (Err(e), Err(_)) => return Err(e),
+    },
   };
 
   let guest = dirs::guest_dir()?;
@@ -254,7 +261,7 @@ pub fn serve() -> io::Result<()> {
     Stop::Poweroff => eprintln!("lodka: powered off"),
     Stop::Reboot => {
       eprintln!("lodka: rebooting");
-      return Err(kept.exec(Next::Reboot));
+      return Err(kept.exec(Next::Reboot(&files)));
     }
     Stop::Error(e) => {
       dirs::clear_state(false);
@@ -421,8 +428,9 @@ struct Kept {
 /// What the next `lodka _vm` in the process does.
 #[derive(Debug, PartialEq)]
 enum Next<'a> {
-  /// Boots the VM again, with lodka.conf as it is now.
-  Reboot,
+  /// Boots the VM again, with lodka.conf and the guest's files as they are now; these, the files
+  /// it ran with, when those can't be read.
+  Reboot(&'a str),
   /// Sleeps, then wakes with this lodka.conf's text and these files for the guest: those the VM
   /// ran with.
   Sleep(&'a str, &'a str),
@@ -479,13 +487,18 @@ impl Kept {
     let fds: Vec<String> = fds.iter().map(|x| x.to_string()).collect();
     c.arg("_vm").env(KEPT_VAR, fds.join(","));
     match next {
-      Next::Reboot => {
-        c.env_remove(dirs::SETTINGS_VAR).env_remove(dirs::FILES_VAR).env_remove(ASLEEP_VAR)
-      }
-      Next::Sleep(conf, files) => {
-        c.env(ASLEEP_VAR, "1").env(dirs::SETTINGS_VAR, conf).env(dirs::FILES_VAR, files)
-      }
-      Next::Wake => c.env_remove(ASLEEP_VAR),
+      // One copy of the files at a time: the environment has to stay under 1 MiB (dockerd.rs).
+      Next::Reboot(files) => c
+        .env_remove(dirs::SETTINGS_VAR)
+        .env_remove(dirs::FILES_VAR)
+        .env_remove(ASLEEP_VAR)
+        .env(dirs::OLD_FILES_VAR, files),
+      Next::Sleep(conf, files) => c
+        .env(ASLEEP_VAR, "1")
+        .env(dirs::SETTINGS_VAR, conf)
+        .env(dirs::FILES_VAR, files)
+        .env_remove(dirs::OLD_FILES_VAR),
+      Next::Wake => c.env_remove(ASLEEP_VAR).env_remove(dirs::OLD_FILES_VAR),
     };
 
     let e = c.exec();

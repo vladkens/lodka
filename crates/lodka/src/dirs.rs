@@ -205,6 +205,8 @@ pub fn guest_dir() -> io::Result<PathBuf> {
 pub const SETTINGS_VAR: &str = "LODKA_SETTINGS";
 /// How `lodka start` gives the VM the files for the guest it read (dockerd.rs), packed.
 pub const FILES_VAR: &str = "LODKA_FILES";
+/// The files a VM ran with, packed, which it keeps through a reboot when it can't read them again.
+pub const OLD_FILES_VAR: &str = "LODKA_OLD_FILES";
 /// The sizes lodka.conf can have, which `lodka start` sets and `lodka delete` drops.
 pub const SIZES: [&str; 3] = ["cpus", "memory", "disk"];
 /// The comments of a lodka.conf saved by lodka 0.1 and 0.2, which wrote every setting, defaults
