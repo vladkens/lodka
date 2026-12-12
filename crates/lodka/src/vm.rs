@@ -10,6 +10,7 @@
 //! again at the socket's next connection.
 
 use std::collections::HashMap;
+use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
@@ -530,6 +531,10 @@ fn disk(s: &Settings, kept: Option<File>) -> io::Result<(File, bool)> {
     return Err(bad(format!("{}: deleted as the VM started", path.display())));
   }
 
+  if let Err(e) = keep_from_backups(&f) {
+    eprintln!("lodka: {}: not kept from Time Machine: {e}", path.display());
+  }
+
   let (have, want, blank) = (meta.len(), s.disk as u64 * GIB, meta.blocks() == 0);
   if have < want {
     f.set_len(want)?;
@@ -542,6 +547,37 @@ fn disk(s: &Settings, kept: Option<File>) -> io::Result<(File, bool)> {
   }
 
   Ok((f, blank))
+}
+
+/// Time Machine's sticky exclusion as `tmutil addexclusion` writes it: a binary plist of the
+/// string `com.apple.backupd`.
+const NO_BACKUP: (&CStr, &[u8]) = (
+  c"com.apple.metadata:com_apple_backup_excludeItem",
+  b"bplist00\x5f\x10\x11com.apple.backupd\x08\0\0\0\0\0\0\x01\x01\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x1c",
+);
+/// lodka has kept the disk out of backups once.
+const NO_BACKUP_SET: (&CStr, &[u8]) = (c"dev.lodka.no-backup", b"1");
+
+/// Keeps the disk out of Time Machine, as Docker Desktop and OrbStack keep theirs: it changes
+/// all the time, and what pulls and builds made comes back with them. Once per disk, and marked:
+/// `tmutil removeexclusion` on it keeps it in backups for good.
+fn keep_from_backups(f: &File) -> io::Result<()> {
+  let fd = f.as_raw_fd();
+  // SAFETY: asks an open file for an attribute's size, into no buffer.
+  if unsafe { libc::fgetxattr(fd, NO_BACKUP_SET.0.as_ptr(), std::ptr::null_mut(), 0, 0, 0) } >= 0 {
+    return Ok(());
+  }
+
+  for (name, value) in [NO_BACKUP, NO_BACKUP_SET] {
+    // SAFETY: sets an attribute of an open file from a buffer of `value.len()` bytes.
+    let rc =
+      unsafe { libc::fsetxattr(fd, name.as_ptr(), value.as_ptr().cast(), value.len(), 0, 0) };
+    if rc != 0 {
+      return Err(io::Error::last_os_error());
+    }
+  }
+
+  Ok(())
 }
 
 /// lodka's SSH key into the guest, made on first use; returns the public half.
@@ -1010,6 +1046,40 @@ mod tests {
 
   use super::*;
   use crate::share::{Device, Folder};
+
+  fn xattr(path: &Path, name: &CStr) -> Option<Vec<u8>> {
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    let mut buf = vec![0u8; 256];
+    // SAFETY: reads an attribute into a buffer of `buf.len()` bytes.
+    let n = unsafe {
+      libc::getxattr(path.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0)
+    };
+    (n >= 0).then(|| buf[..n as usize].to_vec())
+  }
+
+  /// The disk is kept from Time Machine as `tmutil addexclusion` keeps a file, once: taken back
+  /// into backups, it stays there.
+  #[test]
+  fn the_disk_is_kept_from_backups_once() {
+    let _lock = crate::tests::spawning();
+    let dir = std::env::temp_dir().join(format!("lodka-backup-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let (ours, theirs) = (dir.join("ours"), dir.join("theirs"));
+    let f = File::create(&ours).unwrap();
+    File::create(&theirs).unwrap();
+    keep_from_backups(&f).unwrap();
+    let st = Command::new("tmutil").arg("addexclusion").arg(&theirs).status().unwrap();
+    assert!(st.success());
+    let excluded = xattr(&theirs, NO_BACKUP.0).unwrap();
+    assert_eq!(xattr(&ours, NO_BACKUP.0).unwrap(), excluded);
+
+    // What `tmutil removeexclusion` does, which takes a second.
+    // SAFETY: removes an attribute of a file this test owns.
+    assert_eq!(unsafe { libc::fremovexattr(f.as_raw_fd(), NO_BACKUP.0.as_ptr(), 0) }, 0);
+    keep_from_backups(&f).unwrap();
+    assert_eq!(xattr(&ours, NO_BACKUP.0), None);
+    fs::remove_dir_all(&dir).unwrap();
+  }
 
   #[test]
   fn the_socket_keeps_off_a_shared_folder() {
