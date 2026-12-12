@@ -2,7 +2,8 @@
 //! The process that runs the VM (`lodka _vm`, started by `lodka start`): makes the disk, the SSH
 //! key and the network on first use, boots the guest, serves Docker's socket and the control
 //! channel, forwards the guest's ports to the Mac's localhost, and powers the guest off cleanly
-//! on SIGTERM. Tells the guest at boot the Mac's time zone and where its Docker socket is.
+//! on SIGTERM. Tells the guest at boot the Mac's time zone and where its Docker socket is, and
+//! gives it dockerd's settings and certificates.
 //! Puts the VM to sleep once the guest idles a while: the guest powers off, and this process
 //! runs again as a sleeper that holds the VM's lock, disk and Docker socket, and runs the VM
 //! again at the socket's next connection.
@@ -23,7 +24,8 @@ use std::time::{Duration, Instant};
 use std::{env, thread};
 
 use lodka_proto::{
-  CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_PORT, POWEROFF_WAIT, Proto, ROSETTA_ARG, ROSETTA_TAG,
+  CONTROL_PORT, Ctl, DOCKER_PORT, FILES_PORT, FORWARD_PORT, POWEROFF_WAIT, Proto, ROSETTA_ARG,
+  ROSETTA_TAG,
 };
 use lodka_vmm::balloon::Balloon;
 use lodka_vmm::blk::Blk;
@@ -36,7 +38,7 @@ use lodka_vmm::vsock::{self, Connector, Listener, Vsock};
 
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir};
 use crate::ports::{ACCEPT_AGAIN, Dial, Ports};
-use crate::{bad, share};
+use crate::{bad, dockerd, share};
 
 /// How often the guest's clock is set from the Mac's; it stands still while the Mac sleeps.
 const TIME_EVERY: Duration = Duration::from_secs(30);
@@ -76,6 +78,22 @@ pub fn serve() -> io::Result<()> {
   };
 
   let s = Settings::parse(&conf)?;
+  // The guest's files as `lodka start` read them; a reboot's VM reads them again, or keeps those
+  // it ran with: a file half edited, say, doesn't end the VM.
+  let files: Arc<str> = match env::var(dirs::FILES_VAR) {
+    Ok(x) => x.into(),
+    Err(_) => match (dockerd::load(), env::var(dirs::OLD_FILES_VAR)) {
+      (Ok((files, notes)), _) => {
+        notes.iter().for_each(|x| eprintln!("lodka: {x}"));
+        files.into()
+      }
+      (Err(e), Ok(old)) => {
+        eprintln!("lodka: {e}; the VM keeps the files it ran with");
+        old.into()
+      }
+      (Err(e), Err(_)) => return Err(e),
+    },
+  };
 
   let guest = dirs::guest_dir()?;
   let (disk, blank) = disk(&s, kept.disk.take())?;
@@ -196,6 +214,7 @@ pub fn serve() -> io::Result<()> {
     }),
   );
 
+  listeners.insert(FILES_PORT, give_once(files.clone()));
   let vsock = Vsock::new(listeners)?;
   let conn = vsock.connector();
   // In this order the guest names them: hvc0, then /dev/vda (root) and /dev/vdb (data).
@@ -237,12 +256,12 @@ pub fn serve() -> io::Result<()> {
   match stop {
     Stop::Poweroff if ctl.gate.sleeps() => {
       eprintln!("lodka: asleep");
-      return Err(kept.exec(Next::Sleep(&conf)));
+      return Err(kept.exec(Next::Sleep(&conf, &files)));
     }
     Stop::Poweroff => eprintln!("lodka: powered off"),
     Stop::Reboot => {
       eprintln!("lodka: rebooting");
-      return Err(kept.exec(Next::Reboot));
+      return Err(kept.exec(Next::Reboot(&files)));
     }
     Stop::Error(e) => {
       dirs::clear_state(false);
@@ -316,6 +335,19 @@ fn woken(fd: RawFd) -> io::Result<bool> {
       }
     }
   }
+}
+
+/// The guest's files to the first connection, PID 1's as it boots; refused to any after, as
+/// no process the guest runs later may read registries' keys past their 0600. Sent from a thread
+/// of its own: the vsock device's waits for no one.
+fn give_once(files: Arc<str>) -> Listener {
+  let mut files = Some(files);
+  Box::new(move || {
+    let f = files.take().ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionRefused))?;
+    let (mut a, b) = vsock::pair()?;
+    thread::Builder::new().name("files".into()).spawn(move || a.write_all(f.as_bytes()))?;
+    Ok(b)
+  })
 }
 
 /// A shared folder's rules, and Docker's socket when it is in the folder, for the guest to put a
@@ -396,10 +428,12 @@ struct Kept {
 /// What the next `lodka _vm` in the process does.
 #[derive(Debug, PartialEq)]
 enum Next<'a> {
-  /// Boots the VM again, with lodka.conf as it is now.
-  Reboot,
-  /// Sleeps, then wakes with this lodka.conf's text: the one the VM ran with.
-  Sleep(&'a str),
+  /// Boots the VM again, with lodka.conf and the guest's files as they are now; these, the files
+  /// it ran with, when those can't be read.
+  Reboot(&'a str),
+  /// Sleeps, then wakes with this lodka.conf's text and these files for the guest: those the VM
+  /// ran with.
+  Sleep(&'a str, &'a str),
   /// Boots the VM again, with the settings it slept with.
   Wake,
 }
@@ -453,9 +487,18 @@ impl Kept {
     let fds: Vec<String> = fds.iter().map(|x| x.to_string()).collect();
     c.arg("_vm").env(KEPT_VAR, fds.join(","));
     match next {
-      Next::Reboot => c.env_remove(dirs::SETTINGS_VAR).env_remove(ASLEEP_VAR),
-      Next::Sleep(conf) => c.env(ASLEEP_VAR, "1").env(dirs::SETTINGS_VAR, conf),
-      Next::Wake => c.env_remove(ASLEEP_VAR),
+      // One copy of the files at a time: the environment has to stay under 1 MiB (dockerd.rs).
+      Next::Reboot(files) => c
+        .env_remove(dirs::SETTINGS_VAR)
+        .env_remove(dirs::FILES_VAR)
+        .env_remove(ASLEEP_VAR)
+        .env(dirs::OLD_FILES_VAR, files),
+      Next::Sleep(conf, files) => c
+        .env(ASLEEP_VAR, "1")
+        .env(dirs::SETTINGS_VAR, conf)
+        .env(dirs::FILES_VAR, files)
+        .env_remove(dirs::OLD_FILES_VAR),
+      Next::Wake => c.env_remove(ASLEEP_VAR).env_remove(dirs::OLD_FILES_VAR),
     };
 
     let e = c.exec();
@@ -785,6 +828,7 @@ impl Control {
           eprintln!("lodka: guest address {ip}");
           fs::write(dirs::ip_file(), &ip)?;
         }
+        Some(Ctl::Refused(why)) => refused(&why)?,
         Some(Ctl::Docker) => self.docker_up(secs())?,
         Some(Ctl::Idle) => self.gate.idle(true),
         Some(Ctl::Busy) => self.gate.idle(false),
@@ -817,6 +861,13 @@ impl Control {
     let error = self.ports.lock().unwrap().as_mut().and_then(|p| p.bind(proto, port).err());
     self.send(&Ctl::Bound { proto, port, error });
   }
+}
+
+/// dockerd refused the daemon.json it got and runs with lodka's defaults: `lodka start` and
+/// `lodka status` say why. Before dockerd answers, so before `lodka start` sees it.
+fn refused(why: &str) -> io::Result<()> {
+  eprintln!("lodka: dockerd refused daemon.json, runs without it: {why}");
+  fs::write(dirs::refused_file(), format!("{why}\n"))
 }
 
 // MARK: Signals
@@ -908,6 +959,7 @@ fn step(asked: bool, ask: impl FnOnce() -> bool) -> Step {
 
 #[cfg(test)]
 mod tests {
+  use std::io::Read;
   use std::net::{TcpListener, TcpStream, UdpSocket};
 
   use lodka_vmm::fs::Class;
@@ -967,6 +1019,15 @@ mod tests {
     gate.awake();
     let st = gate.lock();
     assert!(st.open() && st.idle.is_none());
+  }
+
+  #[test]
+  fn the_files_go_once() {
+    let mut give = give_once("daemon.json 2\n{}".into());
+    let mut got = String::new();
+    give().unwrap().read_to_string(&mut got).unwrap();
+    assert_eq!(got, "daemon.json 2\n{}");
+    assert!(give().is_err(), "a second connection");
   }
 
   #[test]

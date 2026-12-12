@@ -18,7 +18,7 @@ use lodka_vmm::fs::Class;
 
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir, running};
 use crate::share::{Device, Folder};
-use crate::{bad, context, share, ui};
+use crate::{bad, context, dockerd, share, ui};
 
 const START_WAIT: Duration = Duration::from_secs(120);
 /// How often `start` asks whether Docker answers. Once dockerd's socket is there, a ping waits
@@ -55,19 +55,22 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
       ui::warn(format!("Docker did not answer as the VM woke; see {}", dirs::log_file().display()));
     }
 
+    refused();
     point_docker(&dirs::docker_sock());
     return Ok(());
   }
 
   dirs::guest_dir()?;
   share::devices(&s.shares, &share::home()?)?;
+  let (files, notes) = dockerd::load()?;
   mkdir(&dirs::state_dir())?;
   println!("⛵ Starting {}: {}", ui::bold("lodka"), s.sizes());
+  notes.into_iter().for_each(ui::warn);
 
   let exe = signed()?;
   let log = File::create(dirs::log_file())?;
   let mut child = Command::new(exe);
-  child.arg("_vm").env(dirs::SETTINGS_VAR, conf);
+  child.arg("_vm").env(dirs::SETTINGS_VAR, conf).env(dirs::FILES_VAR, files);
   child.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
   // SAFETY: setsid is async-signal-safe; the VM leaves the terminal's session, so closing the
   // terminal doesn't stop it.
@@ -91,6 +94,7 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
 
     if docker_ping(PING_WAIT) {
       ui::ok(format!("Running in {:.1}s", t0.elapsed().as_secs_f32()));
+      refused();
       point_docker(&dirs::docker_sock());
       return Ok(());
     }
@@ -100,6 +104,14 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
 
   let log = dirs::log_file();
   Err(bad(format!("Docker did not answer in {}s; see {}", START_WAIT.as_secs(), log.display())))
+}
+
+/// Says why dockerd refused daemon.json, if it did: it runs with lodka's defaults then.
+fn refused() {
+  if let Ok(why) = fs::read_to_string(dirs::refused_file()) {
+    let path = dockerd::daemon_file();
+    ui::warn(format!("dockerd refused {}, Docker runs without it: {}", path.display(), why.trim()));
+  }
 }
 
 /// Makes lodka Docker's current context and says what in this shell still sends Docker elsewhere.
@@ -232,7 +244,14 @@ pub fn status() -> io::Result<()> {
 
   let sock = dirs::docker_sock();
   let state = fs::read_to_string(dirs::state_file()).unwrap_or_default();
+  let refused = fs::read_to_string(dirs::refused_file()).ok();
   match state.trim() {
+    dirs::UP if let Some(why) = refused => {
+      field(
+        "docker",
+        &ui::yellow(format!("up without daemon.json, which dockerd refused: {}", why.trim())),
+      );
+    }
     dirs::UP => field("docker", &ui::green("up")),
     dirs::ASLEEP => field("docker", "asleep, wakes on its next use"),
     _ => field("docker", &ui::yellow("not up yet")),

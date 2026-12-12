@@ -1,11 +1,13 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! PID 1 of lodka's VM: mounts the file systems (a read-only erofs root, the data disk at
-//! /var/lib), sets the Mac's time zone, starts the network, sshd and dockerd and keeps them
-//! running, reaps orphans, and talks to lodka on the Mac over vsock. Trims its page cache when
-//! idle, and powers the VM off when lodka asks, or asks it to sleep and nothing runs (idle.rs).
-//! Run by dockerd, it is its userland proxy for a published port (proxy.rs).
+//! /var/lib), sets the Mac's time zone, puts dockerd's settings and the CAs from the Mac in place
+//! (files.rs), starts the network, sshd and dockerd and keeps them running, reaps orphans, and
+//! talks to lodka on the Mac over vsock. Trims its page cache when idle, and powers the VM off when
+//! lodka asks, or asks it to sleep and nothing runs (idle.rs). Run by dockerd, it is its userland
+//! proxy for a published port (proxy.rs).
 
 mod agent;
+mod files;
 mod idle;
 mod proxy;
 mod sys;
@@ -85,8 +87,11 @@ fn main() {
     // dockerd after DHCP, as Docker's systemd unit after network-online.target: a pull right
     // after `lodka start` looks its registry up with resolv.conf, and the containers dockerd
     // starts at once get a copy of it.
-    if name == "dockerd" && !wait_dns(DNS_WAIT) {
-      log!("no DNS from DHCP in {}s, dockerd starts without it", DNS_WAIT.as_secs());
+    if name == "dockerd" {
+      files::check(cmd);
+      if !wait_dns(DNS_WAIT) {
+        log!("no DNS from DHCP in {}s, dockerd starts without it", DNS_WAIT.as_secs());
+      }
     }
 
     start(name, cmd, files, oom);
@@ -158,6 +163,7 @@ fn boot() -> io::Result<()> {
   docker_link();
   seal(&tops);
   rosetta();
+  files::receive();
   host_key()?;
   run("ip", &["link", "set", "lo", "up"])?;
   run("ip", &["link", "set", "eth0", "up"])?;
@@ -510,11 +516,11 @@ const SERVICES: &[(&str, &[&str], Option<u64>, i32)] = &[
   // sshd lowers itself to -1000 and gives its sessions back their 0.
   ("sshd", &["/usr/sbin/sshd", "-D", "-e"], None, 0),
   // As Docker's systemd unit, and so its containerd, shims and proxies; containers get 0 from
-  // dockerd. lodka-guest is its userland proxy: the Mac listens on a port before its container
-  // starts.
+  // dockerd. Its socket lodka's, as the unit's `-H fd://`; lodka-guest its userland proxy: the
+  // Mac listens on a port before its container starts. The rest is in daemon.json (files.rs).
   (
     "dockerd",
-    &["dockerd", "--log-level", "warn", "--userland-proxy-path", SELF],
+    &["dockerd", "-H", "unix:///run/docker.sock", "--userland-proxy-path", SELF],
     Some(1 << 20),
     -500,
   ),
@@ -616,6 +622,10 @@ fn reap() -> ! {
     drop(list);
     if STOPPING.load(Ordering::Acquire) {
       continue;
+    }
+
+    if name == "dockerd" {
+      files::exited(agent::docker_answered());
     }
 
     log!("{name} exited ({status:#x}), starting it again");

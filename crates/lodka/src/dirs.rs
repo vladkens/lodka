@@ -119,7 +119,8 @@ pub fn console_file() -> PathBuf {
 /// socket. Called with the VM's lock held; the pid file stays, as the lock is on the file, not
 /// on its name.
 pub fn clear_state(keep_sock: bool) {
-  let files = [ip_file(), state_file(), shares_file(), folders_file(), rosetta_file()];
+  let files =
+    [ip_file(), state_file(), shares_file(), folders_file(), rosetta_file(), refused_file()];
   for x in files.into_iter().chain((!keep_sock).then(docker_sock)) {
     let _ = fs::remove_file(x);
   }
@@ -157,6 +158,12 @@ pub fn rosetta_file() -> PathBuf {
 
 /// What `lodka status` says of Rosetta when the Mac has none: x86-64 images don't run then.
 pub const NO_ROSETTA: &str = "not installed: softwareupdate --install-rosetta";
+
+/// Why dockerd refused the daemon.json the running VM has, as `lodka start` and `lodka status`
+/// say it: dockerd runs with lodka's defaults then.
+pub fn refused_file() -> PathBuf {
+  state_dir().join("refused")
+}
 
 /// The guest's address, written once its DHCP lease is known.
 pub fn ip_file() -> PathBuf {
@@ -196,6 +203,10 @@ pub fn guest_dir() -> io::Result<PathBuf> {
 
 /// How `lodka start` gives the VM lodka.conf's text, which the VM saves once it holds the lock.
 pub const SETTINGS_VAR: &str = "LODKA_SETTINGS";
+/// How `lodka start` gives the VM the files for the guest it read (dockerd.rs), packed.
+pub const FILES_VAR: &str = "LODKA_FILES";
+/// The files a VM ran with, packed, which it keeps through a reboot when it can't read them again.
+pub const OLD_FILES_VAR: &str = "LODKA_OLD_FILES";
 /// The sizes lodka.conf can have, which `lodka start` sets and `lodka delete` drops.
 pub const SIZES: [&str; 3] = ["cpus", "memory", "disk"];
 /// The comments of a lodka.conf saved by lodka 0.1 and 0.2, which wrote every setting, defaults

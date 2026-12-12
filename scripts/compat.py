@@ -818,24 +818,43 @@ def d4(t: Lab):
 
 @case("R1", "A proxy's root CA that survives a stop", "feature", "restart")
 def r1(t: Lab):
-    t.guest(f"mkdir -p {CA_DIR} && echo test > {CA_DIR}/lc.crt")
-    t.restart()
-    kept = t.guest(f"test -e {CA_DIR}/lc.crt").returncode == 0
-    detail = f"a CA put in the guest's {CA_DIR}, after lodka stop and start: "
-    return kept, detail + ("kept" if kept else "gone; lodka.conf has no setting for one")
+    """A root CA in the Docker CLI's certs.d on the Mac, as Colima takes it, in the guest's bundle."""
+    certs = t.root / "docker" / "certs.d"
+    certs.mkdir(parents=True, exist_ok=True)
+    crt, key = certs / "lc.crt", t.root / "lc.key"
+    new = ["-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=lodka compat R1"]
+    r = run("openssl", "req", *new, "-keyout", str(key), "-out", str(crt))
+    if r.returncode != 0:
+        raise Broken(f"openssl: {trim(out(r))}")
+
+    line = crt.read_text().splitlines()[2]  # one of the certificate's own
+    try:
+        t.restart()
+        kept = t.guest(f"test -e {CA_DIR}/lc.crt").returncode == 0
+        bundle = t.guest(f"grep -qF '{line}' /etc/ssl/certs/ca-certificates.crt").returncode == 0
+    finally:
+        crt.unlink()
+        key.unlink()
+
+    detail = f"a CA in certs.d on the Mac, after lodka stop and start: in {CA_DIR} {kept}, "
+    return kept and bundle, detail + f"in the VM's bundle {bundle}"
 
 
 @case("R3", "dockerd settings that survive a stop", "feature", "restart")
 def r3(t: Lab):
-    json_ = '{"insecure-registries": ["myreg.local:5000"]}'
-    sh = f"mkdir -p /etc/docker && echo '{json_}' > /etc/docker/daemon.json"
-    t.guest(f"{sh} && kill -HUP $(pidof dockerd)")
-    time.sleep(2)
+    path = t.root / "config" / "lodka" / "daemon.json"
+    path.write_text('{"insecure-registries": ["myreg.local:5000"]}\n')
     fmt = "{{json .RegistryConfig.IndexConfigs}}"
-    before = "myreg.local" in t.d("info", "-f", fmt).stdout
-    t.restart()
-    after = "myreg.local" in t.d("info", "-f", fmt).stdout
-    return after, f"insecure-registries from daemon.json: before the stop {before}, after {after}"
+    try:
+        t.restart()
+        before = "myreg.local" in t.d("info", "-f", fmt).stdout
+        t.restart()
+        after = "myreg.local" in t.d("info", "-f", fmt).stdout
+    finally:
+        path.unlink()
+
+    detail = f"insecure-registries from lodka's daemon.json: after a start {before}, "
+    return before and after, detail + f"after another stop and start {after}"
 
 
 # MARK: Folders
