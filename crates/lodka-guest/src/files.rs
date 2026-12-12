@@ -55,8 +55,10 @@ pub fn receive() {
       None => (DAEMON_JSON.to_string(), 0o644),
       Some(("ca", x)) => {
         if !cas {
-          // Over the read-only root: what lodka gave, alone.
-          let opts = "mode=0755,size=1m";
+          // Over the read-only root: what lodka gave, alone. No size: lodka's cap on the files
+          // bounds the text, and each file takes a page, so a size small enough to mean
+          // anything would turn away many small ones.
+          let opts = "mode=0755";
           if let Err(e) = mount("tmpfs", CA_DIR, "tmpfs", NOSUID | NODEV, opts) {
             log!("{e}");
             continue;
