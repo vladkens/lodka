@@ -39,3 +39,39 @@ key in `~/.local/share/lodka`, logs (`lodka.log`, `console.log`) and the Docker 
 the sizes given to `lodka start`, which `lodka delete` drops; the rest are lodka's defaults, so a
 new lodka's reach everyone. One saved by lodka 0.1 or 0.2, which wrote the defaults too, loses
 `share = ~` alone and `rosetta = true` at the next start; its sizes stay.
+
+## The data disk
+
+Docker's data is an ext4 in the guest on `data.img`, a sparse file in `~/.local/share/lodka`. What
+ext4 frees becomes a hole in the file at once: ext4 discards it, and lodka punches the hole
+(`F_PUNCHHOLE`). ext4 sends those discards from a worker that gives up once an unmount starts, so
+as the VM stops the guest trims the disk, for up to a second, before unmounting it. The first
+trim since a boot takes all the free space, so it also gives back what a `--force` stop left.
+
+A flush from the guest is an `F_BARRIERFSYNC` on the Mac: the writes before it go to the SSD,
+which stores them before any write after it, though maybe not yet when it returns. ext4 sends two
+for each commit of its journal (before the commit block and after it, as virtio-blk has no FUA),
+so an `fsync` that grows a file waits for two, one that overwrites in place for one. What a write
+the guest flushed survives, by what a flush is on the Mac (Apple's fsync(2) and fcntl(2)):
+
+- lodka, the guest or a container crashing, `lodka stop --force`: all of it, with any of them. It
+  is in macOS's cache, which macOS writes out.
+- A power cut on a Mac with no battery, a forced power-off, a macOS panic or hang that resets the
+  Mac: with the barrier, the last seconds of writes may be lost, flushed ones too, but only from
+  the end. ext4 replays its journal to a whole file system; a database opens at an earlier commit.
+- The same with a plain `fsync`, Virtualization.framework's `.fsync`, which Kiri, Lima (Colima's
+  `vz`) and Apple's containerization use: the same seconds lost, in any order. The SSD may keep a
+  later write and lose an earlier one ("This is not a theoretical edge case", fsync(2)), which
+  ext4's journal can't replay past: its tail may move past a transaction whose blocks never
+  reached their places, which leaves a broken file system, and a database may keep data pages
+  whose log is lost. Pulling the power of an M1 Mac mini loses some 5 s of data written with
+  `fsync` ([Hector Martin](https://news.ycombinator.com/item?id=30370913)).
+- With `F_FULLFSYNC`, Virtualization.framework's `.full`: all of it, though Apple calls even that
+  a best effort.
+
+On the M2, 8 KiB written and flushed on APFS takes 60 µs with `fsync`, 300 with `F_BARRIERFSYNC`
+and 4 100 with `F_FULLFSYNC`. In a container, 8 KiB written in place and fsynced takes 230 µs, 90
+with the guest's flush a plain `fsync` and 4 500 with `F_FULLFSYNC`; pgbench (8 clients, scale
+20, `synchronous_commit=on`) gives 8 600–9 600 TPS, 10 300–13 100 and 640. 8 KiB appended and
+fsynced: 630–790 µs, Kiri 273; pgbench in Kiri 15 000 TPS. Of a flush, 10–40 µs are lodka's,
+the rest is the Mac's.

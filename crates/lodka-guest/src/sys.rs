@@ -8,6 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn cstr(s: &str) -> CString {
   CString::new(s).unwrap_or_default()
@@ -243,6 +244,52 @@ pub fn grow_ext4(dir: &str, dev: &str) -> io::Result<()> {
   check(rc, &format!("grow {dir}"))
 }
 
+/// Discards the free space of the ext4 at `dir` (FITRIM, as fstrim does), with what its running
+/// transaction frees, a piece at a time until `wait` is spent. ext4 skips groups trimmed since the
+/// mount with nothing freed in since, so the first trim takes all the free space.
+pub fn trim(dir: &str, wait: Duration) -> io::Result<()> {
+  const FITRIM: u32 = 0xc018_5879; // _IOWR('X', 121, struct fstrim_range)
+  #[repr(C)]
+  struct Range {
+    start: u64,
+    len: u64,
+    minlen: u64,
+  }
+
+  let t0 = Instant::now();
+  let root = fs::File::open(dir)?;
+  // A folder's fsync commits ext4's running transaction; on a read-only one it does nothing.
+  root.sync_all()?;
+  // SAFETY: an all-zero statvfs is valid; fstatvfs fills it.
+  let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+  // SAFETY: an open file and one statvfs.
+  check(unsafe { libc::fstatvfs(root.as_raw_fd(), &mut st) }, "statvfs")?;
+  // The clock picks the first piece, so trims cut short reach all of a disk over the stops.
+  let first = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |x| x.subsec_nanos());
+  for start in pieces(st.f_blocks * st.f_frsize, first as u64) {
+    if t0.elapsed() >= wait {
+      return Err(io::Error::other(format!("trim {dir}: stopped after {wait:?}")));
+    }
+
+    let mut range = Range { start, len: TRIM_PIECE, minlen: 0 };
+    // SAFETY: FITRIM reads and writes one fstrim_range.
+    let rc = unsafe { libc::ioctl(root.as_raw_fd(), FITRIM as libc::Ioctl, &mut range) };
+    check(rc, &format!("trim {dir}"))?;
+  }
+
+  Ok(())
+}
+
+/// What one FITRIM takes: whole block groups, 128 MiB each with 4 KiB blocks.
+const TRIM_PIECE: u64 = 4 << 30;
+
+/// Where each piece of a file system of `size` bytes starts, all of them once, from the one `n`
+/// picks on.
+fn pieces(size: u64, n: u64) -> impl Iterator<Item = u64> {
+  let count = size.div_ceil(TRIM_PIECE).max(1);
+  (0..count).map(move |i| (n % count + i) % count * TRIM_PIECE)
+}
+
 // MARK: vsock
 
 /// The connections a vsock listener holds until `accept` takes them: lodka opens one for each
@@ -464,6 +511,16 @@ mod tests {
   use std::net::{TcpListener, TcpStream};
 
   use super::*;
+
+  #[test]
+  fn a_trim_takes_each_piece_once() {
+    let gib = 1u64 << 30;
+    let starts: Vec<u64> = pieces(10 * gib, 7).collect();
+    assert_eq!(starts, [4, 8, 0].map(|x| x * gib));
+    assert_eq!(pieces(64 * gib, 0).count(), 16);
+    assert_eq!(pieces(9 * gib, u64::MAX).collect::<Vec<_>>(), [0, 4, 8].map(|x| x * gib));
+    assert_eq!(pieces(0, 3).collect::<Vec<_>>(), [0]);
+  }
 
   #[test]
   fn listeners_alone() {
