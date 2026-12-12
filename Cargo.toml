@@ -4,7 +4,7 @@ members = ["crates/lodka", "crates/lodka-guest", "crates/lodka-proto", "crates/l
 default-members = ["crates/lodka", "crates/lodka-proto", "crates/lodka-vmm"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 authors = ["vladkens"]
 license = "MIT"

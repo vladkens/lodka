@@ -1,3 +1,25 @@
+## v0.4.0 – 2026-12-12
+
+### Features
+
+- Added the VM's sleep: after a minute with nothing running it takes a few MB on the Mac, and the next `docker` command, `lodka ssh` or `lodka start` wakes it in about a second; `sleep = 5m` or `sleep = off` in `lodka.conf` sets it, and `lodka status` shows it asleep (#43)
+
+### Fixes
+
+- Fixed space Docker freed just before `lodka stop` staying in the VM's disk image on the Mac (#45)
+- Fixed `su -`, `runuser -l` and programs run by another name, such as busybox's, in amd64 containers under Rosetta (#46)
+- Fixed `process_vm_readv` and `process_vm_writev` failing in containers, which py-spy and other profilers and debuggers use (#46)
+
+### Improvements
+
+- Improved `docker run`: a container starts about a quarter faster (#41)
+- Improved the idle VM's memory on the Mac: a quarter to two fifths less after a few minutes (#42)
+- Docker commands sent while the VM starts or wakes wait for Docker instead of failing (#43)
+
+**Full Changelog**: https://github.com/vladkens/lodka/compare/v0.3.0...v0.4.0
+
+---
+
 ## v0.3.0 – 2026-12-04
 
 ### Breaking Changes
