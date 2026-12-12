@@ -10,6 +10,8 @@
 //! lets a process that isn't root take such a port only on every address (since 10.14).
 //! With the Mac's firewall on, macOS then asks whether lodka may take connections from the
 //! network; the loopback works whatever the answer.
+//! The other way, a container's connection to the Mac's address (`host.docker.internal`) comes
+//! out of the guest over vsock and goes to the Mac's localhost (`reach`).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, Read, Write};
@@ -288,6 +290,39 @@ fn serve(rx: Receiver<TcpStream>, addr: SocketAddr, dial: &Dial) {
   }
 }
 
+/// A connection from the guest to the Mac's localhost: its first line names the port, which
+/// lodka connects to on 127.0.0.1, else on ::1 (Node's `localhost`), and answers a line, empty
+/// once it did, else why not; then joins the two.
+pub fn reach(mut x: UnixStream) -> io::Result<()> {
+  let mut line = Vec::new();
+  let mut b = [0u8; 1];
+  // A byte at a time: what follows the line is the connection's own data.
+  loop {
+    x.read_exact(&mut b)?;
+    if b[0] == b'\n' {
+      break;
+    }
+
+    if line.len() == "65535".len() {
+      return Err(io::Error::other("the port line is too long"));
+    }
+
+    line.push(b[0]);
+  }
+
+  let port: u16 = std::str::from_utf8(&line)
+    .ok()
+    .and_then(|x| x.parse().ok())
+    .ok_or_else(|| io::Error::other(format!("bad port {line:?}")))?;
+  match TcpStream::connect(&LOCAL.map(|ip| SocketAddr::new(ip, port))[..]) {
+    Ok(tcp) => {
+      x.write_all(b"\n")?;
+      relay(tcp, x)
+    }
+    Err(e) => writeln!(x, "{e}"),
+  }
+}
+
 /// Copies between the two connections both ways until both are done.
 fn relay(a: TcpStream, b: UnixStream) -> io::Result<()> {
   let _ = a.set_nodelay(true);
@@ -494,6 +529,45 @@ mod tests {
 
     ports.update(Proto::Tcp, &[]);
     assert!(TcpListener::bind(("127.0.0.1", free)).is_ok());
+  }
+
+  #[test]
+  fn reaches_the_macs_localhost() {
+    let _lock = crate::tests::binding();
+    // A server on 127.0.0.1, then one on ::1 alone, as Node's `localhost`: each echoes.
+    let four = TcpListener::bind("127.0.0.1:0").unwrap();
+    let six = TcpListener::bind("[::1]:0").unwrap();
+    for l in [four, six] {
+      let port = l.local_addr().unwrap().port();
+      thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut buf = [0u8; 4];
+        s.read_exact(&mut buf).unwrap();
+        s.write_all(&buf).unwrap();
+      });
+
+      let (guest, mac) = UnixStream::pair().unwrap();
+      thread::spawn(move || reach(mac));
+      (&guest).write_all(format!("{port}\nping").as_bytes()).unwrap();
+      let mut buf = [0u8; 5];
+      (&guest).read_exact(&mut buf).unwrap();
+      assert_eq!(&buf, b"\nping", "{port}");
+    }
+
+    // Nothing listens: the reason, then the end.
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (guest, mac) = UnixStream::pair().unwrap();
+    thread::spawn(move || reach(mac));
+    (&guest).write_all(format!("{port}\n").as_bytes()).unwrap();
+    let mut rep = String::new();
+    (&guest).read_to_string(&mut rep).unwrap();
+    assert!(rep.contains("refused") && rep.ends_with('\n'), "{rep}");
+
+    for bad in ["http\n", "70000\n", "123456\n"] {
+      let (guest, mac) = UnixStream::pair().unwrap();
+      (&guest).write_all(bad.as_bytes()).unwrap();
+      assert!(reach(mac).is_err(), "{bad}");
+    }
   }
 
   #[test]

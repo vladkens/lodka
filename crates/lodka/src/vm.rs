@@ -1,9 +1,10 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! The process that runs the VM (`lodka _vm`, started by `lodka start`): makes the disk, the SSH
 //! key and the network on first use, boots the guest, serves Docker's socket and the control
-//! channel, forwards the guest's ports to the Mac's localhost, and powers the guest off cleanly
-//! on SIGTERM. Tells the guest at boot the Mac's time zone and where its Docker socket is, and
-//! gives it dockerd's settings and certificates.
+//! channel, forwards the guest's ports to the Mac's localhost and containers' connections to the
+//! Mac's address the other way, and powers the guest off cleanly on SIGTERM. Tells the guest at
+//! boot the Mac's time zone and where its Docker socket is, and gives it dockerd's settings and
+//! certificates.
 //! Puts the VM to sleep once the guest idles a while: the guest powers off, and this process
 //! runs again as a sleeper that holds the VM's lock, disk and Docker socket, and runs the VM
 //! again at the socket's next connection.
@@ -24,8 +25,8 @@ use std::time::{Duration, Instant};
 use std::{env, thread};
 
 use lodka_proto::{
-  CONTROL_PORT, Ctl, DOCKER_PORT, FILES_PORT, FORWARD_PORT, POWEROFF_WAIT, Proto, ROSETTA_ARG,
-  ROSETTA_TAG,
+  CONTROL_PORT, Ctl, DOCKER_PORT, FILES_PORT, FORWARD_PORT, HOST_PORT, POWEROFF_WAIT, Proto,
+  ROSETTA_ARG, ROSETTA_TAG,
 };
 use lodka_vmm::balloon::Balloon;
 use lodka_vmm::blk::Blk;
@@ -37,7 +38,7 @@ use lodka_vmm::rosetta;
 use lodka_vmm::vsock::{self, Connector, Listener, Vsock};
 
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir};
-use crate::ports::{ACCEPT_AGAIN, Dial, Ports};
+use crate::ports::{self, ACCEPT_AGAIN, Dial, Ports};
 use crate::{bad, dockerd, share};
 
 /// How often the guest's clock is set from the Mac's; it stands still while the Mac sleeps.
@@ -213,6 +214,7 @@ pub fn serve() -> io::Result<()> {
       Ok(b)
     }),
   );
+  listeners.insert(HOST_PORT, reach());
 
   listeners.insert(FILES_PORT, give_once(files.clone()));
   let vsock = Vsock::new(listeners)?;
@@ -594,6 +596,21 @@ fn dial(conn: Connector) -> Dial {
     let (a, mut b) = vsock::pair()?;
     writeln!(b, "{}", lodka_proto::forward_line(proto, addr))?;
     conn.dial(FORWARD_PORT, a)?;
+    Ok(b)
+  })
+}
+
+/// Each connection a container makes to the Mac's address, which the guest opens: on a thread of
+/// its own to the Mac's localhost.
+fn reach() -> Listener {
+  Box::new(|| {
+    let (a, b) = vsock::pair()?;
+    let run = move || {
+      if let Err(e) = ports::reach(a) {
+        eprintln!("lodka: host.docker.internal: {e}");
+      }
+    };
+    thread::Builder::new().spawn(run)?;
     Ok(b)
   })
 }

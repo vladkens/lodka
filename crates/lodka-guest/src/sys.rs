@@ -1,15 +1,16 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
-//! Thin wrappers over the Linux calls PID 1 needs: mounts, vsock sockets, the clock, addresses.
+//! Thin wrappers over the Linux calls PID 1 needs: mounts, vsock sockets and the streams joined
+//! over them, the clock, addresses.
 
 use std::collections::HashSet;
 use std::ffi::CString;
-use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{fs, thread};
 
 use lodka_proto::Proto;
 
@@ -333,6 +334,33 @@ pub fn vsock_connect(port: u32) -> io::Result<UnixStream> {
   Ok(UnixStream::from(fd))
 }
 
+/// Copies between two streams both ways until both are done.
+pub fn splice(a: UnixStream, b: UnixStream) -> io::Result<()> {
+  let (a2, b2) = (a.try_clone()?, b.try_clone()?);
+  let one = thread::Builder::new().spawn(move || {
+    let _ = copy(&mut &a, &mut &b2);
+    let _ = b2.shutdown(Shutdown::Write);
+  })?;
+
+  let _ = copy(&mut &b, &mut &a2);
+  let _ = a2.shutdown(Shutdown::Write);
+  let _ = one.join();
+  Ok(())
+}
+
+/// io::copy with a buffer of 256 KiB, not 8: a fast stream moves in fewer calls.
+fn copy(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
+  let mut buf = vec![0u8; 256 * 1024];
+  loop {
+    match from.read(&mut buf) {
+      Ok(0) => return Ok(()),
+      Ok(n) => to.write_all(&buf[..n])?,
+      Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+      Err(e) => return Err(e),
+    }
+  }
+}
+
 pub struct VsockListener(OwnedFd);
 
 impl VsockListener {
@@ -485,6 +513,64 @@ pub fn ipv4(name: &str) -> Option<Ipv4Addr> {
     libc::freeifaddrs(list);
     found
   }
+}
+
+/// The default route's gateway, once DHCP set it.
+pub fn gateway() -> Option<Ipv4Addr> {
+  gateway_of(&fs::read_to_string("/proc/net/route").ok()?)
+}
+
+/// The gateway of the first default route in /proc/net/route: Iface, Destination, Gateway, Flags,
+/// and more, addresses in hex as the kernel holds them, in network order.
+fn gateway_of(table: &str) -> Option<Ipv4Addr> {
+  const RTF_GATEWAY: u32 = 2;
+  table.lines().skip(1).find_map(|x| {
+    let f: Vec<&str> = x.split_whitespace().collect();
+    let hex = |i: usize| u32::from_str_radix(f.get(i)?, 16).ok();
+    let (dest, gw, flags) = (hex(1)?, hex(2)?, hex(3)?);
+    (dest == 0 && flags & RTF_GATEWAY != 0).then(|| Ipv4Addr::from(gw.to_ne_bytes()))
+  })
+}
+
+/// Where a connection iptables redirected was going, from conntrack; for one not redirected, its
+/// own address.
+pub fn original_dst(s: &TcpStream) -> io::Result<SocketAddr> {
+  // SAFETY: a plain C struct, valid zeroed; getsockopt fills it.
+  let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+  let mut len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+  // SAFETY: one sockaddr_in of `len` bytes.
+  let rc = unsafe {
+    libc::getsockopt(
+      s.as_raw_fd(),
+      libc::SOL_IP,
+      libc::SO_ORIGINAL_DST,
+      (&raw mut sin).cast(),
+      &mut len,
+    )
+  };
+  check(rc, "SO_ORIGINAL_DST")?;
+  let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+  Ok(SocketAddr::from((ip, u16::from_be(sin.sin_port))))
+}
+
+/// Marks what a socket sends, for iptables to tell it from others'.
+pub fn mark(s: &impl AsRawFd, mark: u32) -> io::Result<()> {
+  let len = size_of::<u32>() as libc::socklen_t;
+  // SAFETY: setsockopt reads one u32.
+  let rc = unsafe {
+    libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_MARK, (&raw const mark).cast(), len)
+  };
+  check(rc, "SO_MARK")
+}
+
+/// Closes a TCP connection with a reset rather than an end, as a refused one ends for its client.
+pub fn reset(s: TcpStream) {
+  let now = libc::linger { l_onoff: 1, l_linger: 0 };
+  let len = size_of::<libc::linger>() as libc::socklen_t;
+  // SAFETY: setsockopt reads one linger.
+  unsafe {
+    libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&raw const now).cast(), len)
+  };
 }
 
 /// The ports of a protocol listened on for every address or the loopback, those
@@ -745,6 +831,20 @@ mod tests {
     assert_eq!(e.raw_os_error(), Some(libc::ENOENT));
     let e = parse_diag(&batch[..20], &mut found).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+  }
+
+  #[test]
+  fn the_default_gateway() {
+    let table = "\
+Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
+eth0\t0042A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+eth0\t00000000\t0142A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0
+";
+    assert_eq!(gateway_of(table), Some(Ipv4Addr::new(192, 168, 66, 1)));
+    let none = table.lines().take(3).collect::<Vec<_>>().join("\n");
+    assert_eq!(gateway_of(&none), None);
+    assert_eq!(gateway_of(""), None);
   }
 
   #[test]

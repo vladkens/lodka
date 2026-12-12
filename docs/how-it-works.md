@@ -20,6 +20,12 @@
   one stream for each of its addresses, each with its client's address; in the guest each client
   gets a flow, a socket of its own to the port, which ends after 90 s with no datagram, as
   docker-proxy's do. Replies leave from the port on the Mac.
+- The Mac from containers: `host.docker.internal` is the Mac's address on the shared network,
+  the guest's gateway, and dockerd's `host-gateway`. In the guest iptables redirects TCP to it,
+  but for the DNS port, to lodka-guest, which dials lodka over vsock with the port; lodka
+  connects to it on the Mac's 127.0.0.1, else ::1, so a server on the Mac's localhost answers,
+  and a port nothing listens on resets the connection. DNS queries to the Mac go to lodka-guest
+  too, which answers the name and passes the rest on. UDP and ping to it reach the Mac itself.
 - In the guest, `lodka-guest` is PID 1: it mounts the file systems, starts DHCP, sshd and dockerd
   (once DHCP gave DNS, as Docker's systemd unit waits for the network) and keeps them running, and tells lodka the guest's address and listening ports. Before dockerd, it takes from lodka, over vsock, the files `lodka start` read, which lodka gives only to a boot's first connection: daemon.json into `/etc/docker`, the root CAs into a tmpfs over `/usr/local/share/ca-certificates` and by `update-ca-certificates` into the system's bundle, registries' certificates into `/etc/docker/certs.d`; the same at each wake. dockerd checks the user's daemon.json first (`--validate`); one it refuses, or one dockerd exits with twice before Docker first answers, gives way to lodka's defaults, and the guest tells lodka why. A reboot reads the files again, and keeps the ones it ran with when it can't. dockerd's flags are only its socket and its userland proxy, lodka's other settings (`log-level`) in daemon.json: dockerd refuses a key set both ways. At boot it
   takes the Mac's time zone, and puts a link to dockerd's socket at the path of the Mac's, which
