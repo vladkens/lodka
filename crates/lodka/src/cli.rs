@@ -1,6 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
-//! The commands a person runs: start, stop, status, ssh, delete. The VM runs in its own process
-//! (`lodka _vm`), which holds a lock on its pid file as long as it runs, asleep too.
+//! The commands a person runs: start, stop, status, ssh, delete; link and unlink are link.rs's.
+//! The VM runs in its own process (`lodka _vm`), which holds a lock on its pid file as long as it
+//! runs, asleep too.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
@@ -18,7 +19,7 @@ use lodka_vmm::fs::Class;
 
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir, running};
 use crate::share::{Device, Folder};
-use crate::{bad, context, share, ui};
+use crate::{bad, context, link, share, ui};
 
 const START_WAIT: Duration = Duration::from_secs(120);
 /// How often `start` asks whether Docker answers. Once dockerd's socket is there, a ping waits
@@ -123,6 +124,10 @@ fn point_docker(sock: &Path) {
 
   if let Some(x) = context::overridden(sock) {
     ui::warn(format!("{x} in this shell sends Docker elsewhere: unset {x}"));
+  }
+
+  if let Some(x) = link::taken() {
+    ui::warn(x);
   }
 }
 
@@ -242,6 +247,7 @@ pub fn status() -> io::Result<()> {
   }
 
   field("socket", &format!("unix://{}", sock.display()));
+  field("link", &link::status());
   match dirs::agent() {
     Some(x) if x.exists() => field("agent", &x.display().to_string()),
     Some(x) => field("agent", &ui::yellow(format!("{}, not there", x.display()))),

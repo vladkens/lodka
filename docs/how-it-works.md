@@ -17,6 +17,9 @@
   1000 Hz and expedites RCU's grace periods, which each iptables change Docker makes waits for.
 - Docker's socket and containers' ports on the Mac: each connection goes over vsock into the
   guest, to dockerd's socket or the port on the guest's loopback.
+- `/var/run/docker.sock`, after `lodka link`: a link to lodka's socket, which a LaunchDaemon makes
+  at each boot with Apple's `/bin/ln -sh`, where nothing is: no lodka code runs as root, and a
+  link another VM made first stays.
 - The Mac's SSH agent: the guest listens at `/run/host-services/ssh-auth.sock`, made before
   dockerd starts a container that mounts it; each connection goes over vsock to the Mac, where
   lodka connects anew to the agent `lodka start` saved (`agent` in the state folder), so one that

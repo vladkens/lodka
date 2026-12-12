@@ -13,6 +13,8 @@ pub fn help() -> String {
     ("stop", "Stop the VM".to_string()),
     ("status", "Show the VM's state, sizes and folders".into()),
     ("ssh", "Open a shell in the VM".into()),
+    ("link", "Link /var/run/docker.sock to lodka, at each boot too; runs sudo".into()),
+    ("unlink", "Remove that link; runs sudo".into()),
     ("delete", "Delete the VM's disk with its images and volumes, and its sizes".into()),
     ("version", "Show lodka's version".into()),
   ];
@@ -52,6 +54,8 @@ pub enum Cmd {
   Ssh {
     cmd: Vec<String>,
   },
+  Link,
+  Unlink,
   Delete {
     force: bool,
   },
@@ -114,6 +118,8 @@ impl Cmd {
       }
       "stop" => Cmd::Stop { force },
       "status" => Cmd::Status,
+      "link" => Cmd::Link,
+      "unlink" => Cmd::Unlink,
       "delete" => Cmd::Delete { force },
       "_vm" => Cmd::Vm,
       _ => return Err(bad(format!("unknown command {cmd}: see lodka help"))),
@@ -143,6 +149,8 @@ mod tests {
     );
     assert_eq!(args("stop -f").unwrap(), Cmd::Stop { force: true });
     assert_eq!(args("delete").unwrap(), Cmd::Delete { force: false });
+    assert_eq!(args("link").unwrap(), Cmd::Link);
+    assert_eq!(args("unlink").unwrap(), Cmd::Unlink);
     assert_eq!(args("ssh").unwrap(), Cmd::Ssh { cmd: vec![] });
     assert_eq!(args("ssh -- ls -la").unwrap(), Cmd::Ssh { cmd: vec!["ls".into(), "-la".into()] });
     assert_eq!(args("ssh uname -a").unwrap(), Cmd::Ssh { cmd: vec!["uname".into(), "-a".into()] });
@@ -157,9 +165,15 @@ mod tests {
 
   #[test]
   fn errors() {
-    for x in
-      ["nope", "start --cpus", "start --cpus 0", "start --memory lots", "stop now", "stop --x"]
-    {
+    for x in [
+      "nope",
+      "start --cpus",
+      "start --cpus 0",
+      "start --memory lots",
+      "stop now",
+      "stop --x",
+      "link /var/run/docker.sock",
+    ] {
       assert!(args(x).is_err(), "{x}");
     }
   }

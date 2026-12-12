@@ -7,6 +7,7 @@ mod args;
 mod cli;
 mod context;
 mod dirs;
+mod link;
 mod ports;
 mod share;
 mod ui;
@@ -39,6 +40,8 @@ fn run(cmd: Cmd) -> io::Result<()> {
     Cmd::Stop { force } => cli::stop(force)?,
     Cmd::Status => cli::status()?,
     Cmd::Ssh { cmd } => cli::ssh(&cmd)?,
+    Cmd::Link => link::link()?,
+    Cmd::Unlink => link::unlink()?,
     Cmd::Delete { force } => cli::delete(force)?,
     Cmd::Vm => vm::serve()?,
   }

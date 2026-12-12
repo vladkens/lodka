@@ -71,7 +71,9 @@ lodka delete                       # the disk with all images, containers and vo
 
 After a minute with nothing running (no container, `docker` command or `lodka ssh` session), the VM sleeps: a few MB on the Mac until the next `docker` command or `lodka ssh` wakes it, in about a second. `sleep = 5m` or `sleep = off` in `~/.config/lodka/lodka.conf` changes that, from the next `lodka start`.
 
-## 🔑 The SSH agent in containers
+## 🔌 The Docker socket and the SSH agent
+
+Tools that read no Docker context look for Docker at `/var/run/docker.sock`. `lodka link` makes it a link to lodka's socket, now and at each boot, as Docker Desktop and OrbStack do: it runs `sudo`, which asks for your password, and shows first the two commands it runs. A LaunchDaemon remakes the link as the Mac boots, only where no other VM's link is, with `/bin/ln`: nothing of lodka's runs as root. The link leads nowhere while lodka is stopped, and `lodka status` shows where it leads; `lodka unlink` removes it, before you uninstall lodka too.
 
 Containers get the Mac's SSH agent as on Docker Desktop, by mounting it, for any user in the container:
 

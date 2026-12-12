@@ -1193,8 +1193,17 @@ def f17(t: Lab):
 def s1(t: Lab):
     p = Path("/var/run/docker.sock")
     to = os.path.realpath(p) if p.exists() or p.is_symlink() else None
-    who = "lodka's" if to == str(t.sock.resolve()) else "not lodka's" if to else "none"
-    return who == "lodka's", f"/var/run/docker.sock → {to or 'nothing'} ({who})"
+    if to == str(t.sock.resolve()):
+        r = t.docker("-H", f"unix://{p}", "version", "--format", "{{.Server.Version}}")
+        return r.returncode == 0, f"/var/run/docker.sock → {to}; docker -H it → {trim(out(r), 80)}"
+
+    # `lodka link` makes it lodka's at each boot, for one state folder; another takes a password.
+    if Path("/Library/LaunchDaemons/me.vladkens.lodka.docker-sock.plist").exists():
+        how = f"XDG_STATE_HOME={t.sock.parent.parent} lodka link"
+        raise Skip(f"lodka link set it up for another state folder, → {to or 'nothing'}: {how}")
+
+    detail = f"/var/run/docker.sock → {to or 'nothing'}, "
+    return False, detail + ("not lodka's" if to else "lodka link (sudo) makes it lodka's")
 
 
 @case("S2", "The context's socket mounted into a container (Testcontainers' Ryuk)", "bug")
