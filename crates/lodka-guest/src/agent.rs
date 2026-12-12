@@ -6,7 +6,7 @@
 //! UDP port's datagrams (udp.rs).
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Mutex;
@@ -359,7 +359,7 @@ fn listen(port: u32, join: fn(UnixStream) -> io::Result<()>) {
 fn docker(x: UnixStream) -> io::Result<()> {
   idle::API.fetch_add(1, Ordering::AcqRel);
   let r = match UnixStream::connect(DOCKER_SOCK) {
-    Ok(d) => splice(x, d),
+    Ok(d) => sys::splice(x, d),
     Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
       Ok(())
     }
@@ -406,34 +406,7 @@ fn forward(mut x: UnixStream) -> io::Result<()> {
   let tcp = TcpStream::connect(&to[..])?;
   tcp.set_nodelay(true)?;
   // As the vsock streams: a UnixStream only reads, writes and shuts down its descriptor.
-  splice(x, UnixStream::from(OwnedFd::from(tcp)))
-}
-
-/// Copies between two streams both ways until both are done.
-fn splice(a: UnixStream, b: UnixStream) -> io::Result<()> {
-  let (a2, b2) = (a.try_clone()?, b.try_clone()?);
-  let one = thread::Builder::new().spawn(move || {
-    let _ = copy(&mut &a, &mut &b2);
-    let _ = b2.shutdown(Shutdown::Write);
-  })?;
-
-  let _ = copy(&mut &b, &mut &a2);
-  let _ = a2.shutdown(Shutdown::Write);
-  let _ = one.join();
-  Ok(())
-}
-
-/// io::copy with a buffer of 256 KiB, not 8: a fast stream moves in fewer calls.
-fn copy(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
-  let mut buf = vec![0u8; 256 * 1024];
-  loop {
-    match from.read(&mut buf) {
-      Ok(0) => return Ok(()),
-      Ok(n) => to.write_all(&buf[..n])?,
-      Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-      Err(e) => return Err(e),
-    }
-  }
+  sys::splice(x, UnixStream::from(OwnedFd::from(tcp)))
 }
 
 #[cfg(test)]

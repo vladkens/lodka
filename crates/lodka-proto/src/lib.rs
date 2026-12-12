@@ -10,6 +10,8 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub mod json;
+
 /// The guest dials this at boot; control lines go both ways over it.
 pub const CONTROL_PORT: u32 = 1024;
 /// The host dials this for each Docker API connection; the guest joins it to dockerd's socket.
@@ -23,6 +25,10 @@ pub const FORWARD_LINE_MAX: usize = "127.0.0.1:65535/udp".len();
 /// The guest dials this once at boot, before dockerd starts, for the files lodka gives it
 /// (`pack`); lodka sends them and closes.
 pub const FILES_PORT: u32 = 1027;
+/// The guest dials this for each connection a container makes to the Mac's address, and first
+/// sends the port as a line; lodka connects to it on the Mac's loopback and answers a line, empty
+/// once it did, else why not; then the connection's data.
+pub const HOST_PORT: u32 = 1028;
 
 /// How long the guest gives dockerd to stop the containers as it powers off: systemd's default
 /// stop timeout, which Docker's unit keeps. dockerd stops them all at once, each within its own
@@ -411,6 +417,18 @@ pub fn daemon_json(user: &[(String, String)]) -> String {
   format!("{{\n  {}\n}}\n", members.join(",\n  "))
 }
 
+/// daemon.json `text` with `member` first, whose key is one of `keys`: None when `text` sets one
+/// of them itself, or isn't a JSON object.
+pub fn daemon_json_adding(text: &str, keys: &[&str], member: (String, String)) -> Option<String> {
+  let members = json::members(text).ok()?;
+  if members.iter().any(|x| keys.contains(&x.0.as_str())) {
+    return None;
+  }
+
+  let rest = members.into_iter().map(|(k, v)| (k, v.to_string()));
+  Some(daemon_json(&[member].into_iter().chain(rest).collect::<Vec<_>>()))
+}
+
 /// The tag of the virtio-fs device with Rosetta's folder, which runs x86-64 programs; the kernel
 /// command line has `ROSETTA_ARG` when the VM has it.
 pub const ROSETTA_TAG: &str = "rosetta";
@@ -424,6 +442,29 @@ pub fn share_tag(i: usize) -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn daemon_json_adds_a_member_unless_set() {
+    let gw = || ("host-gateway-ips".to_string(), r#""host-gateway-ips": ["192.168.64.1"]"#.into());
+    let keys = ["host-gateway-ips", "host-gateway-ip"];
+    let ours = daemon_json(&[]);
+    let got = daemon_json_adding(&ours, &keys, gw()).unwrap();
+    assert_eq!(
+      got,
+      "{\n  \"host-gateway-ips\": [\"192.168.64.1\"],\n  \"log-level\": \"warn\"\n}\n"
+    );
+    assert_eq!(json::members(&got).unwrap().len(), 2);
+
+    let user = daemon_json(&[("debug".into(), r#""debug": true"#.into())]);
+    let got = daemon_json_adding(&user, &keys, gw()).unwrap();
+    let keys_got: Vec<_> = json::members(&got).unwrap().into_iter().map(|x| x.0).collect();
+    assert_eq!(keys_got, ["host-gateway-ips", "debug"]);
+
+    let theirs =
+      daemon_json(&[("host-gateway-ip".into(), r#""host-gateway-ip": "10.0.0.1""#.into())]);
+    assert_eq!(daemon_json_adding(&theirs, &keys, gw()), None);
+    assert_eq!(daemon_json_adding("{", &keys, gw()), None);
+  }
 
   #[test]
   fn shares_on_the_command_line() {

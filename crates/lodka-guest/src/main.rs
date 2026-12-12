@@ -3,12 +3,14 @@
 //! /var/lib), sets the Mac's time zone, puts dockerd's settings and the CAs from the Mac in place
 //! (files.rs), starts the network, sshd and dockerd and keeps them running, reaps orphans, and
 //! talks to lodka on the Mac over vsock. Trims its page cache when idle, and powers the VM off when
-//! lodka asks, or asks it to sleep and nothing runs (idle.rs). Run by dockerd, it is its userland
-//! proxy for a published port (proxy.rs).
+//! lodka asks, or asks it to sleep and nothing runs (idle.rs). Takes containers' connections to
+//! the Mac's address to its localhost (mac.rs). Run by dockerd, it is its userland proxy for a
+//! published port (proxy.rs).
 
 mod agent;
 mod files;
 mod idle;
+mod mac;
 mod proxy;
 mod sys;
 mod trim;
@@ -88,10 +90,17 @@ fn main() {
     // after `lodka start` looks its registry up with resolv.conf, and the containers dockerd
     // starts at once get a copy of it.
     if name == "dockerd" {
-      files::check(cmd);
       if !wait_dns(DNS_WAIT) {
         log!("no DNS from DHCP in {}s, dockerd starts without it", DNS_WAIT.as_secs());
       }
+
+      // With its DNS, DHCP gave the Mac's address: host.docker.internal, dockerd's host-gateway.
+      match mac::start() {
+        Ok(()) => files::add_gateway(),
+        Err(e) => log!("{}: {e}", mac::NAME),
+      }
+
+      files::check(cmd);
     }
 
     start(name, cmd, files, oom);

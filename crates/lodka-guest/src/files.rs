@@ -1,7 +1,8 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! The files lodka gives the guest at boot, put where they are read before dockerd starts:
 //! dockerd's daemon.json, the root CAs the VM trusts, registries' certificates. A daemon.json
-//! of the user's that dockerd refuses gives way to lodka's defaults, and lodka is told why.
+//! of the user's that dockerd refuses gives way to lodka's defaults, and lodka is told why. Once
+//! DHCP gave the Mac's address, daemon.json makes it dockerd's `host-gateway` (mac.rs).
 
 use std::fs;
 use std::io::{self, Read};
@@ -15,7 +16,7 @@ use std::time::Duration;
 use lodka_proto::FILES_PORT;
 
 use crate::sys::{self, mount};
-use crate::{NODEV, NOSUID, log, run};
+use crate::{NODEV, NOSUID, log, mac, run};
 
 const DAEMON_JSON: &str = "/etc/docker/daemon.json";
 /// Where Alpine's `update-ca-certificates` takes local root CAs from, on the read-only root.
@@ -29,6 +30,10 @@ const DOCKERD_SAYS: &str =
 /// dockerd's exits before Docker first answers that give the user's daemon.json up: one may be
 /// a crash of its own.
 const EARLY_EXITS: u32 = 2;
+/// daemon.json's key for the address `host-gateway` means, and its older one-address form: a
+/// daemon.json that sets either keeps its own.
+const GATEWAY: &str = "host-gateway-ips";
+const GATEWAY_KEYS: [&str; 2] = [GATEWAY, "host-gateway-ip"];
 
 /// daemon.json is the user's, for `check`.
 static USERS: AtomicBool = AtomicBool::new(false);
@@ -51,7 +56,7 @@ pub fn receive() {
   let users = files.iter().any(|x| x.0 == "daemon.json");
   USERS.store(users, Ordering::Relaxed);
   if !users {
-    write(DAEMON_JSON, &lodka_proto::daemon_json(&[]), 0o644);
+    write(DAEMON_JSON, &lodkas(), 0o644);
   }
 
   let mut cas = false;
@@ -108,6 +113,33 @@ fn write(path: &str, text: &str, mode: u32) {
   }
 }
 
+/// lodka's daemon.json: its defaults, with the Mac as `host-gateway` once DHCP gave its address.
+fn lodkas() -> String {
+  lodka_proto::daemon_json(&gateway().into_iter().collect::<Vec<_>>())
+}
+
+/// The Mac's address as daemon.json's `host-gateway`, once DHCP gave it.
+fn gateway() -> Option<(String, String)> {
+  let addr = mac::ADDR.get()?;
+  Some((GATEWAY.to_string(), format!("\"{GATEWAY}\": [\"{addr}\"]")))
+}
+
+/// Makes the Mac dockerd's `host-gateway` in daemon.json, once DHCP gave its address; a
+/// daemon.json of the user's that sets one keeps it, as any key of theirs. Before `check`, which
+/// checks the file as dockerd gets it.
+pub fn add_gateway() {
+  let Some(member) = gateway() else { return };
+  let text = match fs::read_to_string(DAEMON_JSON) {
+    Ok(x) => x,
+    Err(e) => return log!("{DAEMON_JSON}: {e}"),
+  };
+
+  // None also for one dockerd can't read: `check` says why, and puts lodka's in its place.
+  if let Some(x) = lodka_proto::daemon_json_adding(&text, &GATEWAY_KEYS, member) {
+    write(DAEMON_JSON, &x, 0o644);
+  }
+}
+
 /// dockerd's own check of the user's daemon.json with the flags it runs with (`--validate`,
 /// some 10 ms): one it refuses gives way to lodka's defaults, so Docker still starts, and lodka
 /// is told dockerd's words. Only while booting, before the reaper takes every exit.
@@ -128,7 +160,7 @@ pub fn check(dockerd: &[&str]) {
   let said = said.lines().rev().find(|x| !x.trim().is_empty()).unwrap_or("no reason given");
   let why = said.trim().strip_prefix(DOCKERD_SAYS).unwrap_or(said.trim()).to_string();
   log!("dockerd refused daemon.json, starts with lodka's defaults: {why}");
-  write(DAEMON_JSON, &lodka_proto::daemon_json(&[]), 0o644);
+  write(DAEMON_JSON, &lodkas(), 0o644);
   let _ = REFUSED.set(why);
 }
 
@@ -146,7 +178,7 @@ pub fn exited(answered: bool) {
 
   let why = "dockerd exits with it as it starts; its words are in console.log, beside lodka.log";
   log!("{why}; dockerd starts with lodka's defaults");
-  write(DAEMON_JSON, &lodka_proto::daemon_json(&[]), 0o644);
+  write(DAEMON_JSON, &lodkas(), 0o644);
   let _ = REFUSED.set(why.to_string());
 }
 
