@@ -2,9 +2,9 @@
 //! The process that runs the VM (`lodka _vm`, started by `lodka start`): makes the disk, the SSH
 //! key and the network on first use, boots the guest, serves Docker's socket and the control
 //! channel, forwards the guest's ports to the Mac's localhost and containers' connections to the
-//! Mac's address the other way, and powers the guest off cleanly on SIGTERM. Tells the guest at
-//! boot the Mac's time zone and where its Docker socket is, and gives it dockerd's settings and
-//! certificates.
+//! Mac's address the other way, joins the guest's connections to the Mac's SSH agent, and powers
+//! the guest off cleanly on SIGTERM. Tells the guest at boot the Mac's time zone and where its
+//! Docker socket is, and gives it dockerd's settings and certificates.
 //! Puts the VM to sleep once the guest idles a while: the guest powers off, and this process
 //! runs again as a sleeper that holds the VM's lock, disk and Docker socket, and runs the VM
 //! again at the socket's next connection.
@@ -20,13 +20,13 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 
 use lodka_proto::{
-  CONTROL_PORT, Ctl, DOCKER_PORT, FILES_PORT, FORWARD_PORT, HOST_PORT, POWEROFF_WAIT, Proto,
-  ROSETTA_ARG, ROSETTA_TAG,
+  AGENT_PORT, CONTROL_PORT, Ctl, DOCKER_PORT, FILES_PORT, FORWARD_PORT, HOST_PORT, POWEROFF_WAIT,
+  Proto, ROSETTA_ARG, ROSETTA_TAG,
 };
 use lodka_vmm::balloon::Balloon;
 use lodka_vmm::blk::Blk;
@@ -216,9 +216,11 @@ pub fn serve() -> io::Result<()> {
   );
   listeners.insert(HOST_PORT, reach());
 
+  listeners.insert(AGENT_PORT, Box::new(agent));
   listeners.insert(FILES_PORT, give_once(files.clone()));
   let vsock = Vsock::new(listeners)?;
   let conn = vsock.connector();
+
   // In this order the guest names them: hvc0, then /dev/vda (root) and /dev/vdb (data).
   m.add(Box::new(Console::new(console)?));
   m.add(Box::new(Rng::new()?));
@@ -613,6 +615,31 @@ fn reach() -> Listener {
     thread::Builder::new().spawn(run)?;
     Ok(b)
   })
+}
+
+// MARK: SSH agent
+
+/// The Mac's SSH agent for a connection the guest opens to its socket in the VM: the one the last
+/// `lodka start` saved, connected to anew each time, so an agent that went away and came back at
+/// its path answers again. Why it can't goes to the log once, until that changes.
+fn agent() -> io::Result<UnixStream> {
+  static SAID: Mutex<String> = Mutex::new(String::new());
+  let res = match dirs::agent() {
+    Some(x) => UnixStream::connect(&x).map_err(|e| bad(format!("{}: {e}", x.display()))),
+    None => Err(bad("lodka start had no SSH_AUTH_SOCK")),
+  };
+
+  let why = res.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+  let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+  if *said != why {
+    if !why.is_empty() {
+      eprintln!("lodka: ssh agent: {why}");
+    }
+
+    *said = why;
+  }
+
+  res
 }
 
 // MARK: Sleep

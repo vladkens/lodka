@@ -29,6 +29,9 @@ pub const FILES_PORT: u32 = 1027;
 /// sends the port as a line; lodka connects to it on the Mac's loopback and answers a line, empty
 /// once it did, else why not; then the connection's data.
 pub const HOST_PORT: u32 = 1028;
+/// The guest dials this for each connection to the SSH agent's socket in the VM; lodka joins it
+/// to the Mac's agent.
+pub const AGENT_PORT: u32 = 1029;
 
 /// How long the guest gives dockerd to stop the containers as it powers off: systemd's default
 /// stop timeout, which Docker's unit keeps. dockerd stops them all at once, each within its own
@@ -547,7 +550,7 @@ mod tests {
 
   #[test]
   fn ports_differ() {
-    let ports = [CONTROL_PORT, DOCKER_PORT, FORWARD_PORT, FILES_PORT];
+    let ports = [CONTROL_PORT, DOCKER_PORT, FORWARD_PORT, FILES_PORT, HOST_PORT, AGENT_PORT];
     for (i, x) in ports.iter().enumerate() {
       assert!(!ports[i + 1..].contains(x), "{x}");
     }

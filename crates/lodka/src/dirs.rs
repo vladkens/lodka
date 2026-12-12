@@ -4,6 +4,7 @@
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -172,6 +173,43 @@ pub fn ip_file() -> PathBuf {
 
 pub fn docker_sock() -> PathBuf {
   state_dir().join("docker.sock")
+}
+
+/// The Mac's SSH agent that containers get: the `SSH_AUTH_SOCK` of the last `lodka start`, as its
+/// bytes. The VM reads it at each connection to the agent, so it holds across a sleep, a wake
+/// and a reboot, and a `lodka start` while the VM runs gives the VM that shell's agent.
+pub fn agent_file() -> PathBuf {
+  state_dir().join("agent")
+}
+
+/// The SSH agent `lodka start` saved, if any.
+pub fn agent() -> Option<PathBuf> {
+  read_agent(&agent_file())
+}
+
+/// Saves the SSH agent of `lodka start`'s shell, `SSH_AUTH_SOCK`, for the VM; none, or a path
+/// that isn't absolute, leaves the VM none.
+pub fn save_agent(sock: Option<OsString>) -> io::Result<()> {
+  write_agent(&agent_file(), sock)
+}
+
+fn read_agent(path: &Path) -> Option<PathBuf> {
+  let x = PathBuf::from(OsString::from_vec(fs::read(path).ok()?));
+  x.is_absolute().then_some(x)
+}
+
+fn write_agent(path: &Path, sock: Option<OsString>) -> io::Result<()> {
+  let Some(sock) = sock.map(PathBuf::from).filter(|x| x.is_absolute()) else {
+    return match fs::remove_file(path) {
+      Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+      _ => Ok(()),
+    };
+  };
+
+  // Through a rename: the VM reads it at any time.
+  let tmp = path.with_extension("new");
+  fs::write(&tmp, sock.as_os_str().as_bytes())?;
+  fs::rename(tmp, path)
 }
 
 pub fn disk_file() -> PathBuf {
@@ -479,6 +517,28 @@ mod tests {
     assert_eq!(without(text, &SIZES), "# mine\nshare = ~/Code\nrosetta = false\n");
     assert_eq!(without("cpus = 1\nmemory = 2\ndisk = 3\n", &SIZES), "");
     assert_eq!(without("share = ~", &SIZES), "share = ~");
+  }
+
+  #[test]
+  fn saves_the_agent_of_lodka_start() {
+    let dir = env::temp_dir().join(format!("lodka-agent-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("agent");
+    let odd = "/Users/me/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock\nж";
+    for x in ["/private/tmp/com.apple.launchd.x/Listeners", odd] {
+      write_agent(&path, Some(x.into())).unwrap();
+      assert_eq!(read_agent(&path), Some(PathBuf::from(x)));
+    }
+
+    // None, or one ssh would find from the folder it runs in: the VM gets none.
+    for x in [None, Some(""), Some("agent.sock")] {
+      write_agent(&path, Some("/x".into())).unwrap();
+      write_agent(&path, x.map(OsString::from)).unwrap();
+      assert!(!path.exists() && read_agent(&path).is_none(), "{x:?}");
+    }
+
+    write_agent(&path, None).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
   }
 
   #[test]

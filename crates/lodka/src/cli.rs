@@ -47,6 +47,8 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
       return Err(bad("lodka is running: lodka stop first to change its sizes"));
     }
 
+    dirs::save_agent(env::var_os("SSH_AUTH_SOCK"))?;
+
     if !dirs::asleep() {
       ui::ok("lodka is running already");
     } else if docker_ping(START_WAIT) {
@@ -64,6 +66,7 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
   share::devices(&s.shares, &share::home()?)?;
   let (files, notes) = dockerd::load()?;
   mkdir(&dirs::state_dir())?;
+  dirs::save_agent(env::var_os("SSH_AUTH_SOCK"))?;
   println!("⛵ Starting {}: {}", ui::bold("lodka"), s.sizes());
   notes.into_iter().for_each(ui::warn);
 
@@ -258,6 +261,12 @@ pub fn status() -> io::Result<()> {
   }
 
   field("socket", &format!("unix://{}", sock.display()));
+  match dirs::agent() {
+    Some(x) if x.exists() => field("agent", &x.display().to_string()),
+    Some(x) => field("agent", &ui::yellow(format!("{}, not there", x.display()))),
+    None => field("agent", &ui::dim("none: lodka start had no SSH_AUTH_SOCK")),
+  }
+
   if !asleep {
     let ip = fs::read_to_string(dirs::ip_file()).unwrap_or_else(|_| "not known yet".into());
     field("address", ip.trim());
