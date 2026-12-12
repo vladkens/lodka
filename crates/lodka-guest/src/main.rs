@@ -624,6 +624,10 @@ fn reap() -> ! {
       continue;
     }
 
+    if name == "dockerd" {
+      files::exited(agent::docker_answered());
+    }
+
     log!("{name} exited ({status:#x}), starting it again");
     again(name);
   }

@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use lodka_proto::FILES_PORT;
@@ -26,11 +26,16 @@ const FILES_WAIT: Duration = Duration::from_secs(5);
 /// The start of dockerd's error about its config file, which names the guest's path.
 const DOCKERD_SAYS: &str =
   "unable to configure the Docker daemon with file /etc/docker/daemon.json: ";
+/// dockerd's exits before Docker first answers that give the user's daemon.json up: one may be
+/// a crash of its own.
+const EARLY_EXITS: u32 = 2;
 
 /// daemon.json is the user's, for `check`.
 static USERS: AtomicBool = AtomicBool::new(false);
 /// Why dockerd refused the user's daemon.json, for lodka.
 static REFUSED: OnceLock<String> = OnceLock::new();
+/// dockerd's exits before Docker first answered, with the user's daemon.json.
+static EXITS: AtomicU32 = AtomicU32::new(0);
 
 /// Takes lodka's files and puts them in place; daemon.json is lodka's defaults when they have
 /// none, or can't be had.
@@ -125,6 +130,24 @@ pub fn check(dockerd: &[&str]) {
   log!("dockerd refused daemon.json, starts with lodka's defaults: {why}");
   write(DAEMON_JSON, &lodka_proto::daemon_json(&[]), 0o644);
   let _ = REFUSED.set(why);
+}
+
+/// dockerd exited. A daemon.json of the user's that `--validate` passes but dockerd can't run with
+/// (a storage driver the kernel lacks, a data-root on the read-only root) ends it at each start,
+/// before Docker ever answers: it gives way to lodka's defaults, as in `check`.
+pub fn exited(answered: bool) {
+  if answered || !USERS.load(Ordering::Relaxed) || REFUSED.get().is_some() {
+    return;
+  }
+
+  if EXITS.fetch_add(1, Ordering::Relaxed) + 1 < EARLY_EXITS {
+    return;
+  }
+
+  let why = "dockerd exits with it as it starts; its words are in console.log, beside lodka.log";
+  log!("{why}; dockerd starts with lodka's defaults");
+  write(DAEMON_JSON, &lodka_proto::daemon_json(&[]), 0o644);
+  let _ = REFUSED.set(why.to_string());
 }
 
 /// Why dockerd refused the user's daemon.json, if it did.

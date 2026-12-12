@@ -113,7 +113,7 @@ mkdir -p ~/.docker/certs.d/myreg.local:5000 && cp ca.crt ~/.docker/certs.d/myreg
 lodka stop && lodka start
 ```
 
-The VM trusts the root CAs: dockerd's pulls and pushes, `docker build`'s `FROM` and `ADD`, `lodka ssh`. A container trusts its image's own, as on Linux, unless given the VM's: `docker run -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro`. A daemon.json that isn't JSON fails `lodka start` with its line; one dockerd refuses (a value of the wrong type, `hosts`, which is lodka's) leaves Docker running with lodka's defaults, and `lodka start` and `lodka status` say why.
+The VM trusts the root CAs: dockerd's pulls and pushes, `docker build`'s `FROM` and `ADD`, `lodka ssh`. A container trusts its image's own, as on Linux, unless given the VM's: `docker run -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro`. A daemon.json that isn't JSON fails `lodka start` with its line; one dockerd refuses (a value of the wrong type, `hosts`, which is lodka's) or can't start with (a storage driver the VM lacks) leaves Docker running with lodka's defaults, and `lodka start` and `lodka status` say why.
 
 ## ⚖️ Compared to Docker Desktop, OrbStack and Colima
 
