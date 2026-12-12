@@ -1880,8 +1880,16 @@ impl Server {
       (Ok(st), Ok(path)) => match self.rel(path.as_bytes()) {
         None => x.0,
         Some(rel) if st.nlink == 1 => self.rules.path(rel).class,
-        // One of a hard link's names: the strictest found.
-        Some(rel) => self.rules.path(rel).class.max(x.0),
+        // One of a hard link's names: the strictest found. `F_GETPATH` gives any of them, and
+        // under load one it no longer has (APFS, about 1 in 20 with 8 processes busy): unless it
+        // is the guest's own name, still this file's, the guest's may be anywhere now.
+        Some(rel) => {
+          let class = self.rules.path(rel).class.max(x.0);
+          let own =
+            self.nodes.lock().unwrap().paths.get(&h.node).is_some_and(|x| **x == *path.as_bytes());
+          let still = mac::lstat(&path).is_ok_and(|x| (x.dev, x.ino) == (st.dev, st.ino));
+          if own && still { class } else { class.max(Class::Ro) }
+        }
       },
       _ => x.0.max(Class::Ro),
     };
