@@ -16,7 +16,7 @@ pub const DOCKER_PORT: u32 = 1025;
 pub const FORWARD_PORT: u32 = 1026;
 /// The guest dials this for each connection to the SSH agent's socket in the VM; lodka joins it
 /// to the Mac's agent.
-pub const AGENT_PORT: u32 = 1027;
+pub const AGENT_PORT: u32 = 1029;
 
 /// How long the guest gives dockerd to stop the containers as it powers off: systemd's default
 /// stop timeout, which Docker's unit keeps. dockerd stops them all at once, each within its own
