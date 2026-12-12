@@ -88,6 +88,7 @@ RUNS = [["-f", "lodka _vm"], ["-f", "com.apple.Virtualization.VirtualMachine"]]
 RUNS += [["-f", "OrbStack Helper"], ["-f", "com.docker.backend"]]
 RUNS += [["-f", "limactl hostagent"], ["-f", "qemu-system"]]
 CA_DIR = "/usr/local/share/ca-certificates"
+AGENT_KEY = "lodka-compat"  # the throwaway key's comment
 VERDICTS = ["pass", "fail", "missing", "design", "error", "skip", "manual"]
 
 
@@ -296,6 +297,7 @@ class Lab:
     root: Path = ROOT
     volumes: dict[str, Path] = field(default_factory=dict)
     servers: list[subprocess.Popen] = field(default_factory=list)
+    agent: subprocess.Popen | None = None
     races: int = 0  # starts refused because the stopped VM still held its disk
 
     def __post_init__(self):
@@ -450,6 +452,24 @@ class Lab:
             run("hdiutil", "detach", "-force", str(x))
 
         self.volumes = {}
+
+    def ssh_agent(self):
+        """A throwaway SSH agent with a throwaway key for the VM, never the runner's own: lodka
+        gives the VM the agent of the shell that ran `lodka start`."""
+        sock, key = self.root / "agent.sock", self.root / "agent-key"
+        r = run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", AGENT_KEY, "-f", str(key))
+        if r.returncode != 0:
+            raise Broken(f"ssh-keygen: {trim(out(r))}")
+
+        cmd = ["ssh-agent", "-D", "-a", str(sock)]
+        self.agent = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not until(sock.exists, 5):
+            raise Broken("ssh-agent did not start")
+
+        os.environ["SSH_AUTH_SOCK"] = str(sock)
+        r = run("ssh-add", "-q", str(key))
+        if r.returncode != 0:
+            raise Broken(f"ssh-add: {trim(out(r))}")
 
 
 def verdict(c: Case, lab: Lab) -> Result:
@@ -1306,8 +1326,15 @@ def s6(t: Lab):
 
 @case("S8", "The Mac's SSH agent in containers", "feature")
 def s8(t: Lab):
-    g = t.guest("ls -l /run/host-services/ssh-auth.sock 2>&1")
-    return g.returncode == 0, f"/run/host-services/ssh-auth.sock in the VM: {trim(out(g), 100)}"
+    sock = "/run/host-services/ssh-auth.sock"
+    g = t.guest(f"ls -l {sock} 2>&1")
+    m = ["-v", f"{sock}:{sock}", "-e", f"SSH_AUTH_SOCK={sock}"]
+    sh = "apk add -q openssh-client-default && ssh-add -l && su nobody -s /bin/sh -c 'ssh-add -l'"
+    r = t.docker("run", "--rm", *m, ALPINE, "sh", "-c", sh, timeout=120)
+    keys = r.stdout.count(AGENT_KEY)
+    detail = f"in the VM: {trim(out(g), 80)}; ssh-add -l in a container that mounts it, as root "
+    detail += f"and as nobody: the lab's key {keys} of 2 {trim(out(r), 80) if keys < 2 else ''}"
+    return g.returncode == 0 and keys == 2, detail
 
 
 @case("S9", "Old Docker API clients", "bug")
@@ -1860,6 +1887,7 @@ def main_run(args):
     started = time.monotonic()
     try:
         lab.attach()
+        lab.ssh_agent()
         lab.conf(CONF.format(volume=lab.volumes["shared"]))
         version = run(LODKA, "version").stdout.strip()
         print(f"lodka {version} on macOS {platform.mac_ver()[0]}, {platform.node()}")
@@ -1881,6 +1909,8 @@ def main_run(args):
         try:
             lab.tidy()
         finally:
+            if lab.agent:
+                lab.agent.kill()
             if not args.keep:
                 try:
                     lab.stop()

@@ -74,6 +74,17 @@ A tool that reads no Docker context and looks for `/var/run/docker.sock` (an IDE
 
 After a minute with nothing running (no container, `docker` command or `lodka ssh` session), the VM sleeps: a few MB on the Mac until the next `docker` command or `lodka ssh` wakes it, in about a second. `sleep = 5m` or `sleep = off` in `~/.config/lodka/lodka.conf` changes that, from the next `lodka start`.
 
+## 🔑 The SSH agent in containers
+
+Containers get the Mac's SSH agent as on Docker Desktop, by mounting it, for any user in the container:
+
+```sh
+docker run --rm -v /run/host-services/ssh-auth.sock:/run/host-services/ssh-auth.sock \
+  -e SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock alpine sh -c 'apk add -q openssh && ssh-add -l'
+```
+
+It is the agent of the shell that ran `lodka start`, its `SSH_AUTH_SOCK`: 1Password's or Secretive's if your shell sets it so. `lodka start` again, while the VM runs, gives the VM this shell's; `lodka status` shows which.
+
 ## 📂 Folders
 
 The VM has your home at the same path, read-write, but not `~/Library` (keychains, browsers'
