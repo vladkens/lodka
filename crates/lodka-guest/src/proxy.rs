@@ -1,11 +1,11 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
-//! dockerd's userland proxy for a published TCP port, in place of docker-proxy
-//! (`--userland-proxy-path`, main.rs): asks lodka on the Mac to listen on the port before dockerd
-//! starts the container, so `docker run` returns with the port open on the Mac, or fails with
-//! the reason when the Mac's port is taken, as on Docker Desktop. Then it joins each connection
-//! to the socket dockerd bound with one to the container, as docker-proxy does, and idles as one
-//! thread in `accept`: a range of 1000 ports starts 2000 proxies, which at docker-proxy's 4.5 MB
-//! each took the VM's memory. UDP and SCTP go to docker-proxy itself.
+//! dockerd's userland proxy for a published port (`--userland-proxy-path`, main.rs): asks lodka on
+//! the Mac to listen on the port before dockerd starts the container, so `docker run` returns
+//! with the port open on the Mac, or fails with the reason when the Mac's port is taken, as on
+//! Docker Desktop. For a TCP port it is docker-proxy's stand-in: it joins each connection to the
+//! socket dockerd bound with one to the container, as docker-proxy does, and idles as one thread
+//! in `accept`: a range of 1000 ports starts 2000 proxies, which at docker-proxy's 4.5 MB each
+//! took the VM's memory. A UDP port then goes to docker-proxy itself, as SCTP does.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
@@ -17,7 +17,7 @@ use std::process::Command;
 use std::time::Duration;
 use std::{env, thread};
 
-use lodka_proto::Ctl;
+use lodka_proto::{Ctl, Proto};
 
 use crate::{agent, sys};
 
@@ -37,7 +37,8 @@ const PIPE_SIZE: usize = 1 << 20;
 /// What dockerd starts its userland proxy with (daemon/libnetwork/portmapper/proxy_linux.go).
 #[derive(Debug, PartialEq)]
 struct Args {
-  proto: String,
+  /// None for SCTP.
+  proto: Option<Proto>,
   host: SocketAddr,
   container: SocketAddr,
   listen_fd: bool,
@@ -47,7 +48,7 @@ impl Args {
   /// dockerd's flags, as Go's flag package takes them: `-name value` or `-name=value`, `--` as
   /// well as `-`, and `-use-listen-fd` alone for true.
   fn parse(args: &[String]) -> Result<Args, String> {
-    let (mut proto, mut listen_fd) = ("tcp".to_string(), false);
+    let (mut proto, mut listen_fd) = (Some(Proto::Tcp), false);
     let (mut host_ip, mut host_port, mut ip, mut port) = (None, None, None, None);
     let mut it = args.iter();
     while let Some(x) = it.next() {
@@ -67,7 +68,13 @@ impl Args {
       let value = value.ok_or_else(|| format!("{x}: no value"))?;
       let bad = || format!("{x} {value}: not valid");
       match name {
-        "proto" => proto = value.to_string(),
+        "proto" => {
+          proto = match value {
+            "tcp" => Some(Proto::Tcp),
+            "udp" => Some(Proto::Udp),
+            _ => None,
+          }
+        }
         "host-ip" => host_ip = Some(value.parse::<IpAddr>().map_err(|_| bad())?),
         "host-port" => host_port = Some(value.parse::<u16>().map_err(|_| bad())?),
         "container-ip" => ip = Some(value.parse::<IpAddr>().map_err(|_| bad())?),
@@ -89,16 +96,25 @@ impl Args {
 pub fn main() -> ! {
   let args: Vec<String> = env::args().skip(1).collect();
   let a = match pick(&args, state_fd()) {
-    Ok(Some(x)) => x,
-    // Docker's proxy gets the same descriptors.
-    Ok(None) => {
-      let e = Command::new(DOCKER_PROXY).args(&args).exec();
-      fail(&format!("{DOCKER_PROXY}: {e}"))
-    }
+    Ok(x) => x,
     Err(e) => fail(&format!("runs as the VM's init or as dockerd's userland proxy: {e}")),
   };
 
   stop_on_signals();
+
+  if let Some(a) = &a
+    && let Some(proto) = a.proto
+    && sys::forwarded(a.host.ip())
+    && let Some(e) = ask(proto, a.host.port())
+  {
+    fail(&e);
+  }
+
+  // Docker's proxy gets the same descriptors.
+  let Some(a) = a.filter(|x| x.proto == Some(Proto::Tcp)) else {
+    let e = Command::new(DOCKER_PROXY).args(&args).exec();
+    fail(&format!("{DOCKER_PROXY}: {e}"))
+  };
 
   // SAFETY: the socket dockerd passes as fd 4, which nothing else here owns.
   let l = TcpListener::from(unsafe { OwnedFd::from_raw_fd(LISTEN_FD) });
@@ -106,22 +122,16 @@ pub fn main() -> ! {
     fail(&format!("fd {LISTEN_FD}: {e}"));
   }
 
-  if sys::forwarded(a.host.ip())
-    && let Some(e) = ask(a.host.port())
-  {
-    fail(&e);
-  }
-
   ready();
   serve(&l, a.container)
 }
 
-/// Which proxy takes dockerd's flags: this one for a TCP port from dockerd's socket, else
-/// Docker's (`None`), flags of a newer dockerd too, which would fail every published port here.
-/// Run by hand (no state pipe), flags it doesn't know are an error.
+/// The port dockerd's flags are for, TCP or UDP from dockerd's socket, which lodka listens on
+/// first; None for Docker's proxy alone: SCTP, or a newer dockerd's flags, which would fail every
+/// published port here. Run by hand (no state pipe), flags it doesn't know are an error.
 fn pick(args: &[String], from_dockerd: bool) -> Result<Option<Args>, String> {
   match Args::parse(args) {
-    Ok(a) if a.proto == "tcp" && a.listen_fd => Ok(Some(a)),
+    Ok(a) if a.proto.is_some() && a.listen_fd => Ok(Some(a)),
     Ok(_) => Ok(None),
     Err(e) if from_dockerd => {
       eprintln!("lodka-guest: {e}: Docker's proxy takes the port");
@@ -133,11 +143,11 @@ fn pick(args: &[String], from_dockerd: bool) -> Result<Option<Args>, String> {
 
 /// Asks PID 1 for lodka to listen on the port: the Mac's reason when it can't. Without an
 /// answer the proxy goes on: the port reaches the Mac once PID 1 finds it listening.
-fn ask(port: u16) -> Option<String> {
+fn ask(proto: Proto, port: u16) -> Option<String> {
   let ask = || -> io::Result<Option<String>> {
     let s = UnixStream::connect(agent::PROXY_SOCK)?;
     s.set_read_timeout(Some(ANSWER_WAIT))?;
-    writeln!(&s, "{}", Ctl::Bind(port))?;
+    writeln!(&s, "{}", Ctl::Bind(proto, port))?;
     let mut line = String::new();
     BufReader::new(&s).read_line(&mut line)?;
     match Ctl::parse(&line) {
@@ -311,7 +321,7 @@ mod tests {
     let a = "-proto tcp -host-ip 0.0.0.0 -host-port 8080 -container-ip 172.17.0.2 \
              -container-port 80 -use-listen-fd";
     let want = Args {
-      proto: "tcp".into(),
+      proto: Some(Proto::Tcp),
       host: "0.0.0.0:8080".parse().unwrap(),
       container: "172.17.0.2:80".parse().unwrap(),
       listen_fd: true,
@@ -320,8 +330,13 @@ mod tests {
 
     let a = "--proto=udp -host-ip :: -host-port 53 -container-ip fd00::2 -container-port=53";
     let a = Args::parse(&args(a)).unwrap();
-    assert_eq!((a.proto.as_str(), a.host, a.listen_fd), ("udp", "[::]:53".parse().unwrap(), false));
+    assert_eq!(
+      (a.proto, a.host, a.listen_fd),
+      (Some(Proto::Udp), "[::]:53".parse().unwrap(), false)
+    );
     assert_eq!(a.container, "[fd00::2]:53".parse().unwrap());
+    let sctp = "-proto sctp -host-ip :: -host-port 1 -container-ip fd00::2 -container-port 1";
+    assert_eq!(Args::parse(&args(sctp)).unwrap().proto, None);
 
     let ok = "-host-ip ::1 -host-port 1 -container-ip 172.17.0.2 -container-port 2";
     assert!(Args::parse(&args(ok)).is_ok());
@@ -345,7 +360,11 @@ mod tests {
     assert!(pick(&args(tcp), true).unwrap().is_some());
     let udp = "-proto udp -host-ip 0.0.0.0 -host-port 53 -container-ip 172.17.0.2 \
                -container-port 53";
-    assert_eq!(pick(&args(udp), true), Ok(None));
+    let udp_fd = format!("{udp} -use-listen-fd");
+    assert_eq!(pick(&args(&udp_fd), true).unwrap().unwrap().proto, Some(Proto::Udp));
+    assert_eq!(pick(&args(udp), true), Ok(None), "a socket of its own: an older dockerd");
+    let sctp = udp_fd.replace("udp", "sctp");
+    assert_eq!(pick(&args(&sctp), true), Ok(None));
 
     // A flag of a newer dockerd: Docker's proxy, made for it; by hand, an error.
     let newer = format!("{tcp} -new-flag x");

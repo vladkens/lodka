@@ -4,11 +4,13 @@
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use lodka_proto::Proto;
 
 fn cstr(s: &str) -> CString {
   CString::new(s).unwrap_or_default()
@@ -365,6 +367,96 @@ impl VsockListener {
 
 // MARK: Network
 
+/// A UDP socket, non-blocking, connected to `to` and never bound before: one bound alone is
+/// listed among the ports listened on (`listening`).
+pub fn udp_connect(to: SocketAddr) -> io::Result<UdpSocket> {
+  let family = if to.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
+  let kind = libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+  // SAFETY: a new socket; owned at once below.
+  let fd = unsafe { libc::socket(family, kind, 0) };
+  if fd < 0 {
+    return Err(io::Error::last_os_error());
+  }
+
+  // SAFETY: a fresh descriptor nothing else owns.
+  let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+  let rc = match to {
+    SocketAddr::V4(x) => {
+      let addr = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: x.port().to_be(),
+        sin_addr: libc::in_addr { s_addr: u32::from(*x.ip()).to_be() },
+        sin_zero: [0; 8],
+      };
+      let len = size_of_val(&addr) as libc::socklen_t;
+      // SAFETY: a valid sockaddr_in of `len` bytes.
+      unsafe { libc::connect(fd.as_raw_fd(), (&raw const addr).cast(), len) }
+    }
+    SocketAddr::V6(x) => {
+      let addr = libc::sockaddr_in6 {
+        sin6_family: libc::AF_INET6 as libc::sa_family_t,
+        sin6_port: x.port().to_be(),
+        sin6_flowinfo: 0,
+        sin6_addr: libc::in6_addr { s6_addr: x.ip().octets() },
+        sin6_scope_id: 0,
+      };
+      let len = size_of_val(&addr) as libc::socklen_t;
+      // SAFETY: a valid sockaddr_in6 of `len` bytes.
+      unsafe { libc::connect(fd.as_raw_fd(), (&raw const addr).cast(), len) }
+    }
+  };
+
+  check(rc, &format!("udp connect {to}"))?;
+  Ok(UdpSocket::from(fd))
+}
+
+/// An epoll instance: waits for any of many descriptors to be readable.
+pub struct Epoll(OwnedFd);
+
+impl Epoll {
+  pub fn new() -> io::Result<Epoll> {
+    // SAFETY: a new epoll instance; owned at once below.
+    let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if fd < 0 {
+      return Err(io::Error::last_os_error());
+    }
+
+    // SAFETY: a fresh descriptor nothing else owns.
+    Ok(Epoll(unsafe { OwnedFd::from_raw_fd(fd) }))
+  }
+
+  /// Watches `fd` until it closes: `wait` gives `id` while it has something to read.
+  pub fn add(&self, fd: &impl AsRawFd, id: u64) -> io::Result<()> {
+    let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: id };
+    // SAFETY: epoll_ctl reads one epoll_event.
+    let rc =
+      unsafe { libc::epoll_ctl(self.0.as_raw_fd(), libc::EPOLL_CTL_ADD, fd.as_raw_fd(), &mut ev) };
+    check(rc, "epoll_ctl")
+  }
+
+  /// The ids of the descriptors readable now, waiting up to `wait` for one; none on a signal.
+  pub fn wait(&self, ids: &mut Vec<u64>, wait: Duration) -> io::Result<()> {
+    let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 64];
+    // SAFETY: epoll_wait writes at most `evs.len()` events into `evs`.
+    let n = unsafe {
+      libc::epoll_wait(
+        self.0.as_raw_fd(),
+        evs.as_mut_ptr(),
+        evs.len() as i32,
+        wait.as_millis() as i32,
+      )
+    };
+    ids.clear();
+    match n {
+      n if n >= 0 => ids.extend(evs[..n as usize].iter().map(|x| x.u64)),
+      _ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+      _ => return Err(io::Error::last_os_error()),
+    }
+
+    Ok(())
+  }
+}
+
 /// The IPv4 address of interface `name`, once it has one.
 pub fn ipv4(name: &str) -> Option<Ipv4Addr> {
   let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -394,20 +486,25 @@ pub fn ipv4(name: &str) -> Option<Ipv4Addr> {
   }
 }
 
-/// The TCP ports listened on for every address or the loopback, those `agent::forward` reaches.
-/// From sock_diag(7), listeners alone: /proc/net/tcp lists connections too, and its 11 000
-/// TIME_WAIT lines after 20 000 requests, read every second, kept 3% of a CPU busy for a minute.
-pub fn listening_ports() -> Vec<u16> {
-  let mut ports: Vec<u16> = [libc::AF_INET, libc::AF_INET6]
-    .into_iter()
-    .filter_map(|x| listeners(x).ok())
-    .flatten()
-    .filter(|x| forwarded(x.ip()))
-    .map(|x| x.port())
-    .collect();
+/// The ports of a protocol listened on for every address or the loopback, those
+/// `agent::forward` reaches.
+pub fn listening_ports(proto: Proto) -> Vec<u16> {
+  let mut ports: Vec<u16> = listening(proto).into_iter().map(|x| x.port()).collect();
   ports.sort_unstable();
   ports.dedup();
   ports
+}
+
+/// Where sockets of a protocol listen on every address or the loopback: TCP's listeners, UDP's
+/// unconnected sockets. From sock_diag(7), those alone: /proc/net/tcp's 11 000 TIME_WAIT lines
+/// after 20 000 requests, read every second, kept 3% of a CPU busy for a minute.
+pub fn listening(proto: Proto) -> Vec<SocketAddr> {
+  [libc::AF_INET, libc::AF_INET6]
+    .into_iter()
+    .filter_map(|x| listeners(x, proto).ok())
+    .flatten()
+    .filter(|x| forwarded(x.ip()))
+    .collect()
 }
 
 /// Whether lodka forwards a port listened on at this address: every address or the loopback,
@@ -416,16 +513,19 @@ pub fn forwarded(ip: IpAddr) -> bool {
   ip.is_unspecified() || ip == Ipv4Addr::LOCALHOST || ip == Ipv6Addr::LOCALHOST
 }
 
-/// linux/sock_diag.h's request type; TCP_LISTEN, from linux/tcp.h, as a bit of `idiag_states`.
+/// linux/sock_diag.h's request type; TCP_LISTEN, from linux/tcp.h, as a bit of `idiag_states`,
+/// and TCP_CLOSE, a UDP socket's state until it connects.
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const LISTEN_STATE: u32 = 1 << 10;
+const CLOSE_STATE: u32 = 1 << 7;
 const NLMSG_HDRLEN: usize = 16;
 /// A dump's batches are 32 KiB at most: the kernel sizes them by the reader's buffer, up to that.
 const DIAG_BATCH: usize = 32 << 10;
 
-/// The addresses TCP sockets of a family (`AF_INET` or `AF_INET6`) listen on, from a sock_diag
-/// dump asked for the LISTEN state: the kernel then doesn't walk the connections at all.
-fn listeners(family: i32) -> io::Result<Vec<SocketAddr>> {
+/// The addresses sockets of a family (`AF_INET` or `AF_INET6`) and protocol listen on, from a
+/// sock_diag dump asked for the LISTEN state, the CLOSE one for UDP: the kernel then doesn't walk
+/// TCP's connections at all.
+fn listeners(family: i32, proto: Proto) -> io::Result<Vec<SocketAddr>> {
   // SAFETY: socket(2) with constant arguments; the descriptor is owned at once below.
   let fd = unsafe {
     libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, libc::NETLINK_SOCK_DIAG)
@@ -437,7 +537,7 @@ fn listeners(family: i32) -> io::Result<Vec<SocketAddr>> {
   // SAFETY: a fresh descriptor nothing else owns. A netlink socket that isn't connected sends
   // to the kernel, and each read takes one batch of the answer.
   let mut sock = fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-  sock.write_all(&diag_request(family))?;
+  sock.write_all(&diag_request(family, proto))?;
 
   let mut found = Vec::new();
   let mut buf = vec![0; DIAG_BATCH];
@@ -454,17 +554,22 @@ fn listeners(family: i32) -> io::Result<Vec<SocketAddr>> {
   }
 }
 
-/// A dump request for a family's listening TCP sockets: a netlink header, then
+/// A dump request for a family's listening sockets of a protocol: a netlink header, then
 /// `inet_diag_req_v2` (linux/inet_diag.h) with the socket id left zero.
-fn diag_request(family: i32) -> Vec<u8> {
+fn diag_request(family: i32, proto: Proto) -> Vec<u8> {
+  let (proto, state) = match proto {
+    Proto::Tcp => (libc::IPPROTO_TCP, LISTEN_STATE),
+    Proto::Udp => (libc::IPPROTO_UDP, CLOSE_STATE),
+  };
+
   let flags = (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16;
   let mut req = Vec::new();
   req.extend(72u32.to_ne_bytes()); // the whole message's length
   req.extend(SOCK_DIAG_BY_FAMILY.to_ne_bytes());
   req.extend(flags.to_ne_bytes());
   req.extend([0; 8]); // sequence number and port id
-  req.extend([family as u8, libc::IPPROTO_TCP as u8, 0, 0]);
-  req.extend(LISTEN_STATE.to_ne_bytes());
+  req.extend([family as u8, proto as u8, 0, 0]);
+  req.extend(state.to_ne_bytes());
   req.extend([0; 48]); // inet_diag_sockid
   req
 }
@@ -538,15 +643,45 @@ mod tests {
 
     let other = TcpListener::bind("127.0.0.2:0").unwrap();
     let six = TcpListener::bind("[::1]:0").unwrap();
-    let found = listeners(libc::AF_INET).unwrap();
+    let found = listeners(libc::AF_INET, Proto::Tcp).unwrap();
     assert!(found.contains(&l.local_addr().unwrap()), "{found:?}");
     assert!(found.contains(&other.local_addr().unwrap()), "{found:?}");
     assert!(!found.iter().any(|x| gone.contains(x)), "TIME_WAIT in {found:?}");
-    assert!(listeners(libc::AF_INET6).unwrap().contains(&six.local_addr().unwrap()));
+    assert!(listeners(libc::AF_INET6, Proto::Tcp).unwrap().contains(&six.local_addr().unwrap()));
 
-    let ports = listening_ports();
+    let ports = listening_ports(Proto::Tcp);
     assert!(ports.contains(&port) && ports.contains(&six.local_addr().unwrap().port()));
     assert!(!ports.contains(&other.local_addr().unwrap().port()), "127.0.0.2 isn't forwarded");
+  }
+
+  #[test]
+  fn udp_sockets_unconnected_alone() {
+    let any = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let six = UdpSocket::bind("[::1]:0").unwrap();
+    let other = UdpSocket::bind("127.0.0.2:0").unwrap();
+    let port = any.local_addr().unwrap().port();
+    let flow = udp_connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).unwrap();
+    let found = listening(Proto::Udp);
+    for x in [&any, &six] {
+      assert!(found.contains(&x.local_addr().unwrap()), "{found:?}");
+    }
+
+    assert!(!found.contains(&other.local_addr().unwrap()), "127.0.0.2 isn't forwarded");
+    assert!(!found.iter().any(|x| x.port() == flow.local_addr().unwrap().port()), "connected");
+    assert!(!listening_ports(Proto::Tcp).contains(&port));
+
+    // A flow's socket: readable once the port answers.
+    let ep = Epoll::new().unwrap();
+    ep.add(&flow, 7).unwrap();
+    let mut ids = Vec::new();
+    ep.wait(&mut ids, Duration::ZERO).unwrap();
+    assert!(ids.is_empty());
+    flow.send(b"x").unwrap();
+    let (_, from) = any.recv_from(&mut [0; 4]).unwrap();
+    assert_eq!(from, flow.local_addr().unwrap());
+    any.send_to(b"y", from).unwrap();
+    ep.wait(&mut ids, Duration::from_secs(5)).unwrap();
+    assert_eq!(ids, [7]);
   }
 
   fn message(kind: u16, body: &[u8]) -> Vec<u8> {
