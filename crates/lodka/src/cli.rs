@@ -67,7 +67,7 @@ pub fn start(cpus: Option<u32>, memory: Option<u32>, disk: Option<u32>) -> io::R
   let (files, notes) = dockerd::load()?;
   mkdir(&dirs::state_dir())?;
   dirs::save_agent(env::var_os("SSH_AUTH_SOCK"))?;
-  println!("⛵ Starting {}: {}", ui::bold("lodka"), s.sizes());
+  ui::outln!("⛵ Starting {}: {}", ui::bold("lodka"), s.sizes());
   notes.into_iter().for_each(ui::warn);
 
   let exe = signed()?;
@@ -121,7 +121,7 @@ fn refused() {
 fn point_docker(sock: &Path) {
   if let Err(e) = context::add(sock) {
     ui::warn(format!("the Docker context: {e}; use the socket instead:"));
-    println!("  {}", ui::cmd(format!("export DOCKER_HOST=unix://{}", sock.display())));
+    ui::outln!("  {}", ui::cmd(format!("export DOCKER_HOST=unix://{}", sock.display())));
     return;
   }
 
@@ -177,7 +177,7 @@ pub fn stop(force: bool) -> io::Result<()> {
 /// when it started. Never wakes a sleeping VM, nor asks Docker: the VM writes its state.
 pub fn status() -> io::Result<()> {
   let s = Settings::load()?;
-  let field = |name: &str, value: &str| println!("  {} {value}", ui::dim(format!("{name:<8}")));
+  let field = |name: &str, value: &str| ui::outln!("  {} {value}", ui::dim(format!("{name:<8}")));
   let pid = running();
   let asleep = pid.is_some() && dirs::asleep();
 
@@ -187,14 +187,14 @@ pub fn status() -> io::Result<()> {
   match pid {
     Some(pid) if asleep => {
       let pid = ui::dim(format!("pid {pid}, for {}", since.unwrap_or_default()));
-      println!("{} {} {pid}", ui::dim("●"), ui::bold("asleep"));
+      ui::outln!("{} {} {pid}", ui::dim("●"), ui::bold("asleep"));
     }
     Some(pid) => {
       let up = since.map(|x| format!(", up {x}"));
       let pid = ui::dim(format!("pid {pid}{}", up.unwrap_or_default()));
-      println!("{} {} {pid}", ui::green("●"), ui::bold("running"));
+      ui::outln!("{} {} {pid}", ui::green("●"), ui::bold("running"));
     }
-    None => println!("{} {}", ui::dim("○"), ui::bold("stopped")),
+    None => ui::outln!("{} {}", ui::dim("○"), ui::bold("stopped")),
   }
 
   let used = fs::metadata(dirs::disk_file()).map(|x| x.blocks() * 512).unwrap_or(0) as f64;
@@ -373,8 +373,7 @@ pub fn delete(force: bool) -> io::Result<()> {
     }
 
     let ask = "Delete the VM's disk with all images, containers and volumes, and its sizes?";
-    print!("{} {} [y/N] ", ui::yellow("?"), ui::bold(ask));
-    io::stdout().flush()?;
+    ui::out(format_args!("{} {} [y/N] ", ui::yellow("?"), ui::bold(ask)));
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;
     if !matches!(line.trim(), "y" | "Y" | "yes") {
