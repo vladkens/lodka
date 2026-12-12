@@ -1,3 +1,5 @@
+Done: 2026-12-12
+
 # What an idle VM costs the Mac
 
 An idle lodka with no containers took 500 MiB of the Mac and 0.7% of a core with 47 wakeups a second (M2, 4 CPUs, 8 GiB, 0.3.0), against 0.3% for OrbStack. Cut what pays and breaks nothing, measured, for the VM awake (VM sleep, which stops it with no containers, is another change). Done when the footprint at 10 s, 2 min and 5 min, the idle CPU and wakeups are measured on M2 before and after, with no containers and with postgres, redis and nginx, and the loaded case is no worse.
@@ -29,9 +31,13 @@ An idle lodka with no containers took 500 MiB of the Mac and 0.7% of a core with
 - [x] 1. Measure the baseline on M2: footprint, CPU, wakeups; where the guest's memory and wakeups go.
 - [x] 2. Try each candidate on M2 and keep what pays.
 - [x] 3. The changes kept, with their tests.
-- [ ] 4. On M2 with the branch's build: before and after, idle and with a stack; the compat cases the changes touch.
+- [x] 4. On M2 with the branch's build: before and after, idle and with a stack; the compat cases the changes touch.
 
 ## Checks
 
 - `make check`, `make test`; the guest crate's tests in the guest.
 - On M2: `lodka _vm`'s footprint at 10 s, 2 min and 5 min after the start, its CPU and wakeups (`proc_pid_rusage`), with no containers and with postgres, redis and nginx; `docker run`, `lodka ssh`, Rosetta, `lodka stop`; compat M1, M2, M3, B1, B2, K1, F8, F13, F15, S4, P11.
+
+## Result
+
+Checked on M2 (macOS 27.2.1) with the v0.4.0 release PR's build from CI, which has this with #41 and #43–#46, against v0.3.0, 2 CPUs and 4 GiB, sleep off: with no containers `lodka _vm` takes 318, 318 and 319 MB at 10 s, 2 min and 5 min after the start (v0.3.0: 431, 431, 433); with postgres, redis and nginx 550, 548 and 389 MB (667, 660, 663), the trim's floor working from the third minute; after pulling alpine and nginx 337 MB at 5 min (559). Compat M1, M2, M3, B1, B2, K1, F8, F13, F15, S4 and P11 pass in the full run, and the guest crate's tests pass in the guest with a temp folder on its disk.
