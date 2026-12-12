@@ -1,6 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! Thin wrappers over the Linux calls PID 1 needs: mounts, vsock sockets, the clock, addresses.
 
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -487,9 +488,11 @@ pub fn ipv4(name: &str) -> Option<Ipv4Addr> {
 }
 
 /// The ports of a protocol listened on for every address or the loopback, those
-/// `agent::forward` reaches.
+/// `agent::forward` reaches, but for this process's own sockets.
 pub fn listening_ports(proto: Proto) -> Vec<u16> {
-  let mut ports: Vec<u16> = listening(proto).into_iter().map(|x| x.port()).collect();
+  let own = own_sockets();
+  let mut ports: Vec<u16> =
+    sockets(proto).filter(|x| !own.contains(&x.1)).map(|x| x.0.port()).collect();
   ports.sort_unstable();
   ports.dedup();
   ports
@@ -499,11 +502,25 @@ pub fn listening_ports(proto: Proto) -> Vec<u16> {
 /// unconnected sockets. From sock_diag(7), those alone: /proc/net/tcp's 11 000 TIME_WAIT lines
 /// after 20 000 requests, read every second, kept 3% of a CPU busy for a minute.
 pub fn listening(proto: Proto) -> Vec<SocketAddr> {
+  sockets(proto).map(|x| x.0).collect()
+}
+
+/// Those sockets' addresses and inodes.
+fn sockets(proto: Proto) -> impl Iterator<Item = (SocketAddr, u32)> {
   [libc::AF_INET, libc::AF_INET6]
     .into_iter()
-    .filter_map(|x| listeners(x, proto).ok())
+    .filter_map(move |x| listeners(x, proto).ok())
     .flatten()
-    .filter(|x| forwarded(x.ip()))
+    .filter(|x| forwarded(x.0.ip()))
+}
+
+/// The inodes of this process's sockets: /proc/self/fd links each to `socket:[inode]`.
+fn own_sockets() -> HashSet<u32> {
+  let Ok(dir) = fs::read_dir("/proc/self/fd") else { return HashSet::new() };
+  dir
+    .flatten()
+    .filter_map(|x| fs::read_link(x.path()).ok())
+    .filter_map(|x| x.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok())
     .collect()
 }
 
@@ -522,10 +539,10 @@ const NLMSG_HDRLEN: usize = 16;
 /// A dump's batches are 32 KiB at most: the kernel sizes them by the reader's buffer, up to that.
 const DIAG_BATCH: usize = 32 << 10;
 
-/// The addresses sockets of a family (`AF_INET` or `AF_INET6`) and protocol listen on, from a
-/// sock_diag dump asked for the LISTEN state, the CLOSE one for UDP: the kernel then doesn't walk
-/// TCP's connections at all.
-fn listeners(family: i32, proto: Proto) -> io::Result<Vec<SocketAddr>> {
+/// The addresses and inodes of the sockets of a family (`AF_INET` or `AF_INET6`) and protocol
+/// that listen, from a sock_diag dump asked for the LISTEN state, the CLOSE one for UDP: the
+/// kernel then doesn't walk TCP's connections at all.
+fn listeners(family: i32, proto: Proto) -> io::Result<Vec<(SocketAddr, u32)>> {
   // SAFETY: socket(2) with constant arguments; the descriptor is owned at once below.
   let fd = unsafe {
     libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, libc::NETLINK_SOCK_DIAG)
@@ -575,7 +592,7 @@ fn diag_request(family: i32, proto: Proto) -> Vec<u8> {
 }
 
 /// Adds a batch of a sock_diag dump's sockets to `found`: whether it was the dump's last.
-fn parse_diag(mut batch: &[u8], found: &mut Vec<SocketAddr>) -> io::Result<bool> {
+fn parse_diag(mut batch: &[u8], found: &mut Vec<(SocketAddr, u32)>) -> io::Result<bool> {
   let bad = || io::Error::new(io::ErrorKind::InvalidData, "sock_diag: a message cut short");
   while !batch.is_empty() {
     let head = batch.get(..NLMSG_HDRLEN).ok_or_else(bad)?;
@@ -599,16 +616,17 @@ fn parse_diag(mut batch: &[u8], found: &mut Vec<SocketAddr>) -> io::Result<bool>
   Ok(false)
 }
 
-/// The local address of an `inet_diag_msg`: its family, then the port and address in network
-/// order (`inet_diag_sockid`).
-fn diag_addr(msg: &[u8]) -> Option<SocketAddr> {
+/// The local address and inode of an `inet_diag_msg`: its family, then the port and address in
+/// network order (`inet_diag_sockid`); the inode after the 48 bytes of that and 16 more.
+fn diag_addr(msg: &[u8]) -> Option<(SocketAddr, u32)> {
   let port = u16::from_be_bytes(msg.get(4..6)?.try_into().ok()?);
   let ip = match i32::from(*msg.first()?) {
     libc::AF_INET => IpAddr::from(<[u8; 4]>::try_from(msg.get(8..12)?).ok()?),
     _ => IpAddr::from(<[u8; 16]>::try_from(msg.get(8..24)?).ok()?),
   };
 
-  Some(SocketAddr::new(ip, port))
+  let inode = u32::from_ne_bytes(msg.get(68..72)?.try_into().ok()?);
+  Some((SocketAddr::new(ip, port), inode))
 }
 
 #[cfg(test)]
@@ -643,15 +661,19 @@ mod tests {
 
     let other = TcpListener::bind("127.0.0.2:0").unwrap();
     let six = TcpListener::bind("[::1]:0").unwrap();
-    let found = listeners(libc::AF_INET, Proto::Tcp).unwrap();
+    let addrs = |family| -> Vec<SocketAddr> {
+      listeners(family, Proto::Tcp).unwrap().into_iter().map(|x| x.0).collect()
+    };
+    let found = addrs(libc::AF_INET);
     assert!(found.contains(&l.local_addr().unwrap()), "{found:?}");
     assert!(found.contains(&other.local_addr().unwrap()), "{found:?}");
     assert!(!found.iter().any(|x| gone.contains(x)), "TIME_WAIT in {found:?}");
-    assert!(listeners(libc::AF_INET6, Proto::Tcp).unwrap().contains(&six.local_addr().unwrap()));
+    assert!(addrs(libc::AF_INET6).contains(&six.local_addr().unwrap()));
 
-    let ports = listening_ports(Proto::Tcp);
-    assert!(ports.contains(&port) && ports.contains(&six.local_addr().unwrap().port()));
-    assert!(!ports.contains(&other.local_addr().unwrap().port()), "127.0.0.2 isn't forwarded");
+    let found = listening(Proto::Tcp);
+    assert!(found.contains(&l.local_addr().unwrap()) && found.contains(&six.local_addr().unwrap()));
+    assert!(!found.contains(&other.local_addr().unwrap()), "127.0.0.2 isn't forwarded");
+    assert!(!listening_ports(Proto::Tcp).contains(&port), "this process's own");
   }
 
   #[test]
@@ -668,6 +690,7 @@ mod tests {
 
     assert!(!found.contains(&other.local_addr().unwrap()), "127.0.0.2 isn't forwarded");
     assert!(!found.iter().any(|x| x.port() == flow.local_addr().unwrap().port()), "connected");
+    assert!(!listening_ports(Proto::Udp).contains(&port), "this process's own");
     assert!(!listening_ports(Proto::Tcp).contains(&port));
 
     // A flow's socket: readable once the port answers.
@@ -693,26 +716,28 @@ mod tests {
     x
   }
 
-  fn diag_msg(family: i32, ip: &[u8], port: u16) -> Vec<u8> {
+  fn diag_msg(family: i32, ip: &[u8], port: u16, inode: u32) -> Vec<u8> {
     let mut x = vec![family as u8, 10, 0, 0];
     x.extend(port.to_be_bytes());
     x.extend([0; 2]);
     x.extend(ip);
-    x.resize(72, 0);
+    x.resize(68, 0);
+    x.extend(inode.to_ne_bytes());
     x
   }
 
   #[test]
   fn diag_batches() {
-    let mut batch = message(SOCK_DIAG_BY_FAMILY, &diag_msg(libc::AF_INET, &[0; 4], 8080));
-    let six = diag_msg(libc::AF_INET6, &Ipv6Addr::LOCALHOST.octets(), 443);
+    let mut batch = message(SOCK_DIAG_BY_FAMILY, &diag_msg(libc::AF_INET, &[0; 4], 8080, 7));
+    let six = diag_msg(libc::AF_INET6, &Ipv6Addr::LOCALHOST.octets(), 443, 9);
     batch.extend(message(SOCK_DIAG_BY_FAMILY, &six));
     let mut found = Vec::new();
     assert!(!parse_diag(&batch, &mut found).unwrap(), "more batches to come");
 
     let done = message(libc::NLMSG_DONE as u16, &[0; 4]);
     assert!(parse_diag(&done, &mut found).unwrap());
-    let want = [SocketAddr::from(([0; 4], 8080)), SocketAddr::from((Ipv6Addr::LOCALHOST, 443))];
+    let want =
+      [(SocketAddr::from(([0; 4], 8080)), 7), (SocketAddr::from((Ipv6Addr::LOCALHOST, 443)), 9)];
     assert_eq!(found, want);
 
     let refused = message(libc::NLMSG_ERROR as u16, &(-libc::ENOENT).to_ne_bytes());
