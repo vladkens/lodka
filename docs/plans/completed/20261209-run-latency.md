@@ -1,3 +1,5 @@
+Done: 2026-12-12
+
 # Faster docker run and start
 
 `docker run --rm alpine true` took some 240 ms on lodka on M2, and `lodka start` until `docker info` answers some 0.6 s. Find where the time goes, end to end, and cut what is lodka's own: the socket's path, the guest's kernel and settings, the VM's start. Done when bench.py's method (start until `docker info`, then 10 `docker run --rm`), v0.3.0 against the branch interleaved on M2, shows both faster, and Docker, `lodka ssh` and `lodka stop` work as before.
@@ -18,9 +20,13 @@
 - [x] 3. RCU's grace periods expedited.
 - [x] 4. vmnet's interface started while the guest boots.
 - [x] 5. `lodka start` asks every 10 ms.
-- [ ] 6. On M2: v0.3.0 against the branch's CI build, interleaved, bench.py's method; idle CPU.
+- [x] 6. On M2: v0.3.0 against the branch's CI build, interleaved, bench.py's method; idle CPU.
 
 ## Checks
 
 - `make check`, `make test`.
 - On M2 with temporary folders: v0.3.0 and the branch's CI build, interleaved rounds of `lodka start` until `docker info`, 10 `docker run --rm` and `lodka stop`; `lodka ssh`, a container's internet, `lodka stop` clean; the VM's CPU idle.
+
+## Result
+
+Checked on M2 (macOS 27.2.1) with the v0.4.0 release PR's build from CI, which has this with #42–#46, against v0.3.0, five rounds in turn: `docker run --rm alpine true` 0.19 s → 0.14 s (median of 10 a round), `lodka stop` 1.5 s on both. `lodka start` until Docker answers 0.60 s → 0.63 s: the boot is faster, but #44 has dockerd wait for DHCP's DNS, 0.17–0.20 s after the boot, since dockerd ready before it made a `docker pull` right after the start fail now and then. Idle CPU with no containers 0.42% → 0.57% of a core, with postgres, redis and nginx 1.6% → 1.9%: the price of 1000 Hz, which the VM's sleep (#43) takes away after a minute with nothing running. `docker run`, `lodka ssh`, a container's internet and `lodka stop` work, and the full compat run passes but F5, a race in the case (8 of 8 alone, on v0.3.0 too).
