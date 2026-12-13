@@ -2,7 +2,8 @@
 //! What `lodka start` fixes in the Docker CLI's config.json that another Docker left behind: a
 //! credentials helper that is gone, as Docker Desktop's `desktop` is once Docker Desktop is, and
 //! Homebrew's `compose` and `buildx`, which the CLI finds only when the file names their folder.
-//! Each change goes in the place of the text it changes, the rest of the file as it was.
+//! The file goes back as the Docker CLI writes it, which `docker context use` in `lodka start` has
+//! just done.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -10,7 +11,9 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
-use lodka_proto::json;
+use serde::Serialize;
+use serde_json::Value;
+use serde_json::ser::PrettyFormatter;
 
 use crate::bad;
 
@@ -54,7 +57,7 @@ pub fn fix(dir: &Path) -> io::Result<Said> {
   };
 
   let (new, said) = plan(&text, &mac).map_err(|e| bad(format!("{}: {e}", path.display())))?;
-  if new != text {
+  if let Some(new) = new {
     write(&path, &new)?;
   }
 
@@ -73,47 +76,26 @@ struct Mac<'a> {
   brew: String,
 }
 
-/// config.json's text with lodka's fixes, and what to tell the person.
-fn plan(text: &str, mac: &Mac) -> Result<(String, Said), String> {
-  let file = text;
+/// config.json's text with lodka's fixes, None when it has none, and what to tell the person.
+fn plan(text: &str, mac: &Mac) -> Result<(Option<String>, Said), String> {
   let text = if text.trim().is_empty() { "{}" } else { text };
-  let members = json::members(text)?;
-  // The last of a key, as the Docker CLI's Go decoder takes it.
-  let get = |key: &str| members.iter().rev().find(|x| x.0 == key).map(|x| json::value(x.1));
+  // Of a duplicated key the last stays, as the Docker CLI's Go decoder takes it.
+  let mut config = match serde_json::from_str(text).map_err(|e| e.to_string())? {
+    Value::Object(x) => x,
+    _ => return Err("not a JSON object".into()),
+  };
+
   let mut said = Said::default();
-  let mut edits = Vec::new();
+  let mut switched = Vec::new();
 
   // Logins: a helper that is gone fails every pull, and made old CLIs send them to Docker Hub.
-  let mut helpers = Vec::new();
-  if let Some(v) = get("credsStore") {
-    helpers.push(("credsStore".to_string(), v));
+  if let Some(v) = config.get_mut("credsStore") {
+    helper("credsStore".into(), v, mac, &mut said, &mut switched);
   }
 
-  if let Some(Ok(registries)) = get("credHelpers").map(json::members) {
-    for (registry, member) in registries {
-      helpers.push((format!("credHelpers' {registry}"), json::value(member)));
-    }
-  }
-
-  let mut switched = Vec::new();
-  for (what, v) in helpers {
-    let Some(name) = json::string(v).filter(|x| !x.is_empty() && !(mac.helper)(x)) else {
-      continue;
-    };
-
-    if name == DESKTOP && (mac.helper)(KEYCHAIN) {
-      edits.push((at(text, v), v.len(), quote(KEYCHAIN)));
-      switched.push(what);
-    } else if name == DESKTOP {
-      said.missing.push(format!(
-        "{what} in config.json is Docker Desktop's docker-credential-desktop, which is gone, so \
-         docker pull fails: brew install docker-credential-helper, then lodka start again"
-      ));
-    } else {
-      said.missing.push(format!(
-        "{what} in config.json names docker-credential-{name}, which isn't installed, so docker \
-         pull fails"
-      ));
+  if let Some(Value::Object(registries)) = config.get_mut("credHelpers") {
+    for (registry, v) in registries {
+      helper(format!("credHelpers' {registry}"), v, mac, &mut said, &mut switched);
     }
   }
 
@@ -126,22 +108,21 @@ fn plan(text: &str, mac: &Mac) -> Result<(String, Said), String> {
   }
 
   // Plugins: Homebrew's folder is one the CLI looks in only when config.json names it.
-  let extra = get("cliPluginsExtraDirs");
-  let dirs: Vec<String> =
-    extra.and_then(json::items).unwrap_or_default().into_iter().filter_map(json::string).collect();
+  let dirs: Vec<&str> = match config.get("cliPluginsExtraDirs") {
+    Some(Value::Array(x)) => x.iter().filter_map(Value::as_str).collect(),
+    _ => Vec::new(),
+  };
+
   let searched: Vec<&str> =
-    dirs.iter().map(String::as_str).chain([mac.own.as_str()]).chain(SYSTEM_PLUGINS).collect();
+    dirs.into_iter().chain([mac.own.as_str()]).chain(SYSTEM_PLUGINS).collect();
   let lost: Vec<_> =
     PLUGINS.into_iter().filter(|(x, _)| !searched.iter().any(|d| (mac.plugin)(d, x))).collect();
   let (found, gone): (Vec<_>, Vec<_>) =
     lost.into_iter().partition(|&(x, _)| (mac.plugin)(&mac.brew, x));
   if !found.is_empty() {
-    match extra {
-      None => edits.push(add_member(text, &members, "cliPluginsExtraDirs", &mac.brew)),
-      Some(v) => match json::items(v) {
-        Some(items) => edits.push(add_item(text, v, &items, &mac.brew)),
-        None => return Err("cliPluginsExtraDirs isn't an array of folders".into()),
-      },
+    match config.entry("cliPluginsExtraDirs").or_insert_with(|| Value::Array(Vec::new())) {
+      Value::Array(x) => x.push(mac.brew.as_str().into()),
+      _ => return Err("cliPluginsExtraDirs isn't an array of folders".into()),
     }
 
     let names: Vec<&str> = found.iter().map(|x| x.0).collect();
@@ -161,63 +142,39 @@ fn plan(text: &str, mac: &Mac) -> Result<(String, Said), String> {
     ));
   }
 
-  if edits.is_empty() {
-    return Ok((file.to_string(), said));
+  if said.changed.is_empty() {
+    return Ok((None, said));
   }
 
-  // From the end, so each edit's place stays where it was found.
-  let mut out = text.to_string();
-  edits.sort_by_key(|x| std::cmp::Reverse(x.0));
-  for (i, len, with) in edits {
-    out.replace_range(i..i + len, &with);
-  }
-
-  Ok((out, said))
+  // In the Docker CLI's own way of writing it: a tab a level, no newline at the end.
+  let mut out = Vec::new();
+  let mut json =
+    serde_json::Serializer::with_formatter(&mut out, PrettyFormatter::with_indent(b"\t"));
+  config.serialize(&mut json).map_err(|e| e.to_string())?;
+  Ok((Some(String::from_utf8_lossy(&out).into_owned()), said))
 }
 
-/// Where `part`, a slice of `text`, starts in it.
-fn at(text: &str, part: &str) -> usize {
-  part.as_ptr() as usize - text.as_ptr() as usize
-}
+/// Switches a login helper `v` that is gone from Docker Desktop's to the Keychain's, or says it
+/// is missing.
+fn helper(what: String, v: &mut Value, mac: &Mac, said: &mut Said, switched: &mut Vec<String>) {
+  let Some(name) = v.as_str().filter(|x| !x.is_empty() && !(mac.helper)(x)) else {
+    return;
+  };
 
-/// A new last member of the object `text` is, in the tabs the Docker CLI writes.
-fn add_member(
-  text: &str,
-  members: &[(String, &str)],
-  key: &str,
-  dir: &str,
-) -> (usize, usize, String) {
-  let member = format!("{}: [\n\t\t{}\n\t]", quote(key), quote(dir));
-  match members.last() {
-    Some((_, last)) => (at(text, last) + last.len(), 0, format!(",\n\t{member}")),
-    None => {
-      let (open, close) = (text.find('{').unwrap_or(0), text.rfind('}').unwrap_or(text.len()));
-      (open, close + 1 - open, format!("{{\n\t{member}\n}}"))
-    }
+  if name == DESKTOP && (mac.helper)(KEYCHAIN) {
+    *v = KEYCHAIN.into();
+    switched.push(what);
+  } else if name == DESKTOP {
+    said.missing.push(format!(
+      "{what} in config.json is Docker Desktop's docker-credential-desktop, which is gone, so \
+       docker pull fails: brew install docker-credential-helper, then lodka start again"
+    ));
+  } else {
+    said.missing.push(format!(
+      "{what} in config.json names docker-credential-{name}, which isn't installed, so docker \
+       pull fails"
+    ));
   }
-}
-
-/// A new last item of the array `value` is.
-fn add_item(text: &str, value: &str, items: &[&str], dir: &str) -> (usize, usize, String) {
-  match items.last() {
-    Some(last) => (at(text, last) + last.len(), 0, format!(",\n\t\t{}", quote(dir))),
-    None => (at(text, value), value.len(), format!("[\n\t\t{}\n\t]", quote(dir))),
-  }
-}
-
-/// A JSON string.
-fn quote(s: &str) -> String {
-  let mut out = String::from('"');
-  for c in s.chars() {
-    match c {
-      '"' | '\\' => out.extend(['\\', c]),
-      c if c < ' ' => out += &format!("\\u{:04x}", c as u32),
-      c => out.push(c),
-    }
-  }
-
-  out.push('"');
-  out
 }
 
 /// Homebrew's folder of Docker CLI plugins: its prefix's lib/docker/cli-plugins.
@@ -269,68 +226,69 @@ mod tests {
   const BOTH: [(&str, &str); 2] = [(BREW, "compose"), (BREW, "buildx")];
 
   /// A Mac with these helpers on the PATH and plugins in these folders, as (folder, name).
-  fn plan_on(text: &str, helpers: &[&str], plugins: &[(&str, &str)]) -> (String, Said) {
+  fn plan_on(text: &str, helpers: &[&str], plugins: &[(&str, &str)]) -> (Option<Value>, Said) {
     let mac = Mac {
       helper: &|x| helpers.contains(&x),
       plugin: &|d, x| plugins.contains(&(d, x)),
       own: OWN.into(),
       brew: BREW.into(),
     };
-    plan(text, &mac).unwrap()
+    let (new, said) = plan(text, &mac).unwrap();
+    (new.map(|x| serde_json::from_str(&x).unwrap()), said)
   }
 
   #[test]
   fn switches_docker_desktops_helper_to_the_keychains() {
-    let text = "{\n\t\"auths\": {},\n\t\"credsStore\": \"desktop\",\n\t\"currentContext\": \
-                \"lodka\",\n\t\"credHelpers\": {\"gcr.io\": \"gcloud\", \"r.io\": \"desktop\"}\n}";
+    let text = r#"{"auths": {"r.io": {}}, "credsStore": "desktop", "currentContext": "lodka",
+      "credHelpers": {"gcr.io": "gcloud", "r.io": "desktop"}}"#;
     let (new, said) = plan_on(text, &["osxkeychain", "gcloud"], &THERE);
     let want = text.replace("\"desktop\"", "\"osxkeychain\"");
-    assert_eq!(new, want);
+    assert_eq!(new, Some(serde_json::from_str(&want).unwrap()));
     assert_eq!(said.changed.len(), 1);
     assert!(said.changed[0].starts_with("credsStore and credHelpers' r.io from Docker Desktop"));
     assert!(said.missing.is_empty());
-    assert_eq!(plan_on(&new, &["osxkeychain", "gcloud"], &THERE), (new.clone(), Said::default()));
+    assert_eq!(plan_on(&want, &["osxkeychain", "gcloud"], &THERE), (None, Said::default()));
   }
 
   #[test]
   fn says_what_to_install_for_a_helper_it_cant_switch() {
     let text = r#"{"credsStore": "desktop", "credHelpers": {"gcr.io": "gcloud"}}"#;
     let (new, said) = plan_on(text, &[], &THERE);
-    assert_eq!(new, text);
+    assert_eq!(new, None);
     assert!(said.missing[0].contains("brew install docker-credential-helper"));
     let gcr = "credHelpers' gcr.io in config.json names docker-credential-gcloud, which isn't \
                installed";
     assert!(said.missing[1].starts_with(gcr), "{}", said.missing[1]);
     // A helper that is there stays as it is.
-    assert_eq!(plan_on(text, &["desktop", "gcloud"], &THERE), (text.to_string(), Said::default()));
+    assert_eq!(plan_on(text, &["desktop", "gcloud"], &THERE), (None, Said::default()));
   }
 
   #[test]
   fn adds_homebrews_plugins_once() {
-    let text = "{\n\t\"currentContext\": \"lodka\"\n}";
-    let (new, said) = plan_on(text, &[], &BOTH);
+    let mac =
+      Mac { helper: &|_| false, plugin: &|d, _| d == BREW, own: OWN.into(), brew: BREW.into() };
+    let (new, said) = plan("{\"currentContext\": \"lodka\", \"x\": [1, {}]}", &mac).unwrap();
+    // As the Docker CLI writes it: a tab a level, no newline at the end.
     let want = format!(
-      "{{\n\t\"currentContext\": \"lodka\",\n\t\"cliPluginsExtraDirs\": [\n\t\t\"{BREW}\"\n\t]\n}}"
+      "{{\n\t\"cliPluginsExtraDirs\": [\n\t\t\"{BREW}\"\n\t],\n\t\"currentContext\": \"lodka\",\n\t\"x\": \
+       [\n\t\t1,\n\t\t{{}}\n\t]\n}}"
     );
-    assert_eq!(new, want);
+    assert_eq!(new.as_deref(), Some(want.as_str()));
     assert_eq!(
       said.changed,
       ["cliPluginsExtraDirs got Homebrew's plugin folder, for docker compose and docker buildx"]
     );
-    assert_eq!(plan_on(&new, &[], &BOTH), (new.clone(), Said::default()));
+    assert_eq!(plan_on(&want, &[], &BOTH), (None, Said::default()));
 
     // Into the array there, after what it names; an empty file or object gets the member.
-    let text = r#"{"cliPluginsExtraDirs": ["/x"], "a": 1}"#;
-    let new = plan_on(text, &[], &BOTH).0;
-    assert_eq!(new, format!("{{\"cliPluginsExtraDirs\": [\"/x\",\n\t\t\"{BREW}\"], \"a\": 1}}"));
-    let new = plan_on(r#"{"cliPluginsExtraDirs": []}"#, &[], &BOTH).0;
-    assert_eq!(new, format!("{{\"cliPluginsExtraDirs\": [\n\t\t\"{BREW}\"\n\t]}}"));
-    for text in ["", " {} \n"] {
-      let new = plan_on(text, &[], &BOTH).0;
-      assert!(new.contains(&format!("{{\n\t\"cliPluginsExtraDirs\": [\n\t\t\"{BREW}\"\n\t]\n}}")));
-      json::members(&new).unwrap();
-      // With nothing to add, it stays as it was, an empty file too.
-      assert_eq!(plan_on(text, &[], &THERE), (text.to_string(), Said::default()));
+    let new = plan_on(r#"{"cliPluginsExtraDirs": ["/x"], "a": 1}"#, &[], &BOTH).0;
+    let want = format!(r#"{{"cliPluginsExtraDirs": ["/x", "{BREW}"], "a": 1}}"#);
+    assert_eq!(new, Some(serde_json::from_str(&want).unwrap()));
+    let ours = format!(r#"{{"cliPluginsExtraDirs": ["{BREW}"]}}"#);
+    for text in ["", " {} \n", r#"{"cliPluginsExtraDirs": []}"#] {
+      assert_eq!(plan_on(text, &[], &BOTH).0, Some(serde_json::from_str(&ours).unwrap()));
+      // With nothing to add, nothing is written, an empty file staying one.
+      assert_eq!(plan_on(text, &[], &THERE), (None, Said::default()));
     }
   }
 
@@ -338,7 +296,7 @@ mod tests {
   fn changes_the_last_of_a_key_as_docker_reads_it() {
     let text = r#"{"credsStore": "gone", "credsStore": "desktop"}"#;
     let (new, said) = plan_on(text, &["osxkeychain"], &THERE);
-    assert_eq!(new, r#"{"credsStore": "gone", "credsStore": "osxkeychain"}"#);
+    assert_eq!(new, Some(serde_json::from_str(r#"{"credsStore": "osxkeychain"}"#).unwrap()));
     assert!(said.missing.is_empty());
   }
 
@@ -347,10 +305,10 @@ mod tests {
     let text = r#"{"cliPluginsExtraDirs": ["/Applications/Docker.app/x"]}"#;
     let found =
       [("/Applications/Docker.app/x", "compose"), ("/usr/local/lib/docker/cli-plugins", "buildx")];
-    assert_eq!(plan_on(text, &[], &found), (text.to_string(), Said::default()));
+    assert_eq!(plan_on(text, &[], &found), (None, Said::default()));
 
     let (new, said) = plan_on(text, &[], &[(BREW, "compose")]);
-    assert!(new.contains(BREW));
+    assert!(new.unwrap().to_string().contains(BREW));
     assert_eq!(said.missing, ["no docker buildx: brew install docker-buildx"]);
     let said = plan_on("{}", &[], &[]).1;
     assert_eq!(
@@ -363,7 +321,9 @@ mod tests {
   fn keeps_a_file_it_cant_read() {
     let mac =
       Mac { helper: &|_| false, plugin: &|_, _| false, own: String::new(), brew: BREW.into() };
-    assert!(plan("{\"a\": ", &mac).unwrap_err().starts_with("line 1, column 7"));
+    let err = plan("{\"a\": ", &mac).unwrap_err();
+    assert!(err.contains("line 1 column"), "{err}");
+    assert_eq!(plan("[]", &mac).unwrap_err(), "not a JSON object");
     let bad = r#"{"cliPluginsExtraDirs": "/x"}"#;
     let mac = Mac { plugin: &|d, _| d == BREW, ..mac };
     assert!(plan(bad, &mac).unwrap_err().contains("isn't an array"));
