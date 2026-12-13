@@ -14,8 +14,8 @@ Two things break the Docker CLI for people who move to lodka from Docker Desktop
 
 ## Tasks
 
-- [x] 1. `lodka_proto::json`: a member's value, a string, an array's items, each a slice of the text.
-- [x] 2. The fix in `docker_config.rs`, called from `point_docker`; the readme; unit tests: keys and order kept, other helpers untouched, a second run changes nothing.
+- [x] 1. config.json read and written with serde_json (it was `lodka_proto::json`'s slices until the person chose a library, 2026-12-13).
+- [x] 2. The fix in `docker_config.rs`, called from `point_docker`; the readme; unit tests: other keys and helpers kept, the CLI's tabs, a second run changes nothing.
 - [x] 3. On M2: the checks below, with v0.4.0 and with the branch.
 
 ## Checks
@@ -27,6 +27,6 @@ Two things break the Docker CLI for people who move to lodka from Docker Desktop
 
 On M2 (macOS 27.2.1, Homebrew's docker 29.8.0, compose 5.5.1, buildx 0.37.0), 2 CPUs and 4 GiB, folders under `/private/tmp`. v0.4.0: with a fresh `DOCKER_CONFIG`, `docker compose version` and `docker buildx version` are unknown commands after `lodka start`, and a cache-mount build fails with "the buildx component is missing"; with credsStore `desktop`, `docker pull` fails with `docker-credential-desktop: executable file not found`, osxkeychain on the PATH or not, and `lodka start` says nothing.
 
-The branch, with main's guest, the last run on its final commit: `lodka start` adds Homebrew's folder to cliPluginsExtraDirs and says so; compose, buildx and the cache-mount build work. With credsStore `desktop` and no helper, it warns with the `brew install` and leaves the helper; the pull still fails, as said. With osxkeychain from docker-credential-helpers 0.9.13 on the PATH, credsStore and credHelpers' `gcr.io` become `osxkeychain`, `auths` and the order kept, the file still 0600, and `docker pull` works. A second `lodka start` leaves each file byte for byte the same and says nothing. `docker run`, `lodka ssh` and `lodka stop` work. compat S5 and S6 pass with the branch and fail with v0.4.0, their steps run by hand.
+The branch on serde_json, with main's guest (ff69b36), the last run on its final commit: `lodka start` adds Homebrew's folder to cliPluginsExtraDirs and says so; compose, buildx and the cache-mount build work. With credsStore `desktop` and no helper, it warns with the `brew install` and leaves the helper; the pull still fails, as said. With osxkeychain from docker-credential-helpers 0.9.13 on the PATH, credsStore and credHelpers' `gcr.io` become `osxkeychain`, `auths` kept, the file in tabs and still 0600, and `docker pull` works. A second `lodka start` leaves each file byte for byte the same and says nothing. What lodka reads is the CLI's own file: when `docker context use` changes the current context, the CLI writes config.json again in its own order and tabs, drops keys it doesn't know, and replaces a file that isn't JSON ("WARNING: Error parsing config file"), so lodka's own byte-for-byte edits kept nothing the CLI hadn't already rewritten. `docker run`, `lodka ssh` and `lodka stop` work. compat S5 and S6 pass with the branch and fail with v0.4.0, their steps run by hand.
 
 pr-gate found that the temp file was readable by others until its mode was set, that a missing config.json with nothing to fix became `{}`, that a missing CLI also hid the `DOCKER_HOST` warning, that the first of a duplicated key was changed where Docker reads the last, and that two starts at once shared one temp file; each is fixed. Not checked: a Mac with Docker Desktop and logins in its Keychain (neither Mac has one), so that osxkeychain finds Docker Desktop's logins is from osxkeychain's lookup by address, not a test; where it doesn't, one `docker login` stores the login again.
