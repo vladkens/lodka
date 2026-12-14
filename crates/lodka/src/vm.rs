@@ -40,7 +40,7 @@ use lodka_vmm::vsock::{self, Connector, Listener, Vsock};
 
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir};
 use crate::ports::{self, ACCEPT_AGAIN, Dial, Ports};
-use crate::{bad, dockerd, share};
+use crate::{bad, dockerd, exe, share};
 
 /// How often the guest's clock is set from the Mac's.
 const TIME_EVERY: Duration = Duration::from_secs(30);
@@ -446,8 +446,11 @@ fn rosetta(on: bool, queues: usize) -> (Option<Fs>, String) {
 
 /// What `lodka _vm` keeps open across exec into the next one in its process: the VM's lock, held
 /// all along, so no `stop` or `delete` gets in between; the data disk, whose flock keeps a VM of
-/// other folders off it; and Docker's socket, with the connections waiting on it.
+/// other folders off it; and Docker's socket, with the connections waiting on it. After
+/// `brew upgrade` the next one is the new version: these and `exec`'s variables keep their form.
 struct Kept {
+  /// The binary this process runs.
+  ran: Option<exe::Id>,
   disk: Option<File>,
   docker: Option<UnixListener>,
   /// Last, as the fields drop in order: `lodka stop` returns once the lock is free, and a
@@ -474,15 +477,16 @@ impl Kept {
   fn take() -> io::Result<Kept> {
     let fds = env::var(KEPT_VAR).unwrap_or_default();
     let fds: Vec<RawFd> = fds.split(',').filter_map(|x| x.parse().ok()).collect();
+    let ran = env::current_exe().ok().and_then(|x| exe::id(&x));
     let k = match fds[..] {
       // SAFETY: the descriptors the process before this one left open for this one, each once.
       [lock, disk, docker] => unsafe {
         let (disk, docker) = (File::from_raw_fd(disk), UnixListener::from_raw_fd(docker));
-        Kept { lock: File::from_raw_fd(lock), disk: Some(disk), docker: Some(docker) }
+        Kept { ran, lock: File::from_raw_fd(lock), disk: Some(disk), docker: Some(docker) }
       },
       _ => {
         let lock = dirs::lock()?.ok_or_else(|| bad("the VM runs already"))?;
-        Kept { lock, disk: None, docker: None }
+        Kept { ran, lock, disk: None, docker: None }
       }
     };
 
@@ -492,8 +496,9 @@ impl Kept {
     Ok(k)
   }
 
-  /// Runs the next `lodka _vm` in this process with what is kept open. Returns only when exec
-  /// fails, as when `brew upgrade` took this binary away.
+  /// Runs the next `lodka _vm` in this process with what is kept open, by the path `lodka start`
+  /// ran this one by: after `brew upgrade`, Homebrew's link leads to the new version, which is
+  /// signed first, as `lodka start` signs it. Returns only when that fails.
   fn exec(&self, next: Next) -> io::Error {
     let (disk, docker) = match (&self.disk, &self.docker) {
       (Some(disk), Some(docker)) => (disk.as_raw_fd(), docker.as_raw_fd()),
@@ -513,6 +518,17 @@ impl Kept {
       Err(e) => return e,
     };
 
+    let again = |e: io::Error| {
+      io::Error::new(e.kind(), format!("{}: {e}; lodka start runs the VM again", exe.display()))
+    };
+    if exe::id(&exe) != self.ran {
+      match exe::sign(&exe) {
+        Ok(true) => eprintln!("lodka: signed {} for the VM", exe.display()),
+        Ok(false) => {}
+        Err(e) => return again(e),
+      }
+    }
+
     let mut c = Command::new(&exe);
     let fds: Vec<String> = fds.iter().map(|x| x.to_string()).collect();
     c.arg("_vm").env(KEPT_VAR, fds.join(","));
@@ -531,8 +547,7 @@ impl Kept {
       Next::Wake => c.env_remove(ASLEEP_VAR).env_remove(dirs::OLD_FILES_VAR),
     };
 
-    let e = c.exec();
-    io::Error::new(e.kind(), format!("{}: {e}; lodka start runs the VM again", exe.display()))
+    again(c.exec())
   }
 }
 

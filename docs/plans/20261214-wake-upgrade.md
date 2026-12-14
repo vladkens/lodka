@@ -4,10 +4,10 @@ Two bugs found before v0.5.0. The guest's clock stands still while the Mac sleep
 
 ## Tasks
 
-- [ ] 1. The time thread looks every 2 s for the Mac's clock moving apart from `Instant`, which stands still in sleep as the guest's clock does, and sends the time at once; every 30 s as before.
-- [ ] 2. `lodka start` runs `lodka _vm` by the path it was run by, not the binary's real one, so the next `lodka _vm` in the process is whatever that path is then: Homebrew's link, after an upgrade the new version.
-- [ ] 3. Before that exec, a binary other than the one running is signed with the entitlements, as `lodka start` signs itself.
-- [ ] 4. Docs: how-it-works (the time, the upgrade), compat's T1 steps.
+- [x] 1. The time thread looks every 2 s for the Mac's clock moving apart from `Instant`, which stands still in sleep as the guest's clock does, and sends the time at once; every 30 s as before.
+- [x] 2. `lodka start` runs `lodka _vm` by the path it was run by, not the binary's real one, so the next `lodka _vm` in the process is whatever that path is then: Homebrew's link, after an upgrade the new version.
+- [x] 3. Before that exec, a binary other than the one running is signed with the entitlements, as `lodka start` signs itself.
+- [x] 4. Docs: how-it-works (the time, the upgrade), compat's T1 steps.
 - [ ] 5. On the test Mac: a Homebrew-like install upgraded under a sleeping VM and under an awake one; `docker run`, `lodka ssh`, `lodka stop`; then the full `compat.py run`.
 
 ## Checks
