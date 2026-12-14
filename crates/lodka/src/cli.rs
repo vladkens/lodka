@@ -18,7 +18,7 @@ use lodka_vmm::fs::Class;
 
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir, running};
 use crate::share::{Device, Folder};
-use crate::{bad, context, dockerd, share, ui};
+use crate::{bad, context, docker_config, dockerd, share, ui};
 
 const START_WAIT: Duration = Duration::from_secs(120);
 /// How often `start` asks whether Docker answers. Once dockerd's socket is there, a ping waits
@@ -117,7 +117,8 @@ fn refused() {
   }
 }
 
-/// Makes lodka Docker's current context and says what in this shell still sends Docker elsewhere.
+/// Makes lodka Docker's current context, fixes what another Docker left in the CLI's config, and
+/// says what in this shell still sends Docker elsewhere.
 fn point_docker(sock: &Path) {
   if let Err(e) = context::add(sock) {
     ui::warn(format!("the Docker context: {e}; use the socket instead:"));
@@ -125,12 +126,29 @@ fn point_docker(sock: &Path) {
     return;
   }
 
-  match context::make_current() {
-    Ok(()) => ui::ok(format!("Docker context set to {}", ui::bold(context::NAME))),
+  let cli = match context::make_current() {
+    Ok(()) => {
+      ui::ok(format!("Docker context set to {}", ui::bold(context::NAME)));
+      true
+    }
     Err(e) if e.kind() == io::ErrorKind::NotFound => {
       ui::warn("no Docker CLI to talk to the VM: brew install docker");
+      false
     }
-    Err(e) => ui::warn(e),
+    Err(e) => {
+      ui::warn(e);
+      true
+    }
+  };
+
+  match cli.then(|| docker_config::fix(&context::docker_dir())) {
+    Some(Ok(said)) => {
+      let path = context::docker_dir().join("config.json");
+      said.changed.into_iter().for_each(|x| ui::ok(format!("{}: {x}", path.display())));
+      said.missing.into_iter().for_each(ui::warn);
+    }
+    Some(Err(e)) => ui::warn(format!("{e}; lodka left it as it is")),
+    None => {}
   }
 
   if let Some(x) = context::overridden(sock) {

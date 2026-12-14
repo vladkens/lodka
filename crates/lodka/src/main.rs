@@ -7,6 +7,7 @@ mod args;
 mod cli;
 mod context;
 mod dirs;
+mod docker_config;
 mod dockerd;
 mod ports;
 mod share;
