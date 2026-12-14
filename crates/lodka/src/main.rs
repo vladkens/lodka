@@ -9,6 +9,7 @@ mod context;
 mod dirs;
 mod docker_config;
 mod dockerd;
+mod names;
 mod ports;
 mod share;
 mod ui;

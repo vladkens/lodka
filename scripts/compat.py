@@ -810,6 +810,18 @@ def n8(t: Lab):
 # MARK: DNS
 
 
+@case("D2", "Names from the Mac's /etc/hosts", "feature")
+def d2(t: Lab):
+    """broadcasthost, which a Mac's /etc/hosts has from the start: vmnet's DNS answers it
+    SERVFAIL."""
+    if "broadcasthost" not in Path("/etc/hosts").read_text(errors="replace"):
+        raise Skip("no broadcasthost in this Mac's /etc/hosts")
+
+    r = t.docker("run", "--rm", ALPINE, "getent", "hosts", "broadcasthost")
+    got = trim(out(r), 100) or "nothing"
+    return r.stdout.split()[:1] == ["255.255.255.255"], f"getent hosts broadcasthost → {got}"
+
+
 @case("D3", "The Mac's DNS search domains", "feature")
 def d3(t: Lab):
     mac = sorted(
@@ -1774,17 +1786,10 @@ manual(
     "D1",
     "Split DNS of a VPN",
     """
-A VPN with its own resolver for a domain (/etc/resolver/<domain>) is needed:
-dscacheutil -q host -a name <internal name>; docker run --rm alpine nslookup <internal name>
-Expected: the same address.""",
-)
-manual(
-    "D2",
-    "Names from the Mac's /etc/hosts",
-    """
-Add `10.9.8.7 lodka-hosts-test.example` to /etc/hosts (sudo), then:
-docker run --rm alpine nslookup lodka-hosts-test.example
-Expected: 10.9.8.7 (Lima's host resolver gives it; vmnet's DNS may not).""",
+A VPN with a resolver of its own for its domain (`scutil --dns` lists it with that domain), and
+a name only that resolver has: dscacheutil -q host -a name <name>; then
+docker run --rm alpine getent hosts <name>
+Expected: the same address: lodka asks the Mac's own resolver for a name's A and AAAA.""",
 )
 manual(
     "R2",

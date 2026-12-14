@@ -1,10 +1,11 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! The Mac as containers reach it, `host.docker.internal`: its address on the shared network, the
 //! guest's gateway, whose TCP iptables redirects here and lodka joins to the Mac's localhost, and
-//! whose DNS answers the name here and passes the rest on to the Mac's.
+//! whose DNS answers the name here, A and AAAA lookups from the Mac's resolver through lodka, and
+//! the rest from vmnet's DNS.
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
@@ -13,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use lodka_proto::HOST_PORT;
+use lodka_proto::{DNS_PORT, HOST_PORT, Lookup};
 
 use crate::{log, sys};
 
@@ -27,8 +28,19 @@ pub static ADDR: OnceLock<Ipv4Addr> = OnceLock::new();
 const MARK: u32 = 0x6c6f_646b; // "lodk"
 /// How long the answer stays in a resolver's cache: the address is the VM's for its run.
 const TTL: u32 = 60;
+/// How long an answer from the Mac's resolver may be cached: it gives no TTL, and caches itself.
+const MAC_TTL: u32 = 10;
+/// The longest answer over UDP with no EDNS (RFC 1035 4.2.1): records past it are left out.
+const UDP_MAX: usize = 512;
+const A: u16 = 1;
+const AAAA: u16 = 28;
+const ANY: u16 = 255;
+const IN: u16 = 1;
 /// How long a query passed on waits for the Mac's DNS, as musl's resolver waits in all.
 const DNS_WAIT: Duration = Duration::from_secs(5);
+/// How long lodka may take to answer from the Mac's resolver: well short of musl's 5 s for a
+/// lookup, so vmnet's DNS has time to answer instead.
+const MAC_WAIT: Duration = Duration::from_secs(2);
 /// The queries passed on at once, a thread each; past it they're dropped, and asked again.
 const DNS_FLIGHT: usize = 256;
 static FLIGHT: AtomicUsize = AtomicUsize::new(0);
@@ -174,7 +186,13 @@ fn dns(s: Arc<UdpSocket>, gw: Ipv4Addr) {
 
     let (q, s) = (q.to_vec(), s.clone());
     let run = move || {
-      pass(&s, &q, from, SocketAddr::from((gw, 53)));
+      match ask_mac(&q) {
+        Some(rep) => {
+          let _ = s.send_to(&rep, from);
+        }
+        None => pass(&s, &q, from, SocketAddr::from((gw, 53))),
+      }
+
       FLIGHT.fetch_sub(1, Ordering::AcqRel);
     };
     if thread::Builder::new().spawn(run).is_err() {
@@ -205,13 +223,16 @@ fn pass(s: &UdpSocket, q: &[u8], from: SocketAddr, to: SocketAddr) {
   let _ = ask();
 }
 
-/// The answer to a query (RFC 1035 4.1) for `NAME`: its A record, `ip`, and no record of any
-/// other type, as the name has no IPv6 address. None for any other query, which the Mac's DNS
-/// answers.
-fn answer(q: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
-  const A: u16 = 1;
-  const ANY: u16 = 255;
-  const IN: u16 = 1;
+/// A query's one question (RFC 1035 4.1.2): its name in lowercase, its type and class, and where
+/// it ends. None for anything but a standard query with one question.
+struct Question {
+  name: Vec<u8>,
+  kind: u16,
+  class: u16,
+  end: usize,
+}
+
+fn question(q: &[u8]) -> Option<Question> {
   let u16_at = |i: usize| Some(u16::from_be_bytes(q.get(i..i + 2)?.try_into().ok()?));
   let flags = u16_at(2)?;
   // A standard query, not an answer, with one question.
@@ -241,33 +262,95 @@ fn answer(q: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
     i += len;
   }
 
-  let (kind, class) = (u16_at(i)?, u16_at(i + 2)?);
-  if name != NAME.as_bytes() {
-    return None;
-  }
+  Some(Question { name, kind: u16_at(i)?, class: u16_at(i + 2)?, end: i + 4 })
+}
 
-  let found = matches!(kind, A | ANY) && class == IN;
-  // The question as asked, its letters' case too, which a resolver may check.
-  let question = &q[12..i + 4];
-  // An answer (QR), from the name's own server (AA), recursion as asked (RD) and offered (RA).
-  let flags = 0x8000 | 0x0400 | (flags & 0x0100) | 0x0080;
+/// The answer to `q`, whose question is `x`: a record for each of `ips` that fits a UDP answer,
+/// from the name's own server, `own` (AA). Not marked cut short (TC): a client would ask again
+/// over TCP, which goes to vmnet's DNS, and it hasn't the Mac's names.
+fn reply(q: &[u8], x: &Question, own: bool, ips: &[IpAddr], ttl: u32) -> Vec<u8> {
+  // An answer (QR), recursion as asked (RD) and offered (RA).
+  let flags = 0x8000 | (own as u16) << 10 | (u16::from_be_bytes([q[2], q[3]]) & 0x0100) | 0x0080;
   let mut rep = q[..2].to_vec();
-  for x in [flags, 1, found as u16, 0, 0] {
+  for x in [flags, 1, 0, 0, 0] {
     rep.extend(x.to_be_bytes());
   }
 
-  rep.extend(question);
-  if found {
+  // The question as asked, its letters' case too, which a resolver may check.
+  rep.extend(&q[12..x.end]);
+  let mut count = 0u16;
+  for ip in ips {
+    let (kind, data) = match ip {
+      IpAddr::V4(ip) => (A, ip.octets().to_vec()),
+      IpAddr::V6(ip) => (AAAA, ip.octets().to_vec()),
+    };
+
+    if rep.len() + 12 + data.len() > UDP_MAX {
+      break;
+    }
+
     // The name by a pointer to the question's, at 12.
     rep.extend([0xc0, 12]);
-    rep.extend(A.to_be_bytes());
+    rep.extend(kind.to_be_bytes());
     rep.extend(IN.to_be_bytes());
-    rep.extend(TTL.to_be_bytes());
-    rep.extend(4u16.to_be_bytes());
-    rep.extend(ip.octets());
+    rep.extend(ttl.to_be_bytes());
+    rep.extend((data.len() as u16).to_be_bytes());
+    rep.extend(data);
+    count += 1;
   }
 
-  Some(rep)
+  rep[6..8].copy_from_slice(&count.to_be_bytes());
+  rep
+}
+
+/// The answer to a query for `NAME`: its A record, `ip`, and no record of any other type, as the
+/// name has no IPv6 address. None for any other query.
+fn answer(q: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
+  let x = question(q).filter(|x| x.name == NAME.as_bytes())?;
+  let found = matches!(x.kind, A | ANY) && x.class == IN;
+  let ips = if found { vec![IpAddr::V4(ip)] } else { vec![] };
+  Some(reply(q, &x, true, &ips, TTL))
+}
+
+/// The answer to an A or AAAA query from the Mac's resolver, through lodka; None for any other
+/// query, or when lodka can't tell, which vmnet's DNS answers then.
+fn ask_mac(q: &[u8]) -> Option<Vec<u8>> {
+  let x = question(q).filter(|x| matches!(x.kind, A | AAAA) && x.class == IN)?;
+  let name = std::str::from_utf8(&x.name).ok().filter(|x| lodka_proto::is_dns_name(x))?;
+  let ask = || -> io::Result<String> {
+    let mut v = sys::vsock_connect(DNS_PORT)?;
+    v.set_read_timeout(Some(MAC_WAIT))?;
+    writeln!(v, "{}", lodka_proto::lookup_line(x.kind == AAAA, name))?;
+    let mut line = String::new();
+    v.read_to_string(&mut line)?;
+    Ok(line)
+  };
+
+  // No name: vmnet's DNS says it too, or that the name has other records only.
+  match Lookup::parse(&ask().ok()?)? {
+    Lookup::Found(ips) => Some(reply(q, &x, false, &for_guest(&ips, x.kind)?, MAC_TTL)),
+    Lookup::NoName | Lookup::Failed(_) => None,
+  }
+}
+
+/// A name's addresses on the Mac the guest reaches, of the type asked for: not the Mac's loopback
+/// or link-local ones. None for an IPv4 answer of the loopback alone, `localhost`'s or lvh.me's:
+/// the guest's own loopback, as vmnet's DNS answers.
+fn for_guest(ips: &[IpAddr], kind: u16) -> Option<Vec<IpAddr>> {
+  let mut out = Vec::new();
+  for &ip in ips {
+    let reached = match ip {
+      IpAddr::V4(x) => kind == A && !x.is_loopback(),
+      IpAddr::V6(x) => kind == AAAA && !x.is_loopback() && !x.is_unicast_link_local(),
+    };
+
+    if reached && !out.contains(&ip) {
+      out.push(ip);
+    }
+  }
+
+  let loopback = ips.iter().any(|x| matches!(x, IpAddr::V4(x) if x.is_loopback()));
+  (kind != A || !out.is_empty() || !loopback).then_some(out)
 }
 
 #[cfg(test)]
@@ -322,6 +405,40 @@ mod tests {
     for n in 0..q.len() - 11 {
       assert_eq!(answer(&q[..n], ip), None, "{n} bytes");
     }
+  }
+
+  #[test]
+  fn answers_from_the_macs_resolver() {
+    let ips = ["127.0.0.1", "10.0.0.5", "127.0.0.2", "::1", "fe80::1", "fd00::5", "192.168.64.1"];
+    let ips: Vec<IpAddr> = ips.map(|x| x.parse().unwrap()).to_vec();
+    let v4: Vec<IpAddr> = ["10.0.0.5", "192.168.64.1"].map(|x| x.parse().unwrap()).to_vec();
+    assert_eq!(for_guest(&ips, A), Some(v4.clone()), "the Mac's own name");
+    assert_eq!(for_guest(&ips, AAAA), Some(vec!["fd00::5".parse::<IpAddr>().unwrap()]));
+    // `localhost`: vmnet's DNS answers its A; none for its AAAA, which musl takes.
+    let local: Vec<IpAddr> = ["127.0.0.1", "::1"].map(|x| x.parse().unwrap()).to_vec();
+    assert_eq!(for_guest(&local, A), None);
+    assert_eq!(for_guest(&local, AAAA), Some(vec![]));
+
+    let q = query("Some.Host.Test", A);
+    let x = question(&q).unwrap();
+    assert_eq!((x.name.as_slice(), x.kind, x.class), (&b"some.host.test"[..], A, IN));
+    let rep = reply(&q, &x, false, &v4, MAC_TTL);
+    assert_eq!(&rep[..12], [0xab, 0xcd, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0]);
+    let rr = &rep[x.end..];
+    assert_eq!(&rr[..16], [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 10, 0, 4, 10, 0, 0, 5]);
+    assert_eq!(&rr[16..], [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 10, 0, 4, 192, 168, 64, 1]);
+
+    let rep = reply(&q, &x, false, &[], MAC_TTL);
+    assert_eq!(&rep[..12], [0xab, 0xcd, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0], "no data");
+    assert_eq!(rep.len(), x.end);
+
+    // As many as fit in 512 bytes.
+    let many: Vec<IpAddr> = (0..64).map(|i| IpAddr::V4(Ipv4Addr::new(10, 0, 0, i))).collect();
+    let rep = reply(&q, &x, false, &many, MAC_TTL);
+    assert_eq!(rep[2], 0x81, "not cut short");
+    let n = u16::from_be_bytes([rep[6], rep[7]]) as usize;
+    assert!(rep.len() <= UDP_MAX && rep.len() + 16 > UDP_MAX, "{}", rep.len());
+    assert_eq!(rep.len(), x.end + n * 16);
   }
 
   #[test]

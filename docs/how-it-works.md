@@ -25,7 +25,16 @@
   but for the DNS port, to lodka-guest, which dials lodka over vsock with the port; lodka
   connects to it on the Mac's 127.0.0.1, else ::1, so a server on the Mac's localhost answers,
   and a port nothing listens on resets the connection. DNS queries to the Mac go to lodka-guest
-  too, which answers the name and passes the rest on. UDP and ping to it reach the Mac itself.
+  too, which answers the name, and asks lodka over vsock for any other name's A and AAAA records:
+  lodka looks it up as the Mac's programs do (`getaddrinfo`), so /etc/hosts, a VPN's domains and
+  mDNS's `.local` names resolve, which vmnet's DNS answers SERVFAIL or NXDOMAIN. The Mac's
+  loopback and link-local addresses are left out of an answer; a name for its 127.0.0.1 alone
+  (`localhost`) goes to vmnet's DNS, which means the container itself. A name with addresses of
+  one family answers none of the other, not no name, which would lose both to musl; an IPv6
+  lookup that takes over a second, as macOS's does over mDNS for a `.local` name in /etc/hosts,
+  answers none that way too, as musl gives up at 5 s. Other queries, names lodka finds none for
+  and those it can't answer go to vmnet's DNS. UDP and ping to the Mac's address reach the Mac
+  itself.
 - The Mac's SSH agent: the guest listens at `/run/host-services/ssh-auth.sock`, made before
   dockerd starts a container that mounts it; each connection goes over vsock to the Mac, where
   lodka connects anew to the agent `lodka start` saved (`agent` in the state folder), so one that

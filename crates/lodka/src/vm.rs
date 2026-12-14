@@ -26,8 +26,8 @@ use std::time::{Duration, Instant};
 use std::{env, thread};
 
 use lodka_proto::{
-  AGENT_PORT, CONTROL_PORT, Ctl, DOCKER_PORT, FILES_PORT, FORWARD_PORT, HOST_PORT, POWEROFF_WAIT,
-  Port, Proto, ROSETTA_ARG, ROSETTA_TAG,
+  AGENT_PORT, CONTROL_PORT, Ctl, DNS_PORT, DOCKER_PORT, FILES_PORT, FORWARD_PORT, HOST_PORT,
+  POWEROFF_WAIT, Port, Proto, ROSETTA_ARG, ROSETTA_TAG,
 };
 use lodka_vmm::balloon::Balloon;
 use lodka_vmm::blk::Blk;
@@ -40,7 +40,7 @@ use lodka_vmm::vsock::{self, Connector, Listener, Vsock};
 
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir};
 use crate::ports::{self, ACCEPT_AGAIN, Dial, Ports};
-use crate::{bad, dockerd, share};
+use crate::{bad, dockerd, names, share};
 
 /// How often the guest's clock is set from the Mac's; it stands still while the Mac sleeps.
 const TIME_EVERY: Duration = Duration::from_secs(30);
@@ -216,6 +216,7 @@ pub fn serve() -> io::Result<()> {
     }),
   );
   listeners.insert(HOST_PORT, reach());
+  listeners.insert(DNS_PORT, look_up());
 
   listeners.insert(AGENT_PORT, Box::new(agent));
   listeners.insert(FILES_PORT, give_once(files.clone()));
@@ -646,6 +647,21 @@ fn reach() -> Listener {
     let run = move || {
       if let Err(e) = ports::reach(a) {
         eprintln!("lodka: host.docker.internal: {e}");
+      }
+    };
+    thread::Builder::new().spawn(run)?;
+    Ok(b)
+  })
+}
+
+/// The guest's lookups of a name, each on a thread of its own: the Mac's resolver may take
+/// seconds, mDNS's for a `.local` name no one has.
+fn look_up() -> Listener {
+  Box::new(|| {
+    let (a, b) = vsock::pair()?;
+    let run = move || {
+      if let Err(e) = names::serve(a) {
+        eprintln!("lodka: dns: {e}");
       }
     };
     thread::Builder::new().spawn(run)?;

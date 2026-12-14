@@ -2,8 +2,8 @@
 //! The wire between lodka on the Mac and lodka-guest in its VM: vsock ports, control lines, a UDP
 //! port's datagrams, how long a power off takes, what the kernel command line tells the guest:
 //! the shared folders, the Mac's time zone and the path of its Docker socket, which both sides
-//! walk alike; and the files lodka gives the guest at boot: dockerd's daemon.json and
-//! certificates.
+//! walk alike; the files lodka gives the guest at boot: dockerd's daemon.json and
+//! certificates; and the Mac's answer to a name the guest looks up.
 
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -33,6 +33,9 @@ pub const HOST_PORT: u32 = 1028;
 /// The guest dials this for each connection to the SSH agent's socket in the VM; lodka joins it
 /// to the Mac's agent.
 pub const AGENT_PORT: u32 = 1029;
+/// The guest dials this for each A or AAAA lookup a container or the guest makes, and sends a
+/// `lookup_line`; lodka answers a `Lookup` line, from the Mac's resolver.
+pub const DNS_PORT: u32 = 1030;
 
 /// How long the guest gives dockerd to stop the containers as it powers off: systemd's default
 /// stop timeout, which Docker's unit keeps. dockerd stops them all at once, each within its own
@@ -111,6 +114,75 @@ pub fn forward_line(proto: Proto, addr: SocketAddr) -> String {
 pub fn parse_forward(line: &str) -> Option<(Proto, SocketAddr)> {
   let (addr, proto) = Proto::split(line);
   Some((proto, addr.parse().ok()?))
+}
+
+/// What the Mac's resolver gives for a name, as its own programs find it: /etc/hosts, a VPN's
+/// domains and mDNS's `.local` are part of it, which vmnet's DNS leaves out.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Lookup {
+  /// The name's addresses, which may have none of the family asked for.
+  Found(Vec<IpAddr>),
+  /// No such name.
+  NoName,
+  /// The resolver couldn't tell, in its words.
+  Failed(String),
+}
+
+impl std::fmt::Display for Lookup {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Lookup::Found(ips) => {
+        let ips: Vec<_> = ips.iter().map(|x| x.to_string()).collect();
+        write!(f, "found {}", ips.join(" "))
+      }
+      Lookup::NoName => write!(f, "noname"),
+      // One line, whatever the resolver says.
+      Lookup::Failed(why) => write!(f, "failed {}", why.replace('\n', " ")),
+    }
+  }
+}
+
+impl Lookup {
+  pub fn parse(line: &str) -> Option<Lookup> {
+    let line = line.trim_end();
+    let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
+    match cmd {
+      "found" => {
+        Some(Lookup::Found(arg.split_whitespace().map(|x| x.parse().ok()).collect::<Option<_>>()?))
+      }
+      "noname" => Some(Lookup::NoName),
+      "failed" => Some(Lookup::Failed(arg.to_string())),
+      _ => None,
+    }
+  }
+}
+
+/// The line the guest sends on DNS_PORT: the record it asks for, `a` or `aaaa` (`v6`), and the
+/// name.
+pub fn lookup_line(v6: bool, name: &str) -> String {
+  format!("{} {name}", if v6 { "aaaa" } else { "a" })
+}
+
+/// What `lookup_line` wrote, its name one to look up.
+pub fn parse_lookup_line(line: &str) -> Option<(bool, &str)> {
+  let (kind, name) = line.trim_end().split_once(' ')?;
+  let v6 = match kind {
+    "a" => false,
+    "aaaa" => true,
+    _ => return None,
+  };
+
+  is_dns_name(name).then_some((v6, name))
+}
+
+/// Whether `name` is one to look up: at most 253 bytes, of labels of 1 to 63 letters, digits,
+/// `-` and `_`, joined by dots. No other ever goes to the Mac's resolver.
+pub fn is_dns_name(name: &str) -> bool {
+  let label = |x: &str| {
+    (1..=63).contains(&x.len())
+      && x.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+  };
+  name.len() <= 253 && name.split('.').all(label)
 }
 
 /// One line on the control channel. Host to guest: `Time`, `Key`, `Poweroff`, `Bound`, `Sleep`;
@@ -761,6 +833,44 @@ mod tests {
       "refused/udp x",
     ] {
       assert_eq!(Ctl::parse(x), None, "{x}");
+    }
+  }
+
+  #[test]
+  fn lookup_lines() {
+    let ips = vec!["192.168.1.5".parse().unwrap(), "fd00::1".parse().unwrap()];
+    for x in [Lookup::Found(ips), Lookup::Found(vec![]), Lookup::NoName] {
+      assert_eq!(Lookup::parse(&x.to_string()), Some(x.clone()), "{x}");
+    }
+
+    let failed = Lookup::Failed("nodename nor\nservname".into());
+    assert_eq!(failed.to_string(), "failed nodename nor servname");
+    let want = Lookup::Failed("nodename nor servname".into());
+    assert_eq!(Lookup::parse(&format!("{failed}\n")), Some(want));
+    assert_eq!(Lookup::parse("found 1.2.3.4 nope"), None);
+    assert_eq!(Lookup::parse("what"), None);
+  }
+
+  #[test]
+  fn lookups_asked() {
+    for (v6, name) in [(false, "example.com"), (true, "mele.local")] {
+      assert_eq!(parse_lookup_line(&format!("{}\n", lookup_line(v6, name))), Some((v6, name)));
+    }
+
+    for x in ["", "a", "a ", "mx example.com", "a a b", "aaaa .", "example.com"] {
+      assert_eq!(parse_lookup_line(x), None, "{x:?}");
+    }
+  }
+
+  #[test]
+  fn names_to_look_up() {
+    for x in ["example.com", "broadcasthost", "my_host.local", "a-b.c-d.e", &"a".repeat(63)] {
+      assert!(is_dns_name(x), "{x}");
+    }
+
+    let long = ["a"; 128].join(".");
+    for x in ["", ".", "a..b", ".a", "a.", "a b", "a\0b", "ä.com", &"a".repeat(64), &long] {
+      assert!(!is_dns_name(x), "{x:?}");
     }
   }
 
