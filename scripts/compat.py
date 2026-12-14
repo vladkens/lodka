@@ -1766,9 +1766,10 @@ manual(
     "N6",
     "A VPN with a smaller MTU turned on after lodka start",
     """
-Start lodka with the VPN off, then connect a WireGuard or AnyConnect VPN:
+A VPN that takes all traffic, with a smaller MTU than the Wi-Fi's (`route -n get 1.1.1.1`
+shows it), connected after lodka start; then: grep mtu ~/.local/state/lodka/lodka.log
 docker run --rm alpine wget -qO /dev/null https://speed.cloudflare.com/__down?bytes=50000000
-Expected: ok with no stall over a minute.""",
+Expected: lodka.log says `mtu <the VPN's>` within seconds, and the download ends in a minute.""",
 )
 manual(
     "D1",

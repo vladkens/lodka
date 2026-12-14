@@ -587,6 +587,33 @@ pub fn mark(s: &impl AsRawFd, mark: u32) -> io::Result<()> {
   check(rc, "SO_MARK")
 }
 
+/// Sets interface `name`'s MTU, which Linux takes up to the one its card offered; whether it
+/// changed.
+pub fn set_mtu(name: &str, mtu: u16) -> io::Result<bool> {
+  let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+  // SAFETY: an ifreq zeroed, then its name filled within IFNAMSIZ less the NUL; the ioctls read
+  // and write that ifreq alone.
+  unsafe {
+    let mut req: libc::ifreq = std::mem::zeroed();
+    if name.len() >= req.ifr_name.len() {
+      return Err(io::Error::other(format!("{name}: too long a name")));
+    }
+
+    for (to, &b) in req.ifr_name.iter_mut().zip(name.as_bytes()) {
+      *to = b as libc::c_char;
+    }
+
+    check(libc::ioctl(s.as_raw_fd(), libc::SIOCGIFMTU as _, &mut req), "SIOCGIFMTU")?;
+    if req.ifr_ifru.ifru_mtu == i32::from(mtu) {
+      return Ok(false);
+    }
+
+    req.ifr_ifru.ifru_mtu = mtu.into();
+    check(libc::ioctl(s.as_raw_fd(), libc::SIOCSIFMTU as _, &req), "SIOCSIFMTU")?;
+    Ok(true)
+  }
+}
+
 /// Closes a TCP connection with a reset rather than an end, as a refused one ends for its client.
 pub fn reset(s: TcpStream) {
   let now = libc::linger { l_onoff: 1, l_linger: 0 };

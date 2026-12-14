@@ -148,6 +148,11 @@ fn serve(stream: UnixStream) -> io::Result<()> {
       Some(Ctl::Poweroff) => shutdown(false),
       Some(Ctl::Sleep) => sleep(),
       Some(Ctl::Bound { proto, port, error }) => answered(proto, port, error),
+      Some(Ctl::Mtu(mtu)) => match sys::set_mtu("eth0", mtu) {
+        Ok(true) => log!("eth0's MTU now {mtu}, the Mac's route's"),
+        Ok(false) => {}
+        Err(e) => log!("eth0's MTU {mtu}: {e}"),
+      },
       _ => log!("control: unexpected {line:?}"),
     }
   }

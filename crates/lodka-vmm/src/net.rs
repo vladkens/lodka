@@ -13,7 +13,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 
@@ -226,6 +226,77 @@ fn new_mac() -> [u8; 6] {
   unsafe { libc::arc4random_buf(mac.as_mut_ptr().cast(), mac.len()) };
   mac[0] = (mac[0] & !1) | 2;
   mac
+}
+
+/// The guest's MTU for the Mac's route now, at most `most`, the one it started with: Linux takes
+/// none bigger.
+pub fn mtu_now(most: u16) -> u16 {
+  guest_mtu(route_mtu(), most as u64)
+}
+
+/// Calls `f` after the Mac's routes, addresses or interfaces change, as when a VPN comes up or
+/// goes: once for a burst of changes, a second after it ends. The routes TCP clones for each
+/// host it reaches don't count. Returns only on the routing socket's error.
+pub fn watch_routes(mut f: impl FnMut()) -> io::Result<()> {
+  // SAFETY: a routing socket of our own, owned by `fd` from here on; reads fill `buf` alone, and
+  // a header is read from it only when as many bytes came.
+  unsafe {
+    let fd = libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_UNSPEC);
+    if fd < 0 {
+      return Err(io::Error::last_os_error());
+    }
+
+    let fd = OwnedFd::from_raw_fd(fd);
+    let mut buf = [0u8; 2048];
+    // A second after the last change, once something changed.
+    let mut due: Option<Instant> = None;
+    loop {
+      if due.is_some_and(|x| x <= Instant::now()) {
+        due = None;
+        f();
+      }
+
+      // Until then, or for good: 0 waits for good, so at least a microsecond.
+      let left = due.map_or(Duration::ZERO, |x| x.saturating_duration_since(Instant::now()));
+      let us = left.as_micros().max(due.is_some() as u128);
+      let wait = libc::timeval { tv_sec: (us / 1_000_000) as _, tv_usec: (us % 1_000_000) as _ };
+      let (opt, size) = ((&raw const wait).cast(), size_of::<libc::timeval>() as u32);
+      libc::setsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVTIMEO, opt, size);
+
+      let got = libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len());
+      if got < 0 {
+        match io::Error::last_os_error() {
+          e if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+          e => return Err(e),
+        }
+
+        continue;
+      }
+
+      // Every message starts with its length, version and type; a route's goes on as rt_msghdr.
+      let kind = if got >= 4 { buf[3] as i32 } else { continue };
+      let flags = match got >= size_of::<libc::rt_msghdr>() as isize {
+        true => std::ptr::read_unaligned(buf.as_ptr().cast::<libc::rt_msghdr>()).rtm_flags,
+        false => 0,
+      };
+
+      if is_change(kind, flags) {
+        due = Some(Instant::now() + Duration::from_secs(1));
+      }
+    }
+  }
+}
+
+/// Whether a routing message of this type and flags says routes or interfaces changed; another
+/// process's RTM_GET, an ARP entry's or a host route's TCP cloned don't.
+fn is_change(kind: i32, flags: i32) -> bool {
+  match kind {
+    libc::RTM_ADD | libc::RTM_DELETE | libc::RTM_CHANGE => {
+      flags & (libc::RTF_WASCLONED | libc::RTF_LLINFO) == 0
+    }
+    libc::RTM_NEWADDR | libc::RTM_DELADDR | libc::RTM_IFINFO => true,
+    _ => false,
+  }
 }
 
 /// The MTU for the guest: the route's, at most vmnet's own; unknown ones count as an Ethernet's.
@@ -458,6 +529,19 @@ mod tests {
     for x in [a, b] {
       assert_eq!(x[0] & 3, 2, "{x:02x?}");
     }
+  }
+
+  #[test]
+  fn route_changes() {
+    let host = libc::RTF_UP | libc::RTF_HOST;
+    assert!(is_change(libc::RTM_ADD, libc::RTF_UP | libc::RTF_GATEWAY | libc::RTF_STATIC));
+    assert!(is_change(libc::RTM_DELETE, libc::RTF_UP));
+    assert!(is_change(libc::RTM_IFINFO, 0));
+    assert!(is_change(libc::RTM_NEWADDR, 0));
+    assert!(!is_change(libc::RTM_ADD, host | libc::RTF_WASCLONED));
+    assert!(!is_change(libc::RTM_DELETE, host | libc::RTF_LLINFO));
+    assert!(!is_change(libc::RTM_GET, libc::RTF_UP));
+    assert!((MTU.0..=1400).contains(&mtu_now(1400)));
   }
 
   #[test]

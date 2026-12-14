@@ -11,8 +11,9 @@
   guest trims its page cache down to 128 MiB. Its kernel reserves little at boot (a 1 MiB bounce
   buffer, the linear map in 2 MiB blocks), and gives huge pages only to programs that ask.
 - The network: a vmnet shared network, so macOS does NAT, DHCP and DNS. Packets go between vmnet
-  and guest memory with no copy. The guest's MTU is that of the Mac's route at the VM's start: a
-  VPN turned on later with a smaller MTU takes a `lodka stop` and `lodka start`. The guest's MAC
+  and guest memory with no copy. The guest's MTU is that of the Mac's route to the internet, as
+  vmnet sends packets on whole and a bigger one is lost: lodka watches the Mac's routes and sets
+  it again as a VPN comes up or goes, at most the one the VM started with. The guest's MAC
   address is lodka's own, so the guest boots while vmnet starts the interface. Its kernel ticks at
   1000 Hz and expedites RCU's grace periods, which each iptables change Docker makes waits for.
 - Docker's socket and containers' ports on the Mac: each connection goes over vsock into the

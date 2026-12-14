@@ -20,7 +20,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{env, thread};
@@ -34,7 +34,7 @@ use lodka_vmm::blk::Blk;
 use lodka_vmm::console::{Console, Rng};
 use lodka_vmm::fs::{Fs, Rules};
 use lodka_vmm::machine::{Config, Machine, Stop, Stopper};
-use lodka_vmm::net::Net;
+use lodka_vmm::net::{self, Net};
 use lodka_vmm::rosetta;
 use lodka_vmm::vsock::{self, Connector, Listener, Vsock};
 
@@ -194,13 +194,14 @@ pub fn serve() -> io::Result<()> {
   };
   let mut m = Machine::new(cfg)?;
   let net = Net::start(m.stopper())?;
-  let mac = net.mac.map(|x| format!("{x:02x}")).join(":");
-  eprintln!("lodka: {} cpus, {} GiB memory, mac {mac}, mtu {}", s.cpus, s.memory, net.mtu);
+  let (mac, net_mtu) = (net.mac.map(|x| format!("{x:02x}")).join(":"), net.mtu);
+  eprintln!("lodka: {} cpus, {} GiB memory, mac {mac}, mtu {net_mtu}", s.cpus, s.memory);
 
   let ctl = Arc::new(Control {
     cur: Mutex::default(),
     opened: AtomicU64::new(0),
     ports: Mutex::new(None),
+    mtu: AtomicU16::new(net_mtu),
     key,
     t0,
     gate: Gate::new(s.sleep),
@@ -253,6 +254,8 @@ pub fn serve() -> io::Result<()> {
   })?;
   let (c, stopper) = (ctl.clone(), m.stopper());
   thread::Builder::new().name("sleep".into()).spawn(move || watch(&c, &stopper))?;
+  let (c, most) = (ctl.clone(), net_mtu);
+  thread::Builder::new().name("mtu".into()).spawn(move || c.follow_routes(most))?;
   watch_signals(signals, ctl.clone(), m.stopper())?;
 
   // The machine's disk is closed when run returns; its flock stays with the copy kept, which
@@ -837,6 +840,8 @@ struct Control {
   /// The guest's ports on the Mac, kept across connections; set before the guest boots, once
   /// the vsock device that dials them is made.
   ports: Mutex<Option<Ports>>,
+  /// The guest's MTU: the Mac's route's, at most the one it started with.
+  mtu: AtomicU16,
   key: String,
   t0: Instant,
   gate: Gate,
@@ -853,9 +858,15 @@ impl Control {
   /// Sends a line to the guest; false when no guest is connected. A guest that doesn't take it
   /// within SEND_WAIT loses the connection, half a line and all, and dials again.
   fn send(&self, msg: &Ctl) -> bool {
+    self.send_with(|| msg.clone())
+  }
+
+  /// As `send`, with the line made under the connection's lock: one made from a value that
+  /// changes meanwhile goes after any made from the value before.
+  fn send_with(&self, msg: impl FnOnce() -> Ctl) -> bool {
     let mut cur = self.cur.lock().unwrap();
     let Some(x) = cur.out.as_mut() else { return false };
-    if writeln!(x, "{msg}").is_ok() {
+    if writeln!(x, "{}", msg()).is_ok() {
       return true;
     }
 
@@ -898,6 +909,7 @@ impl Control {
 
     self.send(&Ctl::now());
     self.send(&Ctl::Key(self.key.clone()));
+    self.send_with(|| Ctl::Mtu(self.mtu.load(Ordering::Relaxed)));
 
     let secs = || self.t0.elapsed().as_secs_f32();
     for line in BufReader::new(stream).lines() {
@@ -925,6 +937,22 @@ impl Control {
     }
 
     Ok(())
+  }
+
+  /// Keeps the guest's MTU that of the Mac's route, at most `most`, the one it started with: a
+  /// VPN that comes up with a smaller one would lose the guest's bigger packets, as vmnet sends
+  /// them on whole and macOS tells no one.
+  fn follow_routes(&self, most: u16) {
+    let r = net::watch_routes(|| {
+      let mtu = net::mtu_now(most);
+      if self.mtu.swap(mtu, Ordering::Relaxed) != mtu {
+        eprintln!("lodka: mtu {mtu}, the Mac's route's");
+        self.send_with(|| Ctl::Mtu(self.mtu.load(Ordering::Relaxed)));
+      }
+    });
+    if let Err(e) = r {
+      eprintln!("lodka: the Mac's routes: {e}; the guest's MTU stays {most}");
+    }
   }
 
   /// dockerd answers in the guest: the gate opens, and `lodka status` says so.
@@ -1217,6 +1245,29 @@ mod tests {
   }
 
   #[test]
+  fn tells_a_guest_its_mtu() {
+    let ctl = Arc::new(Control {
+      cur: Mutex::default(),
+      opened: AtomicU64::new(0),
+      ports: Mutex::new(None),
+      mtu: AtomicU16::new(1380),
+      key: "ssh-ed25519 AAAA lodka".into(),
+      t0: Instant::now(),
+      gate: Gate::new(None),
+    });
+    let (mac, guest) = UnixStream::pair().unwrap();
+    ctl.attach(mac).unwrap();
+    guest.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut lines = BufReader::new(guest).lines().map(|x| Ctl::parse(&x.unwrap()));
+    assert!(lines.by_ref().take(3).any(|x| x == Some(Ctl::Mtu(1380))));
+
+    // A change after: the next line.
+    ctl.mtu.store(1280, Ordering::Relaxed);
+    assert!(ctl.send(&Ctl::Mtu(1280)));
+    assert_eq!(lines.next(), Some(Some(Ctl::Mtu(1280))));
+  }
+
+  #[test]
   fn answers_a_bind_once_the_port_listens() {
     let _lock = crate::tests::binding();
     let dial: Dial = Arc::new(|_, _| Ok(UnixStream::pair()?.0));
@@ -1224,6 +1275,7 @@ mod tests {
       cur: Mutex::default(),
       opened: AtomicU64::new(0),
       ports: Mutex::new(Some(Ports::new(dial))),
+      mtu: AtomicU16::new(1400),
       key: "ssh-ed25519 AAAA lodka".into(),
       t0: Instant::now(),
       gate: Gate::new(None),

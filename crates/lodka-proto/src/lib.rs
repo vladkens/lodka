@@ -113,8 +113,8 @@ pub fn parse_forward(line: &str) -> Option<(Proto, SocketAddr)> {
   Some((proto, addr.parse().ok()?))
 }
 
-/// One line on the control channel. Host to guest: `Time`, `Key`, `Poweroff`, `Bound`, `Sleep`;
-/// guest to host: `Hello`, `Addr`, `Refused`, `Docker`, `Ports`, `Bind`, `Idle`, `Busy`,
+/// One line on the control channel. Host to guest: `Time`, `Key`, `Poweroff`, `Bound`, `Sleep`,
+/// `Mtu`; guest to host: `Hello`, `Addr`, `Refused`, `Docker`, `Ports`, `Bind`, `Idle`, `Busy`,
 /// `Sleep`, `Awake`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ctl {
@@ -157,6 +157,8 @@ pub enum Ctl {
   Sleep,
   /// The answer to a `Sleep` the guest refuses. A `Busy` may cross a `Sleep`; only this answers it.
   Awake,
+  /// The MTU of the Mac's route now, for the guest's network card: as a VPN comes up or goes.
+  Mtu(u16),
 }
 
 impl Ctl {
@@ -195,6 +197,7 @@ impl Ctl {
       "busy" => Ctl::Busy,
       "sleep" => Ctl::Sleep,
       "awake" => Ctl::Awake,
+      "mtu" => Ctl::Mtu(arg.parse().ok()?),
       _ => return None,
     };
 
@@ -227,6 +230,7 @@ impl std::fmt::Display for Ctl {
       Ctl::Busy => write!(f, "busy"),
       Ctl::Sleep => write!(f, "sleep"),
       Ctl::Awake => write!(f, "awake"),
+      Ctl::Mtu(mtu) => write!(f, "mtu {mtu}"),
     }
   }
 }
@@ -722,6 +726,7 @@ mod tests {
       Ctl::Busy,
       Ctl::Sleep,
       Ctl::Awake,
+      Ctl::Mtu(1380),
     ];
     for x in cases {
       assert_eq!(Ctl::parse(&format!("{x}\n")), Some(x));
@@ -759,6 +764,9 @@ mod tests {
       "time/udp 1.2",
       "refused",
       "refused/udp x",
+      "mtu",
+      "mtu 70000",
+      "mtu/udp 1380",
     ] {
       assert_eq!(Ctl::parse(x), None, "{x}");
     }
