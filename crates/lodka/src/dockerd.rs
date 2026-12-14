@@ -31,10 +31,9 @@ pub fn load() -> io::Result<(String, Vec<String>)> {
   match fs::read_to_string(&path) {
     Ok(x) if x.trim().is_empty() => {}
     Ok(x) => {
-      let members =
-        lodka_proto::json::members(&x).map_err(|e| bad(format!("{}: {e}", path.display())))?;
-      let members: Vec<_> = members.into_iter().map(|(k, v)| (k, v.to_string())).collect();
-      files.push(("daemon.json".to_string(), lodka_proto::daemon_json(&members)));
+      let text =
+        lodka_proto::daemon_json(&x).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+      files.push(("daemon.json".to_string(), text));
     }
     Err(e) if e.kind() == ErrorKind::NotFound => {}
     Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),

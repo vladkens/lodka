@@ -115,27 +115,32 @@ fn write(path: &str, text: &str, mode: u32) {
 
 /// lodka's daemon.json: its defaults, with the Mac as `host-gateway` once DHCP gave its address.
 fn lodkas() -> String {
-  lodka_proto::daemon_json(&gateway().into_iter().collect::<Vec<_>>())
+  let ours = lodka_proto::daemon_json("{}").unwrap_or_default();
+  with_gateway(&ours).unwrap_or(ours)
 }
 
-/// The Mac's address as daemon.json's `host-gateway`, once DHCP gave it.
-fn gateway() -> Option<(String, String)> {
+/// daemon.json `text` with the Mac's address as `host-gateway`: None before DHCP gave it, when
+/// `text` sets one, or when it isn't a JSON object.
+fn with_gateway(text: &str) -> Option<String> {
   let addr = mac::ADDR.get()?;
-  Some((GATEWAY.to_string(), format!("\"{GATEWAY}\": [\"{addr}\"]")))
+  lodka_proto::daemon_json_adding(text, &GATEWAY_KEYS, GATEWAY, vec![addr.to_string()])
 }
 
 /// Makes the Mac dockerd's `host-gateway` in daemon.json, once DHCP gave its address; a
 /// daemon.json of the user's that sets one keeps it, as any key of theirs. Before `check`, which
 /// checks the file as dockerd gets it.
 pub fn add_gateway() {
-  let Some(member) = gateway() else { return };
+  if mac::ADDR.get().is_none() {
+    return;
+  }
+
   let text = match fs::read_to_string(DAEMON_JSON) {
     Ok(x) => x,
     Err(e) => return log!("{DAEMON_JSON}: {e}"),
   };
 
   // None also for one dockerd can't read: `check` says why, and puts lodka's in its place.
-  if let Some(x) = lodka_proto::daemon_json_adding(&text, &GATEWAY_KEYS, member) {
+  if let Some(x) = with_gateway(&text) {
     write(DAEMON_JSON, &x, 0o644);
   }
 }

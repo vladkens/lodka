@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub mod json;
+use serde_json::{Map, Value};
 
 /// The guest dials this at boot; control lines go both ways over it.
 pub const CONTROL_PORT: u32 = 1024;
@@ -443,28 +443,49 @@ pub fn is_file_name(name: &str) -> bool {
 
 /// What lodka sets in daemon.json unless the user's sets one of the keys after it: dockerd logs
 /// only warnings and errors to the VM's console.
-const DOCKERD_DEFAULTS: &[(&str, &[&str])] = &[(r#""log-level": "warn""#, &["log-level", "debug"])];
+const DOCKERD_DEFAULTS: &[(&str, &str, &[&str])] =
+  &[("log-level", "warn", &["log-level", "debug"])];
 
-/// dockerd's daemon.json: lodka's defaults, then the members of the user's, each its key and
-/// its text, `"key": value`, as written. dockerd refuses a key set both by a flag and in the
-/// file, so lodka's settings are here, not flags.
-pub fn daemon_json(user: &[(String, String)]) -> String {
-  let set = |keys: &[&str]| user.iter().any(|x| keys.contains(&x.0.as_str()));
-  let defaults = DOCKERD_DEFAULTS.iter().filter(|x| !set(x.1)).map(|x| x.0.to_string());
-  let members: Vec<String> = defaults.chain(user.iter().map(|x| x.1.clone())).collect();
-  format!("{{\n  {}\n}}\n", members.join(",\n  "))
+/// dockerd's daemon.json: the user's, `text`, with lodka's defaults for what it doesn't set.
+/// dockerd refuses a key set both by a flag and in the file, so lodka's settings are here, not
+/// flags. Where `text` isn't a JSON object, what is wrong and its line and column.
+pub fn daemon_json(text: &str) -> Result<String, String> {
+  object(text).map(with_defaults)
 }
 
-/// daemon.json `text` with `member` first, whose key is one of `keys`: None when `text` sets one
-/// of them itself, or isn't a JSON object.
-pub fn daemon_json_adding(text: &str, keys: &[&str], member: (String, String)) -> Option<String> {
-  let members = json::members(text).ok()?;
-  if members.iter().any(|x| keys.contains(&x.0.as_str())) {
+/// daemon.json `text` with `key` set to `value`: None when `text` sets one of `keys` itself, or
+/// isn't a JSON object.
+pub fn daemon_json_adding(
+  text: &str,
+  keys: &[&str],
+  key: &str,
+  value: impl Into<Value>,
+) -> Option<String> {
+  let mut members = object(text).ok()?;
+  if keys.iter().any(|x| members.contains_key(*x)) {
     return None;
   }
 
-  let rest = members.into_iter().map(|(k, v)| (k, v.to_string()));
-  Some(daemon_json(&[member].into_iter().chain(rest).collect::<Vec<_>>()))
+  members.insert(key.to_string(), value.into());
+  Some(with_defaults(members))
+}
+
+/// The members of the JSON object `text` is; of a key it has twice, the last, as dockerd reads it.
+fn object(text: &str) -> Result<Map<String, Value>, String> {
+  match serde_json::from_str(text).map_err(|e| e.to_string())? {
+    Value::Object(x) => Ok(x),
+    _ => Err("not a JSON object: daemon.json is one, `{ ... }`".into()),
+  }
+}
+
+fn with_defaults(mut members: Map<String, Value>) -> String {
+  for (key, value, keys) in DOCKERD_DEFAULTS {
+    if !keys.iter().any(|x| members.contains_key(*x)) {
+      members.insert(key.to_string(), Value::from(*value));
+    }
+  }
+
+  format!("{:#}\n", Value::Object(members))
 }
 
 /// The tag of the virtio-fs device with Rosetta's folder, which runs x86-64 programs; the kernel
@@ -483,25 +504,19 @@ mod tests {
 
   #[test]
   fn daemon_json_adds_a_member_unless_set() {
-    let gw = || ("host-gateway-ips".to_string(), r#""host-gateway-ips": ["192.168.64.1"]"#.into());
     let keys = ["host-gateway-ips", "host-gateway-ip"];
-    let ours = daemon_json(&[]);
-    let got = daemon_json_adding(&ours, &keys, gw()).unwrap();
-    assert_eq!(
-      got,
-      "{\n  \"host-gateway-ips\": [\"192.168.64.1\"],\n  \"log-level\": \"warn\"\n}\n"
-    );
-    assert_eq!(json::members(&got).unwrap().len(), 2);
+    let add = |text: &str| daemon_json_adding(text, &keys, keys[0], vec!["192.168.64.1"]);
+    let want =
+      "{\n  \"host-gateway-ips\": [\n    \"192.168.64.1\"\n  ],\n  \"log-level\": \"warn\"\n}\n";
+    assert_eq!(add("{}").unwrap(), want);
+    assert_eq!(add(&daemon_json("{}").unwrap()).unwrap(), want);
 
-    let user = daemon_json(&[("debug".into(), r#""debug": true"#.into())]);
-    let got = daemon_json_adding(&user, &keys, gw()).unwrap();
-    let keys_got: Vec<_> = json::members(&got).unwrap().into_iter().map(|x| x.0).collect();
-    assert_eq!(keys_got, ["host-gateway-ips", "debug"]);
+    let got = add(r#"{"debug": true}"#).unwrap();
+    let keys_got: Vec<_> = object(&got).unwrap().into_iter().map(|x| x.0).collect();
+    assert_eq!(keys_got, ["debug", "host-gateway-ips"]);
 
-    let theirs =
-      daemon_json(&[("host-gateway-ip".into(), r#""host-gateway-ip": "10.0.0.1""#.into())]);
-    assert_eq!(daemon_json_adding(&theirs, &keys, gw()), None);
-    assert_eq!(daemon_json_adding("{", &keys, gw()), None);
+    assert_eq!(add(r#"{"host-gateway-ip": "10.0.0.1"}"#), None);
+    assert_eq!(add("{"), None);
   }
 
   #[test]
@@ -646,15 +661,35 @@ mod tests {
 
   #[test]
   fn daemon_json_has_lodkas_defaults_unless_set() {
-    let member = |key: &str, text: &str| (key.to_string(), text.to_string());
-    assert_eq!(daemon_json(&[]), "{\n  \"log-level\": \"warn\"\n}\n");
-    let user = [member("insecure-registries", "\"insecure-registries\": [\n    \"a:5000\"\n  ]")];
+    assert_eq!(daemon_json("{}").unwrap(), "{\n  \"log-level\": \"warn\"\n}\n");
+    let user = "{\"insecure-registries\": [\"a:5000\"]}";
     let want =
-      "{\n  \"log-level\": \"warn\",\n  \"insecure-registries\": [\n    \"a:5000\"\n  ]\n}\n";
-    assert_eq!(daemon_json(&user), want);
+      "{\n  \"insecure-registries\": [\n    \"a:5000\"\n  ],\n  \"log-level\": \"warn\"\n}\n";
+    assert_eq!(daemon_json(user).unwrap(), want);
     for key in ["log-level", "debug"] {
-      let user = [member(key, &format!("\"{key}\": true"))];
-      assert_eq!(daemon_json(&user), format!("{{\n  \"{key}\": true\n}}\n"));
+      let user = format!("{{\"{key}\": true}}");
+      assert_eq!(daemon_json(&user).unwrap(), format!("{{\n  \"{key}\": true\n}}\n"));
+    }
+
+    // The last of a key set twice, as dockerd reads it.
+    let got = daemon_json(r#"{"debug": false, "debug": true}"#).unwrap();
+    assert_eq!(got, "{\n  \"debug\": true\n}\n");
+  }
+
+  #[test]
+  fn daemon_json_errors_say_where() {
+    for (text, want) in [
+      ("{\n  \"a\": [1,]\n}", "line 2 column 11"),
+      ("{\"a\": 1,}", "line 1 column 9"),
+      ("{\"a\" 1}", "line 1 column 6"),
+      ("{\"a\": 1} x", "line 1 column 10"),
+      ("{'a': 1}", "line 1 column 2"),
+      ("", "line 1 column 0"),
+      ("[]", "not a JSON object"),
+      ("\"a\"", "not a JSON object"),
+    ] {
+      let e = daemon_json(text).unwrap_err();
+      assert!(e.contains(want), "{text:?}: {e}");
     }
   }
 
