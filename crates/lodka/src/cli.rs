@@ -384,13 +384,17 @@ fn quote(s: &str) -> String {
   format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// Deletes the VM's disk and key, and lodka.conf; daemon.json, dockerd's settings in Docker's
+/// own format, stays, as the Docker CLI's files do.
 pub fn delete(force: bool) -> io::Result<()> {
   if !force {
     if !io::stdin().is_terminal() {
-      return Err(bad("delete: this deletes all images, containers and volumes; add --force"));
+      return Err(bad(
+        "delete: this deletes all images, containers and volumes, and lodka.conf; add --force",
+      ));
     }
 
-    let ask = "Delete the VM's disk with all images, containers and volumes, and its sizes?";
+    let ask = "Delete the VM's disk with all images, containers and volumes, and lodka.conf?";
     ui::out(format_args!("{} {} [y/N] ", ui::yellow("?"), ui::bold(ask)));
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;
@@ -414,31 +418,55 @@ pub fn delete(force: bool) -> io::Result<()> {
     return Err(bad("delete: a VM uses the disk"));
   }
 
-  // The sizes go while the disk is there: a VM starting now finds it locked, and one that makes
-  // a new disk saves its own after. They come back if the disk stays.
-  let old = dirs::conf()?;
-  let conf = dirs::without(&old, &dirs::SIZES);
-  dirs::save_conf(&conf)?;
-  let key = dirs::key_file();
-  for x in [key.with_extension("pub"), key, path] {
-    match fs::remove_file(x) {
-      Err(e) if e.kind() != io::ErrorKind::NotFound => {
-        dirs::save_conf(&old)?;
-        return Err(e);
-      }
-      _ => {}
-    }
-  }
-
+  // lodka.conf goes while the disk is there: a VM starting now finds it locked, and one that
+  // makes a new disk saves its own after.
+  let (conf, key) = (dirs::conf_file(), dirs::key_file());
+  let had_conf = remove_all(&conf, &[key.with_extension("pub"), key, path])?;
   if had {
     ui::ok("Deleted the VM's disk");
   } else {
     ui::note("No VM to delete");
   }
 
-  // Last, so a lodka.conf that doesn't parse fails the delete only once the disk is gone.
-  ui::note(format!("The next start: {}", Settings::parse(&conf)?.sizes()));
+  if had_conf {
+    ui::ok(format!("Deleted {}", conf.display()));
+  }
+
+  let daemon = dockerd::daemon_file();
+  if daemon.exists() {
+    ui::note(format!("Kept dockerd's settings, {}", daemon.display()));
+  }
+
+  ui::note(format!("The next start: {}", Settings::default().sizes()));
   Ok(())
+}
+
+/// Removes `conf`, then `files` in order, and puts `conf` back as it was if one of them stays.
+/// Whether `conf` was there.
+fn remove_all(conf: &Path, files: &[PathBuf]) -> io::Result<bool> {
+  let old = match fs::read(conf) {
+    Ok(x) => Some(x),
+    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+    Err(e) => return Err(e),
+  };
+
+  let gone = |x: &Path| match fs::remove_file(x) {
+    Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+    _ => Ok(()),
+  };
+
+  gone(conf)?;
+  for x in files {
+    if let Err(e) = gone(x) {
+      if let Some(old) = &old {
+        fs::write(conf, old)?;
+      }
+
+      return Err(e);
+    }
+  }
+
+  Ok(old.is_some())
 }
 
 // MARK: Helpers
@@ -510,6 +538,31 @@ mod tests {
     // dockerd gets what systemd gives it on Linux; each waits longer than what it waits for.
     assert!(lodka_proto::DOCKERD_STOP_WAIT >= Duration::from_secs(90));
     assert!(POWEROFF_WAIT > lodka_proto::DOCKERD_STOP_WAIT && STOP_WAIT > POWEROFF_WAIT);
+  }
+
+  #[test]
+  fn delete_puts_lodka_conf_back_when_the_disk_stays() {
+    let dir = env::temp_dir().join(format!("lodka-delete-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let (conf, key) = (dir.join("lodka.conf"), dir.join("id_ed25519"));
+    let text = "# mine\ncpus = 6\nshare = ~/Code\n";
+    fs::write(&conf, text).unwrap();
+    fs::write(&key, "k").unwrap();
+    // A disk that can't be removed: a folder with a file in it.
+    let disk = dir.join("data.img");
+    fs::create_dir_all(disk.join("x")).unwrap();
+    assert!(remove_all(&conf, &[key.clone(), disk.clone()]).is_err());
+    assert_eq!(fs::read_to_string(&conf).unwrap(), text);
+    assert!(!key.exists());
+
+    fs::remove_dir_all(&disk).unwrap();
+    fs::write(&disk, "d").unwrap();
+    assert!(remove_all(&conf, &[key.clone(), disk.clone()]).unwrap());
+    assert!(!conf.exists() && !disk.exists());
+    // Nothing there: nothing made, and no error.
+    assert!(!remove_all(&conf, &[key, disk]).unwrap());
+    assert!(!conf.exists());
+    fs::remove_dir_all(&dir).unwrap();
   }
 
   #[test]

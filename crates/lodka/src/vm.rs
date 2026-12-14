@@ -101,7 +101,7 @@ pub fn serve() -> io::Result<()> {
   let (disk, blank) = disk(&s, kept.disk.take())?;
   kept.disk = Some(disk.try_clone()?);
   // Saved by the VM that got both locks: past the disk's, so a `lodka delete` holding it has
-  // dropped its sizes before these go in, and the file says what this VM runs with. Once, at
+  // deleted the file before this goes in, and the file says what this VM runs with. Once, at
   // the start: the file may have changed by hand since.
   if let Some(x) = given.filter(|_| first) {
     dirs::save_conf(&x)?;

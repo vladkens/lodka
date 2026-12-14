@@ -66,7 +66,7 @@ lodka ssh                          # a root shell in the VM, in this folder if i
 lodka ssh -- uname -a              # a command there
 lodka status
 lodka stop
-lodka delete                       # the disk with all images, containers and volumes; sizes too
+lodka delete                       # the disk with all images, containers and volumes; lodka.conf too
 ```
 
 `lodka help` lists the commands. `lodka start` makes `lodka` Docker's current context, so

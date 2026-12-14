@@ -246,8 +246,8 @@ pub const SETTINGS_VAR: &str = "LODKA_SETTINGS";
 pub const FILES_VAR: &str = "LODKA_FILES";
 /// The files a VM ran with, packed, which it keeps through a reboot when it can't read them again.
 pub const OLD_FILES_VAR: &str = "LODKA_OLD_FILES";
-/// The sizes lodka.conf can have, which `lodka start` sets and `lodka delete` drops.
-pub const SIZES: [&str; 3] = ["cpus", "memory", "disk"];
+/// The sizes lodka.conf can have, which `lodka start` sets.
+const SIZES: [&str; 3] = ["cpus", "memory", "disk"];
 /// The comments of a lodka.conf saved by lodka 0.1 and 0.2, which wrote every setting, defaults
 /// too; the first is its first line.
 const OLD: [&str; 3] = [
@@ -349,7 +349,7 @@ fn sleep(value: &str) -> Option<Option<Duration>> {
   Some(Some(Duration::from_secs(n.checked_mul(unit)?)))
 }
 
-fn conf_file() -> PathBuf {
+pub fn conf_file() -> PathBuf {
   config_dir().join("lodka.conf")
 }
 
@@ -422,16 +422,6 @@ fn set(text: &str, name: &str, value: u32) -> String {
   }
 
   out
-}
-
-/// The text without the lines of these keys; as it is when it has none.
-pub fn without(text: &str, names: &[&str]) -> String {
-  let named = |x: &&str| key(x).is_some_and(|x| names.contains(&x));
-  if !text.lines().any(|x| named(&x)) {
-    return text.into();
-  }
-
-  text.lines().filter(|x| !named(x)).map(|x| format!("{x}\n")).collect()
 }
 
 /// A lodka.conf saved by lodka 0.1 or 0.2, known by its first line, without what they wrote
@@ -515,9 +505,6 @@ mod tests {
     assert_eq!(with_sizes(text, [None; 3]), text);
     assert_eq!(with_sizes("", [Some(3), None, Some(9)]), "cpus = 3\ndisk = 9\n");
     assert_eq!(set("# cpus = 1\n", "cpus", 2), "# cpus = 1\ncpus = 2\n");
-    assert_eq!(without(text, &SIZES), "# mine\nshare = ~/Code\nrosetta = false\n");
-    assert_eq!(without("cpus = 1\nmemory = 2\ndisk = 3\n", &SIZES), "");
-    assert_eq!(without("share = ~", &SIZES), "share = ~");
   }
 
   #[test]
