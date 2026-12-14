@@ -27,6 +27,13 @@
   connects to it on the Mac's 127.0.0.1, else ::1, so a server on the Mac's localhost answers,
   and a port nothing listens on resets the connection. DNS queries to the Mac go to lodka-guest
   too, which answers the name and passes the rest on. UDP and ping to it reach the Mac itself.
+- A VPN on the Mac: vmnet's NAT takes the guest's packets out of the Mac's primary interface
+  alone, so ones routed into a VPN's tunnel (utun, ipsec, ppp) get no answer. lodka reads the
+  Mac's routes as they change and tells the guest those through a tunnel, a VPN's networks or
+  all of them. iptables redirects TCP from the guest's own networks to them, except to the
+  guest's own, to lodka-guest, which sends lodka the address and port over vsock; lodka connects
+  to it from the Mac, only to an address in a route it told the guest. UDP and ping to a VPN's
+  networks get nothing.
 - The Mac's SSH agent: the guest listens at `/run/host-services/ssh-auth.sock`, made before
   dockerd starts a container that mounts it; each connection goes over vsock to the Mac, where
   lodka connects anew to the agent `lodka start` saved (`agent` in the state folder), so one that

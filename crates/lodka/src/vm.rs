@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::Shutdown;
+use std::net::{Ipv4Addr, Shutdown};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -27,7 +27,7 @@ use std::{env, thread};
 
 use lodka_proto::{
   AGENT_PORT, CONTROL_PORT, Ctl, DOCKER_PORT, FILES_PORT, FORWARD_PORT, HOST_PORT, POWEROFF_WAIT,
-  Port, Proto, ROSETTA_ARG, ROSETTA_TAG,
+  Port, Proto, ROSETTA_ARG, ROSETTA_TAG, Route,
 };
 use lodka_vmm::balloon::Balloon;
 use lodka_vmm::blk::Blk;
@@ -40,7 +40,7 @@ use lodka_vmm::vsock::{self, Connector, Listener, Vsock};
 
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir};
 use crate::ports::{self, ACCEPT_AGAIN, Dial, Ports};
-use crate::{bad, dockerd, share};
+use crate::{bad, dockerd, share, vpn};
 
 /// How often the guest's clock is set from the Mac's; it stands still while the Mac sleeps.
 const TIME_EVERY: Duration = Duration::from_secs(30);
@@ -202,6 +202,8 @@ pub fn serve() -> io::Result<()> {
     opened: AtomicU64::new(0),
     ports: Mutex::new(None),
     mtu: AtomicU16::new(net_mtu),
+    vpn: Mutex::default(),
+    guest: Mutex::default(),
     key,
     t0,
     gate: Gate::new(s.sleep),
@@ -216,7 +218,7 @@ pub fn serve() -> io::Result<()> {
       Ok(b)
     }),
   );
-  listeners.insert(HOST_PORT, reach());
+  listeners.insert(HOST_PORT, reach(ctl.clone()));
 
   listeners.insert(AGENT_PORT, Box::new(agent));
   listeners.insert(FILES_PORT, give_once(files.clone()));
@@ -255,7 +257,7 @@ pub fn serve() -> io::Result<()> {
   let (c, stopper) = (ctl.clone(), m.stopper());
   thread::Builder::new().name("sleep".into()).spawn(move || watch(&c, &stopper))?;
   let (c, most) = (ctl.clone(), net_mtu);
-  thread::Builder::new().name("mtu".into()).spawn(move || c.follow_routes(most))?;
+  thread::Builder::new().name("routes".into()).spawn(move || c.follow_routes(most))?;
   watch_signals(signals, ctl.clone(), m.stopper())?;
 
   // The machine's disk is closed when run returns; its flock stays with the copy kept, which
@@ -643,11 +645,12 @@ fn dial(conn: Connector) -> Dial {
 
 /// Each connection a container makes to the Mac's address, which the guest opens: on a thread of
 /// its own to the Mac's localhost.
-fn reach() -> Listener {
-  Box::new(|| {
+fn reach(c: Arc<Control>) -> Listener {
+  Box::new(move || {
     let (a, b) = vsock::pair()?;
+    let c = c.clone();
     let run = move || {
-      if let Err(e) = ports::reach(a) {
+      if let Err(e) = ports::reach(a, |ip| c.is_vpn(ip)) {
         eprintln!("lodka: host.docker.internal: {e}");
       }
     };
@@ -842,6 +845,10 @@ struct Control {
   ports: Mutex<Option<Ports>>,
   /// The guest's MTU: the Mac's route's, at most the one it started with.
   mtu: AtomicU16,
+  /// The Mac's routes into a VPN, which the guest sends TCP to through lodka.
+  vpn: Mutex<Vec<Route>>,
+  /// The guest's address on vmnet's network, once it says.
+  guest: Mutex<Option<Ipv4Addr>>,
   key: String,
   t0: Instant,
   gate: Gate,
@@ -910,6 +917,7 @@ impl Control {
     self.send(&Ctl::now());
     self.send(&Ctl::Key(self.key.clone()));
     self.send_with(|| Ctl::Mtu(self.mtu.load(Ordering::Relaxed)));
+    self.send_with(|| Ctl::Vpn(self.vpn.lock().unwrap().clone()));
 
     let secs = || self.t0.elapsed().as_secs_f32();
     for line in BufReader::new(stream).lines() {
@@ -919,6 +927,7 @@ impl Control {
         Some(Ctl::Addr(ip)) => {
           eprintln!("lodka: guest address {ip}");
           fs::write(dirs::ip_file(), &ip)?;
+          *self.guest.lock().unwrap() = ip.parse().ok();
         }
         Some(Ctl::Refused(why)) => refused(&why)?,
         Some(Ctl::Docker) => self.docker_up(secs())?,
@@ -939,20 +948,41 @@ impl Control {
     Ok(())
   }
 
-  /// Keeps the guest's MTU that of the Mac's route, at most `most`, the one it started with: a
-  /// VPN that comes up with a smaller one would lose the guest's bigger packets, as vmnet sends
-  /// them on whole and macOS tells no one.
+  /// Tells the guest the Mac's routes as they change: the routes into a VPN, which vmnet's NAT
+  /// doesn't reach, and the MTU of the Mac's route, at most `most`, the one it started with: vmnet
+  /// sends bigger packets on whole, and a VPN's smaller MTU loses them without a word.
   fn follow_routes(&self, most: u16) {
-    let r = net::watch_routes(|| {
+    let mut check = || {
       let mtu = net::mtu_now(most);
       if self.mtu.swap(mtu, Ordering::Relaxed) != mtu {
         eprintln!("lodka: mtu {mtu}, the Mac's route's");
         self.send_with(|| Ctl::Mtu(self.mtu.load(Ordering::Relaxed)));
       }
-    });
-    if let Err(e) = r {
-      eprintln!("lodka: the Mac's routes: {e}; the guest's MTU stays {most}");
+
+      let routes = vpn_routes();
+      let mut cur = self.vpn.lock().unwrap();
+      if *cur != routes {
+        let list: Vec<_> = routes.iter().map(|x| x.to_string()).collect();
+        eprintln!("lodka: vpn routes: [{}], TCP to them through lodka", list.join(" "));
+        *cur = routes;
+        drop(cur);
+        self.send_with(|| Ctl::Vpn(self.vpn.lock().unwrap().clone()));
+      }
+    };
+
+    check();
+    if let Err(e) = net::watch_routes(&mut check) {
+      eprintln!("lodka: the Mac's routes: {e}; the guest's MTU and VPN routes stay");
     }
+  }
+
+  /// Whether lodka connects to `ip` for the guest: an address in a VPN's route it told the guest,
+  /// outside vmnet's network (a /24), which the guest reaches itself.
+  fn is_vpn(&self, ip: Ipv4Addr) -> bool {
+    let guest = *self.guest.lock().unwrap();
+    vpn::is_reachable(ip)
+      && !guest.is_some_and(|g| Route::new(g, 24).contains(ip))
+      && self.vpn.lock().unwrap().iter().any(|x| x.contains(ip))
   }
 
   /// dockerd answers in the guest: the gate opens, and `lodka status` says so.
@@ -969,6 +999,14 @@ impl Control {
     let error = self.ports.lock().unwrap().as_mut().and_then(|p| p.bind(proto, port).err());
     self.send(&Ctl::Bound { proto, port, error });
   }
+}
+
+/// The Mac's routes into a VPN now; none when the table can't be read, which the log says.
+fn vpn_routes() -> Vec<Route> {
+  vpn::routes().unwrap_or_else(|e| {
+    eprintln!("lodka: the Mac's routes: {e}");
+    Vec::new()
+  })
 }
 
 /// dockerd refused the daemon.json it got and runs with lodka's defaults: `lodka start` and
@@ -1245,12 +1283,14 @@ mod tests {
   }
 
   #[test]
-  fn tells_a_guest_its_mtu() {
+  fn tells_a_guest_its_mtu_and_vpn_routes() {
     let ctl = Arc::new(Control {
       cur: Mutex::default(),
       opened: AtomicU64::new(0),
       ports: Mutex::new(None),
       mtu: AtomicU16::new(1380),
+      vpn: Mutex::new(vec!["10.0.0.0/8".parse().unwrap()]),
+      guest: Mutex::default(),
       key: "ssh-ed25519 AAAA lodka".into(),
       t0: Instant::now(),
       gate: Gate::new(None),
@@ -1259,7 +1299,15 @@ mod tests {
     ctl.attach(mac).unwrap();
     guest.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut lines = BufReader::new(guest).lines().map(|x| Ctl::parse(&x.unwrap()));
-    assert!(lines.by_ref().take(3).any(|x| x == Some(Ctl::Mtu(1380))));
+    let first: Vec<_> = lines.by_ref().take(4).collect();
+    assert!(first.contains(&Some(Ctl::Mtu(1380))), "{first:?}");
+    assert!(first.contains(&Some(Ctl::Vpn(vec!["10.0.0.0/8".parse().unwrap()]))), "{first:?}");
+
+    // lodka connects to a told route's address alone, outside the guest's network.
+    assert!(ctl.is_vpn(Ipv4Addr::new(10, 1, 2, 3)));
+    assert!(!ctl.is_vpn(Ipv4Addr::new(8, 8, 8, 8)));
+    *ctl.guest.lock().unwrap() = Some(Ipv4Addr::new(10, 1, 2, 2));
+    assert!(!ctl.is_vpn(Ipv4Addr::new(10, 1, 2, 3)));
 
     // A change after: the next line.
     ctl.mtu.store(1280, Ordering::Relaxed);
@@ -1276,6 +1324,8 @@ mod tests {
       opened: AtomicU64::new(0),
       ports: Mutex::new(Some(Ports::new(dial))),
       mtu: AtomicU16::new(1400),
+      vpn: Mutex::default(),
+      guest: Mutex::default(),
       key: "ssh-ed25519 AAAA lodka".into(),
       t0: Instant::now(),
       gate: Gate::new(None),

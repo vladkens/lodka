@@ -25,7 +25,7 @@ use lodka_proto::{
   AGENT_PORT, CONTROL_PORT, Ctl, DOCKER_PORT, FORWARD_LINE_MAX, FORWARD_PORT, Port, Proto,
 };
 
-use crate::{files, idle, log, shutdown, sys, udp};
+use crate::{files, idle, log, mac, shutdown, sys, udp};
 
 pub const DOCKER_SOCK: &str = "/run/docker.sock";
 const AUTHORIZED_KEYS: &str = "/run/lodka/authorized_keys";
@@ -153,6 +153,7 @@ fn serve(stream: UnixStream) -> io::Result<()> {
         Ok(false) => {}
         Err(e) => log!("eth0's MTU {mtu}: {e}"),
       },
+      Some(Ctl::Vpn(routes)) => mac::set_vpn(routes),
       _ => log!("control: unexpected {line:?}"),
     }
   }

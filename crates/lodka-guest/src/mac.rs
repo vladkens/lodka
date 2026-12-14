@@ -1,19 +1,20 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! The Mac as containers reach it, `host.docker.internal`: its address on the shared network, the
 //! guest's gateway, whose TCP iptables redirects here and lodka joins to the Mac's localhost, and
-//! whose DNS answers the name here and passes the rest on to the Mac's.
+//! whose DNS answers the name here and passes the rest on to the Mac's. And TCP to the Mac's
+//! routes into a VPN, which vmnet's NAT doesn't take: redirected here too, lodka connects to it.
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use lodka_proto::HOST_PORT;
+use lodka_proto::{HOST_PORT, Port, Route};
 
 use crate::{log, sys};
 
@@ -32,6 +33,13 @@ const DNS_WAIT: Duration = Duration::from_secs(5);
 /// The queries passed on at once, a thread each; past it they're dropped, and asked again.
 const DNS_FLIGHT: usize = 256;
 static FLIGHT: AtomicUsize = AtomicUsize::new(0);
+/// The nat chain TCP to a VPN's routes goes through, from containers and the guest.
+const VPN_CHAIN: &str = "LODKA-VPN";
+/// Its second step: TCP from the guest's own networks, to a VPN's routes.
+const VPN_TO: &str = "LODKA-VPN-TO";
+/// The Mac's routes into a VPN, and the guest's networks its rules leave out, as the chain has
+/// them.
+static VPN: Mutex<(Vec<Route>, Vec<Route>)> = Mutex::new((Vec::new(), Vec::new()));
 
 /// Redirects the Mac's address, the default route's gateway, here, once DHCP gave it. Before
 /// dockerd, whose `host-gateway` it is.
@@ -45,6 +53,7 @@ pub fn start() -> io::Result<()> {
 
   thread::Builder::new().name("mac-tcp".into()).spawn(move || accept(tcp))?;
   thread::Builder::new().name("mac-dns".into()).spawn(move || dns(udp, gw))?;
+  thread::Builder::new().name("vpn".into()).spawn(recheck_vpn)?;
   Ok(())
 }
 
@@ -57,6 +66,9 @@ fn rules(gw: Ipv4Addr, me: Ipv4Addr) -> String {
   let own = format!("-m mark ! --mark {MARK}");
   [
     "*nat".into(),
+    format!(":{VPN_CHAIN} - [0:0]"),
+    format!("-I PREROUTING -p tcp -j {VPN_CHAIN}"),
+    format!("-I OUTPUT -p tcp {own} -j {VPN_CHAIN}"),
     format!("-I PREROUTING {to} -p tcp ! --dport 53 {go}"),
     format!("-I PREROUTING {to} -p udp --dport 53 {go}"),
     format!("-I OUTPUT {to} -p tcp ! --dport 53 {go}"),
@@ -105,15 +117,17 @@ fn accept(l: TcpListener) {
 }
 
 /// Joins a connection redirected from the Mac's address to the same port of the Mac's localhost,
-/// through lodka. Taken already by the kernel, it resets when lodka can't connect, as near as the
-/// guest gets to a refusal. One not redirected, made to this port itself, closes.
+/// or one to a VPN's address to it from the Mac, through lodka. Taken by the kernel already, it
+/// resets when lodka can't connect; one made to this port itself closes.
 fn reach(x: TcpStream) -> io::Result<()> {
   let to = sys::original_dst(&x)?;
-  if Some(to.ip()) != ADDR.get().map(|&x| x.into()) {
-    return Ok(());
-  }
+  let port = match to.ip() {
+    ip if Some(ip) == ADDR.get().map(|&x| x.into()) => Port::from(to.port()),
+    IpAddr::V4(ip) if is_vpn(ip) => Port { ip: Some(ip.into()), num: to.port() },
+    _ => return Ok(()),
+  };
 
-  match lodka(to.port()) {
+  match lodka(port) {
     Ok(Some(v)) => {
       x.set_nodelay(true)?;
       // As the vsock streams: a UnixStream only reads, writes and shuts down its descriptor.
@@ -130,15 +144,122 @@ fn reach(x: TcpStream) -> io::Result<()> {
   }
 }
 
-/// A stream to `port` on the Mac's localhost, once lodka says it connected; None when it
-/// couldn't, as nothing listens there.
-fn lodka(port: u16) -> io::Result<Option<UnixStream>> {
+/// A stream to `port` on the Mac's localhost, or at a VPN's address, once lodka says it
+/// connected; None when it couldn't, as nothing listens there.
+fn lodka(port: Port) -> io::Result<Option<UnixStream>> {
   let mut v = sys::vsock_connect(HOST_PORT)?;
   writeln!(v, "{port}")?;
   // lodka's line, empty or why not: only whether it is empty matters.
   let mut b = [0u8; 1];
   v.read_exact(&mut b)?;
   Ok((b[0] == b'\n').then_some(v))
+}
+
+// MARK: VPN
+
+/// Whether `ip` is in a VPN's route and none of the guest's own, as the chain's rules say: one
+/// made to this port itself, the guest's own address, would come back here through the Mac.
+fn is_vpn(ip: Ipv4Addr) -> bool {
+  let vpn = VPN.lock().unwrap();
+  let has = |x: &[Route]| x.iter().any(|x| x.contains(ip));
+  !ip.is_loopback() && has(&vpn.0) && !has(&vpn.1)
+}
+
+/// Sends TCP to the Mac's routes into a VPN, `routes`, through lodka from now on.
+pub fn set_vpn(routes: Vec<Route>) {
+  let mut vpn = VPN.lock().unwrap();
+  let res = own_routes().and_then(|own| {
+    apply(&routes, &own)?;
+    *vpn = (routes, own);
+    Ok(())
+  });
+  if let Err(e) = res {
+    log!("{NAME}: VPN routes: {e}");
+  }
+}
+
+/// Keeps the guest's networks out of the VPN's rules as they come: a network dockerd makes inside
+/// a VPN's route stays the guest's, as a Linux host's does. Its route comes before a container.
+fn recheck_vpn() {
+  let mut changes = match sys::route_changes() {
+    Ok(x) => x,
+    Err(e) => return log!("{NAME}: the guest's routes: {e}"),
+  };
+
+  let mut buf = vec![0u8; 16 << 10];
+  loop {
+    // Too many changes at once lose some (ENOBUFS): the routes are read anew either way.
+    if let Err(e) = changes.read(&mut buf)
+      && !matches!(e.raw_os_error(), Some(libc::ENOBUFS | libc::EINTR))
+    {
+      log!("{NAME}: the guest's routes: {e}");
+      return;
+    }
+
+    let mut vpn = VPN.lock().unwrap();
+    if vpn.0.is_empty() {
+      continue;
+    }
+
+    match own_routes() {
+      Ok(own) if own != vpn.1 => match apply(&vpn.0, &own) {
+        Ok(()) => vpn.1 = own,
+        Err(e) => log!("{NAME}: VPN routes: {e}"),
+      },
+      Ok(_) => {}
+      Err(e) => log!("{NAME}: /proc/net/route: {e}"),
+    }
+  }
+}
+
+fn apply(routes: &[Route], own: &[Route]) -> io::Result<()> {
+  let args = ["-w", "5", "--noflush"];
+  crate::run_input("iptables-restore", &args, vpn_rules(routes, own).as_bytes())
+}
+
+/// The VPN chains' rules, all anew: TCP to the guest's own addresses and networks stays, and so
+/// does TCP from elsewhere, which the guest's bridges pass between containers with sources of
+/// their own (a kind cluster's pods); the rest to a VPN's routes goes to lodka-guest.
+fn vpn_rules(routes: &[Route], own: &[Route]) -> String {
+  let mut x = vec!["*nat".into()];
+  for c in [VPN_CHAIN, VPN_TO] {
+    x.extend([format!(":{c} - [0:0]"), format!("-F {c}")]);
+  }
+
+  if !routes.is_empty() {
+    x.push(format!("-A {VPN_CHAIN} -m addrtype --dst-type LOCAL -j RETURN"));
+    x.extend(own.iter().map(|r| format!("-A {VPN_CHAIN} -d {r} -j RETURN")));
+    x.extend(own.iter().map(|r| format!("-A {VPN_CHAIN} -s {r} -j {VPN_TO}")));
+    let go = format!("-j REDIRECT --to-ports {PORT}");
+    x.extend(routes.iter().map(|r| format!("-A {VPN_TO} -d {r} {go}")));
+  }
+
+  x.push("COMMIT\n".into());
+  x.join("\n")
+}
+
+/// The guest's networks, which it reaches itself: its routes with no gateway but the default.
+fn own_routes() -> io::Result<Vec<Route>> {
+  Ok(parse_routes(&std::fs::read_to_string("/proc/net/route")?))
+}
+
+/// /proc/net/route's networks with no gateway: each line an interface, then its destination,
+/// gateway, flags and the rest, the mask eighth, addresses in hex as the kernel holds them.
+fn parse_routes(text: &str) -> Vec<Route> {
+  let hex = |x: &str| u32::from_str_radix(x, 16).ok().map(|x| Ipv4Addr::from(x.to_ne_bytes()));
+  let mut out = Vec::new();
+  for line in text.lines().skip(1) {
+    let f: Vec<&str> = line.split_whitespace().collect();
+    let (Some(dst), Some(gw), Some(mask)) = (f.get(1), f.get(2), f.get(7)) else { continue };
+    let (Some(dst), Some(gw), Some(mask)) = (hex(dst), hex(gw), hex(mask)) else { continue };
+    let len = u32::from(mask).leading_ones() as u8;
+    let r = Route::new(dst, len);
+    if f[0] != "lo" && gw.is_unspecified() && len > 0 && !out.contains(&r) {
+      out.push(r);
+    }
+  }
+
+  out
 }
 
 // MARK: DNS
@@ -273,6 +394,38 @@ fn answer(q: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn the_guests_own_networks() {
+    let text = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+eth0\t00000000\t0140A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0
+eth0\t0040A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
+br-1\t0000000A\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0
+lo\t0000007F\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0
+";
+    let own: Vec<_> = parse_routes(text).iter().map(|x| x.to_string()).collect();
+    assert_eq!(own, ["192.168.64.0/24", "172.17.0.0/16", "10.0.0.0/8"]);
+  }
+
+  #[test]
+  fn sends_a_vpns_routes_to_lodka() {
+    let routes = ["10.0.0.0/8".parse().unwrap(), "0.0.0.0/1".parse().unwrap()];
+    let own = ["172.17.0.0/16".parse().unwrap()];
+    let rules = vpn_rules(&routes, &own);
+    let empty = format!(":{VPN_CHAIN} - [0:0]\n-F {VPN_CHAIN}\n:{VPN_TO} - [0:0]\n-F {VPN_TO}");
+    let want = format!(
+      "*nat\n{empty}\n\
+       -A {VPN_CHAIN} -m addrtype --dst-type LOCAL -j RETURN\n\
+       -A {VPN_CHAIN} -d 172.17.0.0/16 -j RETURN\n\
+       -A {VPN_CHAIN} -s 172.17.0.0/16 -j {VPN_TO}\n\
+       -A {VPN_TO} -d 10.0.0.0/8 -j REDIRECT --to-ports 1\n\
+       -A {VPN_TO} -d 0.0.0.0/1 -j REDIRECT --to-ports 1\nCOMMIT\n"
+    );
+    assert_eq!(rules, want);
+    // None: the chains emptied.
+    assert_eq!(vpn_rules(&[], &own), format!("*nat\n{empty}\nCOMMIT\n"));
+  }
 
   /// A query of one question, with EDNS's OPT record after it, as dig and resolvers send.
   fn query(name: &str, kind: u16) -> Vec<u8> {

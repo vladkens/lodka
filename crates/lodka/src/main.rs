@@ -13,6 +13,7 @@ mod ports;
 mod share;
 mod ui;
 mod vm;
+mod vpn;
 
 #[cfg(test)]
 mod tests;

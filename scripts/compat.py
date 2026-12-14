@@ -1757,10 +1757,13 @@ manual(
     "N4",
     "Hosts behind a corporate VPN",
     """
-A VPN is needed. With it connected, compare the Mac and a container:
+A VPN is needed, and a host only it reaches. Connect it after lodka start, then:
+netstat -rn -f inet | grep -E 'utun|ipsec|ppp'; grep 'vpn routes' ~/.local/state/lodka/lodka.log
 curl -s -m 5 -o /dev/null -w '%{http_code}\\n' https://<intranet host>/
 docker run --rm alpine wget -qO /dev/null -T 5 https://<intranet host>/ && echo ok
-Expected: the same answer; repeat with a full-tunnel and a split-tunnel VPN.""",
+Expected: lodka.log lists the VPN's routes netstat shows (`0.0.0.0/1 128.0.0.0/1` or `0.0.0.0/0`
+for one that takes all traffic), and the container gets what curl gets; repeat with a full-tunnel
+and a split-tunnel VPN.""",
 )
 manual(
     "N6",

@@ -678,6 +678,33 @@ const NLMSG_HDRLEN: usize = 16;
 /// A dump's batches are 32 KiB at most: the kernel sizes them by the reader's buffer, up to that.
 const DIAG_BATCH: usize = 32 << 10;
 
+/// A socket that reads a message each time the guest's IPv4 routes change: one added as dockerd
+/// makes a network, before any container joins it.
+pub fn route_changes() -> io::Result<fs::File> {
+  // SAFETY: socket(2) with constant arguments; the descriptor is owned at once below.
+  let fd = unsafe {
+    libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE)
+  };
+  if fd < 0 {
+    return Err(io::Error::last_os_error());
+  }
+
+  // SAFETY: a fresh descriptor nothing else owns, bound to the IPv4 routes' group with a zeroed
+  // sockaddr_nl of its own size.
+  unsafe {
+    let fd = OwnedFd::from_raw_fd(fd);
+    let mut sa: libc::sockaddr_nl = std::mem::zeroed();
+    sa.nl_family = libc::AF_NETLINK as u16;
+    sa.nl_groups = libc::RTMGRP_IPV4_ROUTE as u32;
+    let size = size_of::<libc::sockaddr_nl>() as u32;
+    if libc::bind(fd.as_raw_fd(), (&raw const sa).cast(), size) < 0 {
+      return Err(io::Error::last_os_error());
+    }
+
+    Ok(fs::File::from(fd))
+  }
+}
+
 /// The addresses and inodes of the sockets of a family (`AF_INET` or `AF_INET6`) and protocol
 /// that listen, from a sock_diag dump asked for the LISTEN state, the CLOSE one for UDP: the
 /// kernel then doesn't walk TCP's connections at all.

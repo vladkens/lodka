@@ -28,6 +28,7 @@ docker run --rm hello-world   # then the docker commands you know
 - 🧠 **Light when idle**: about 1% of one core and 0.5 GB; freed memory goes back to the Mac
 - 🔌 Containers' ports on `localhost`; the VM's own address (new each start) reachable too
 - 🏠 `host.docker.internal` in containers and builds is the Mac's `localhost`, every port
+- 🛡️ Containers reach hosts behind the Mac's VPN, over TCP
 - 🧬 x86-64 images (`--platform linux/amd64`) run through the Mac's own Rosetta
 - 💾 Docker's data on a sparse disk that gives freed space back to the Mac
 - 🪶 A small guest: a kernel with only what Docker needs and a read-only erofs root

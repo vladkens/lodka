@@ -6,7 +6,7 @@
 //! certificates.
 
 use std::io::{self, Read};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,9 +26,9 @@ pub const FORWARD_LINE_MAX: usize =
 /// The guest dials this once at boot, before dockerd starts, for the files lodka gives it
 /// (`pack`); lodka sends them and closes.
 pub const FILES_PORT: u32 = 1027;
-/// The guest dials this for each connection a container makes to the Mac's address, and first
-/// sends the port as a line; lodka connects to it on the Mac's loopback and answers a line, empty
-/// once it did, else why not; then the connection's data.
+/// The guest dials this for each connection to the Mac's address or a VPN's route (`Vpn`), and
+/// sends a `Port` line: the port, which lodka connects to on the Mac's loopback, or an address
+/// and port; lodka answers a line, empty once it connected, else why not; then the data.
 pub const HOST_PORT: u32 = 1028;
 /// The guest dials this for each connection to the SSH agent's socket in the VM; lodka joins it
 /// to the Mac's agent.
@@ -102,6 +102,42 @@ impl std::str::FromStr for Port {
   }
 }
 
+/// An IPv4 route: its network, `10.0.0.0/8`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Route {
+  pub net: Ipv4Addr,
+  pub len: u8,
+}
+
+impl Route {
+  /// The route to `ip`'s network of `len` bits, the bits past them cleared.
+  pub fn new(ip: Ipv4Addr, len: u8) -> Route {
+    let len = len.min(32);
+    let mask = u32::MAX.checked_shl(32 - len as u32).unwrap_or(0);
+    Route { net: Ipv4Addr::from(u32::from(ip) & mask), len }
+  }
+
+  pub fn contains(&self, ip: Ipv4Addr) -> bool {
+    Route::new(ip, self.len).net == self.net
+  }
+}
+
+impl std::fmt::Display for Route {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "{}/{}", self.net, self.len)
+  }
+}
+
+impl std::str::FromStr for Route {
+  type Err = ();
+
+  fn from_str(x: &str) -> Result<Route, ()> {
+    let (ip, len) = x.split_once('/').ok_or(())?;
+    let len = len.parse().ok().filter(|&x| x <= 32).ok_or(())?;
+    Ok(Route::new(ip.parse().map_err(|_| ())?, len))
+  }
+}
+
 /// The first line of a connection to FORWARD_PORT, without its end.
 pub fn forward_line(proto: Proto, addr: SocketAddr) -> String {
   format!("{addr}{}", proto.suffix())
@@ -114,8 +150,8 @@ pub fn parse_forward(line: &str) -> Option<(Proto, SocketAddr)> {
 }
 
 /// One line on the control channel. Host to guest: `Time`, `Key`, `Poweroff`, `Bound`, `Sleep`,
-/// `Mtu`; guest to host: `Hello`, `Addr`, `Refused`, `Docker`, `Ports`, `Bind`, `Idle`, `Busy`,
-/// `Sleep`, `Awake`.
+/// `Mtu`, `Vpn`; guest to host: `Hello`, `Addr`, `Refused`, `Docker`, `Ports`, `Bind`, `Idle`,
+/// `Busy`, `Sleep`, `Awake`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ctl {
   /// The Mac's clock, as seconds and nanoseconds since the epoch.
@@ -159,6 +195,9 @@ pub enum Ctl {
   Awake,
   /// The MTU of the Mac's route now, for the guest's network card: as a VPN comes up or goes.
   Mtu(u16),
+  /// The Mac's routes into a VPN now, which vmnet's NAT doesn't take packets to: the guest sends
+  /// TCP to them through lodka (HOST_PORT). Told on connect and as they change.
+  Vpn(Vec<Route>),
 }
 
 impl Ctl {
@@ -198,6 +237,7 @@ impl Ctl {
       "sleep" => Ctl::Sleep,
       "awake" => Ctl::Awake,
       "mtu" => Ctl::Mtu(arg.parse().ok()?),
+      "vpn" => Ctl::Vpn(arg.split_whitespace().map(|x| x.parse().ok()).collect::<Option<_>>()?),
       _ => return None,
     };
 
@@ -231,6 +271,10 @@ impl std::fmt::Display for Ctl {
       Ctl::Sleep => write!(f, "sleep"),
       Ctl::Awake => write!(f, "awake"),
       Ctl::Mtu(mtu) => write!(f, "mtu {mtu}"),
+      Ctl::Vpn(routes) => {
+        let routes: Vec<_> = routes.iter().map(|x| x.to_string()).collect();
+        write!(f, "vpn {}", routes.join(" "))
+      }
     }
   }
 }
@@ -727,6 +771,8 @@ mod tests {
       Ctl::Sleep,
       Ctl::Awake,
       Ctl::Mtu(1380),
+      Ctl::Vpn(vec![]),
+      Ctl::Vpn(vec![Route::new([10, 0, 0, 0].into(), 8), Route::new([0, 0, 0, 0].into(), 0)]),
     ];
     for x in cases {
       assert_eq!(Ctl::parse(&format!("{x}\n")), Some(x));
@@ -767,8 +813,25 @@ mod tests {
       "mtu",
       "mtu 70000",
       "mtu/udp 1380",
+      "vpn 10.0.0.0",
+      "vpn 10.0.0.0/33",
+      "vpn ::/0",
     ] {
       assert_eq!(Ctl::parse(x), None, "{x}");
+    }
+  }
+
+  #[test]
+  fn routes() {
+    let r: Route = "10.1.2.3/8".parse().unwrap();
+    assert_eq!(r.to_string(), "10.0.0.0/8");
+    assert!(r.contains([10, 255, 0, 1].into()) && !r.contains([11, 0, 0, 1].into()));
+    let all: Route = "0.0.0.0/0".parse().unwrap();
+    assert!(all.contains([203, 0, 113, 5].into()));
+    let one: Route = "192.168.1.7/32".parse().unwrap();
+    assert!(one.contains([192, 168, 1, 7].into()) && !one.contains([192, 168, 1, 8].into()));
+    for x in ["10.0.0.0", "10.0.0.0/33", "10.0.0/8", "/8"] {
+      assert_eq!(x.parse::<Route>(), Err(()), "{x}");
     }
   }
 

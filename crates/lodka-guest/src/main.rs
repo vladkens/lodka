@@ -16,12 +16,13 @@ mod sys;
 mod trim;
 mod udp;
 
+use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
@@ -481,6 +482,34 @@ fn host_key() -> io::Result<()> {
   Ok(())
 }
 
+/// Commands run once booted whose end someone waits for: pid, and where the reaper sends its
+/// status.
+static WAITED: Mutex<Vec<(u32, mpsc::Sender<i32>)>> = Mutex::new(Vec::new());
+/// How long `run_input` waits for its command to end.
+const RUN_WAIT: Duration = Duration::from_secs(10);
+
+/// Runs a command to its end with `input` on its stdin, once booted too: the reaper hands its
+/// exit status over.
+pub fn run_input(cmd: &str, args: &[&str], input: &[u8]) -> io::Result<()> {
+  let (tx, rx) = mpsc::channel();
+  // Under the lock, so the reaper can't take the child before it is listed.
+  let mut c = {
+    let mut list = WAITED.lock().unwrap();
+    let c = Command::new(cmd).args(args).stdin(Stdio::piped()).spawn()?;
+    list.push((c.id(), tx));
+    c
+  };
+
+  // Dropped after the write: the command reads its input's end.
+  let wrote = c.stdin.take().map_or(Ok(()), |mut x| x.write_all(input));
+  let st = rx.recv_timeout(RUN_WAIT).map_err(|_| io::Error::other(format!("{cmd}: no end")))?;
+  wrote?;
+  match libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0 {
+    true => Ok(()),
+    false => Err(io::Error::other(format!("{cmd}: status {st:#x}"))),
+  }
+}
+
 /// Runs a command to its end; only while booting, before the reaper takes every exit.
 fn run(cmd: &str, args: &[&str]) -> io::Result<()> {
   let st = Command::new(cmd).args(args).stdin(Stdio::null()).status()?;
@@ -669,6 +698,13 @@ fn reap() -> ! {
       continue;
     }
 
+    let mut waited = WAITED.lock().unwrap();
+    if let Some(i) = waited.iter().position(|x| x.0 == pid as u32) {
+      let _ = waited.remove(i).1.send(status);
+      continue;
+    }
+
+    drop(waited);
     let mut list = RUNNING.lock().unwrap();
     let Some(i) = list.iter().position(|x| x.0 == pid as u32) else { continue };
     let (_, name) = list.remove(i);

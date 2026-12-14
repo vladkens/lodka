@@ -54,6 +54,8 @@ const STOP_WAIT: Duration = Duration::from_secs(1);
 /// (net.inet.udp.maxdgram), and a longer reply would fail.
 const UDP_SNDBUF: libc::c_int = 128 << 10;
 
+/// How long lodka tries to connect to a VPN's address for the guest, as Kiri does.
+const VPN_WAIT: Duration = Duration::from_secs(10);
 /// Where each port listens on the Mac.
 const LOCAL: [IpAddr; 2] = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
 
@@ -313,9 +315,9 @@ fn serve(rx: Receiver<TcpStream>, addr: SocketAddr, dial: &Dial) {
 }
 
 /// A connection from the guest to the Mac's localhost: its first line names the port, which
-/// lodka connects to on 127.0.0.1, else on ::1 (Node's `localhost`), and answers a line, empty
-/// once it did, else why not; then joins the two.
-pub fn reach(mut x: UnixStream) -> io::Result<()> {
+/// lodka connects to on 127.0.0.1, else on ::1 (Node's `localhost`), or an address and port, one
+/// `vpn` says is a VPN's; it answers a line, empty once it did, else why not; then joins the two.
+pub fn reach(mut x: UnixStream, vpn: impl Fn(Ipv4Addr) -> bool) -> io::Result<()> {
   let mut line = Vec::new();
   let mut b = [0u8; 1];
   // A byte at a time: what follows the line is the connection's own data.
@@ -325,18 +327,26 @@ pub fn reach(mut x: UnixStream) -> io::Result<()> {
       break;
     }
 
-    if line.len() == "65535".len() {
+    if line.len() == "255.255.255.255:65535".len() {
       return Err(io::Error::other("the port line is too long"));
     }
 
     line.push(b[0]);
   }
 
-  let port: u16 = std::str::from_utf8(&line)
+  let port: Port = std::str::from_utf8(&line)
     .ok()
     .and_then(|x| x.parse().ok())
     .ok_or_else(|| io::Error::other(format!("bad port {line:?}")))?;
-  match TcpStream::connect(&LOCAL.map(|ip| SocketAddr::new(ip, port))[..]) {
+  let tcp = match port.ip {
+    None => TcpStream::connect(&LOCAL.map(|ip| SocketAddr::new(ip, port.num))[..]),
+    Some(IpAddr::V4(ip)) if vpn(ip) => {
+      TcpStream::connect_timeout(&SocketAddr::new(ip.into(), port.num), VPN_WAIT)
+    }
+    Some(ip) => Err(io::Error::other(format!("{ip}: not a VPN's address"))),
+  };
+
+  match tcp {
     Ok(tcp) => {
       x.write_all(b"\n")?;
       relay(tcp, x)
@@ -570,7 +580,7 @@ mod tests {
       });
 
       let (guest, mac) = UnixStream::pair().unwrap();
-      thread::spawn(move || reach(mac));
+      thread::spawn(move || reach(mac, |_| false));
       (&guest).write_all(format!("{port}\nping").as_bytes()).unwrap();
       let mut buf = [0u8; 5];
       (&guest).read_exact(&mut buf).unwrap();
@@ -580,16 +590,40 @@ mod tests {
     // Nothing listens: the reason, then the end.
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let (guest, mac) = UnixStream::pair().unwrap();
-    thread::spawn(move || reach(mac));
+    thread::spawn(move || reach(mac, |_| false));
     (&guest).write_all(format!("{port}\n").as_bytes()).unwrap();
     let mut rep = String::new();
     (&guest).read_to_string(&mut rep).unwrap();
     assert!(rep.contains("refused") && rep.ends_with('\n'), "{rep}");
 
+    // A VPN's address: here the Mac's own on its LAN, which no packet needs to find; none when
+    // it has no network.
+    let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+    if let Ok(ip) = probe.connect("192.0.2.1:9").and_then(|_| probe.local_addr()).map(|x| x.ip()) {
+      let l = TcpListener::bind((ip, 0)).unwrap();
+      let to = l.local_addr().unwrap();
+      thread::spawn(move || l.accept().unwrap().0.write_all(b"pong").unwrap());
+
+      let (guest, mac) = UnixStream::pair().unwrap();
+      thread::spawn(move || reach(mac, |_| true));
+      (&guest).write_all(format!("{to}\n").as_bytes()).unwrap();
+      let mut buf = [0u8; 5];
+      (&guest).read_exact(&mut buf).unwrap();
+      assert_eq!(&buf, b"\npong", "{to}");
+    }
+
+    // An address that isn't a VPN's.
+    let (guest, mac) = UnixStream::pair().unwrap();
+    thread::spawn(move || reach(mac, |_| false));
+    (&guest).write_all(format!("127.0.0.1:{port}\n").as_bytes()).unwrap();
+    let mut rep = String::new();
+    (&guest).read_to_string(&mut rep).unwrap();
+    assert!(rep.contains("not a VPN's address"), "{rep}");
+
     for bad in ["http\n", "70000\n", "123456\n"] {
       let (guest, mac) = UnixStream::pair().unwrap();
       (&guest).write_all(bad.as_bytes()).unwrap();
-      assert!(reach(mac).is_err(), "{bad}");
+      assert!(reach(mac, |_| false).is_err(), "{bad}");
     }
   }
 
