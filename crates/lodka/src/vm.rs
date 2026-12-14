@@ -22,7 +22,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use std::{env, thread};
 
 use lodka_proto::{
@@ -42,8 +42,14 @@ use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir};
 use crate::ports::{self, ACCEPT_AGAIN, Dial, Ports};
 use crate::{bad, dockerd, share};
 
-/// How often the guest's clock is set from the Mac's; it stands still while the Mac sleeps.
+/// How often the guest's clock is set from the Mac's.
 const TIME_EVERY: Duration = Duration::from_secs(30);
+/// How often lodka looks whether the Mac slept: the guest's clock stood still all that time, and
+/// gets the Mac's at once.
+const WAKE_EVERY: Duration = Duration::from_secs(2);
+/// How far the Mac's clock moves from `Instant` before the guest gets it at once: twice what the
+/// guest steps its clock for (lodka-guest's `set_time`).
+const JUMP: Duration = Duration::from_secs(1);
 /// How long a control line may wait for the guest to take it.
 const SEND_WAIT: Duration = Duration::from_secs(1);
 /// How long Docker's socket holds connections for dockerd to answer in a new guest: past it,
@@ -246,9 +252,16 @@ pub fn serve() -> io::Result<()> {
   serve_docker(docker, conn, ctl.clone())?;
   let c = ctl.clone();
   thread::Builder::new().name("time".into()).spawn(move || {
+    let (mut wall, mut mono, mut sent) = (SystemTime::now(), Instant::now(), Instant::now());
     loop {
-      thread::sleep(TIME_EVERY);
-      c.send(&Ctl::now());
+      thread::sleep(WAKE_EVERY);
+      let (w, m) = (SystemTime::now(), Instant::now());
+      if jumped(wall, w, m - mono) || sent.elapsed() >= TIME_EVERY {
+        c.send(&Ctl::now());
+        sent = m;
+      }
+
+      (wall, mono) = (w, m);
     }
   })?;
   let (c, stopper) = (ctl.clone(), m.stopper());
@@ -276,6 +289,18 @@ pub fn serve() -> io::Result<()> {
 
   dirs::clear_state(false);
   Ok(())
+}
+
+/// Whether the Mac's clock moved from `was` to `now` other than `Instant` did, `mono`: the Mac
+/// slept, and `Instant` (CLOCK_UPTIME_RAW) stood still with the guest's clock, or the Mac's clock
+/// was set.
+fn jumped(was: SystemTime, now: SystemTime, mono: Duration) -> bool {
+  let wall = match now.duration_since(was) {
+    Ok(x) => x.as_secs_f64(),
+    Err(e) => -e.duration().as_secs_f64(),
+  };
+
+  (wall - mono.as_secs_f64()).abs() > JUMP.as_secs_f64()
 }
 
 /// The VM asleep: no guest, and the VM's lock, data disk and Docker socket held. The socket's
@@ -1199,6 +1224,19 @@ mod tests {
     }
 
     fs::remove_dir_all(&tmp).unwrap();
+  }
+
+  #[test]
+  fn a_wake_or_a_set_clock_is_a_jump() {
+    let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let s = Duration::from_secs;
+    // Looks 2 s apart, and a gap under a second between the clocks: no jump.
+    assert!(!jumped(t, t + s(2), s(2)));
+    assert!(!jumped(t, t + Duration::from_millis(2_400), s(2)));
+    // The Mac slept an hour between two looks: Instant moved 2 s.
+    assert!(jumped(t, t + s(3602), s(2)));
+    // The Mac's clock set back a minute.
+    assert!(jumped(t, t - s(58), s(2)));
   }
 
   #[test]

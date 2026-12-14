@@ -1799,7 +1799,7 @@ manual(
     """
 Sleep the Mac 10 minutes (pmset sleepnow), then at once on wake:
 date -u +%s; docker run --rm alpine date -u +%s; lodka ssh -- date -u +%s
-Expected: all three within a second (lodka sends the time every 30 s, not on wake).""",
+Expected: all three within a second (lodka sends the time within 2 s of a wake).""",
 )
 manual(
     "L1",

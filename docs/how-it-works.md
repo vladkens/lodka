@@ -32,7 +32,7 @@
   went away and came back at its path answers again.
 - In the guest, `lodka-guest` is PID 1: it mounts the file systems, starts DHCP, sshd and dockerd
   (once DHCP gave DNS, as Docker's systemd unit waits for the network) and keeps them running, and tells lodka the guest's address and listening ports. Before dockerd, it takes from lodka, over vsock, the files `lodka start` read, which lodka gives only to a boot's first connection: daemon.json into `/etc/docker`, the root CAs into a tmpfs over `/usr/local/share/ca-certificates` and by `update-ca-certificates` into the system's bundle, registries' certificates into `/etc/docker/certs.d`; the same at each wake. dockerd checks the user's daemon.json first (`--validate`); one it refuses, or one dockerd exits with twice before Docker first answers, gives way to lodka's defaults, and the guest tells lodka why. A reboot reads the files again, and keeps the ones it ran with when it can't. dockerd's flags are only its socket and its userland proxy, lodka's other settings (`log-level`) in daemon.json: dockerd refuses a key set both ways. At boot it
-  takes the Mac's time zone, and puts a link to dockerd's socket at the path of the Mac's, which
+  takes the Mac's time zone and time, and puts a link to dockerd's socket at the path of the Mac's, which
   containers mount (Testcontainers). As the VM stops, dockerd gets up to 90 s, as systemd gives
   it, to stop the containers within their stop timeouts; a second `lodka stop` waits for the
   first, and only `--force` cuts it short.
@@ -46,6 +46,7 @@
   the container the proxy names. An address the Mac hasn't, or a port below 1024 there, which
   only root may take on one address, fails `docker run`.
 - Sleep: once nothing of the person's runs in the guest (a container, `docker exec`, a build, a `lodka ssh` session), no Docker API connection is open and no container would start with dockerd (`--restart always`, even stopped), for the time `sleep` sets, the guest powers off. `lodka _vm` stays, holding the VM's lock, its disk and Docker's socket, whose next connection waits in the socket's queue while the VM boots again in the same process. `lodka ssh` and `lodka start` wake it that way, `lodka status` doesn't. What the guest kept in memory goes, as at a stop.
+- Time: the guest's clock stands still while the Mac sleeps. lodka sends it the Mac's time every 30 s, and within 2 s of a wake: it looks every 2 s whether the Mac's clock moved on more than its monotonic one, which stops in sleep too. The guest steps its clock when it is off by half a second or more, and slews a smaller gap.
 - Out of memory in the guest, the kernel kills any container's or `lodka ssh` session's process
   before dockerd and what it starts (containerd, the shims, the proxies, a build's RUN steps):
   those run at oom_score_adj -500, as Docker's packages set it; udhcpc and sshd's listener at
