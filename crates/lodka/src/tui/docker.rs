@@ -147,12 +147,18 @@ impl Docker {
     UnixStream::connect(&self.sock)
   }
 
-  /// The answer's body; an error says it in Docker's words. Done already (304) is done.
-  fn send(&self, method: &str, path: &str) -> io::Result<Vec<u8>> {
+  /// The answer's status and body.
+  fn call(&self, method: &str, path: &str) -> io::Result<(u16, Vec<u8>)> {
     let mut rep = ask(self.dial()?, method, path)?;
     let mut body = Vec::new();
     rep.body.read_to_end(&mut body)?;
-    if rep.status < 400 { Ok(body) } else { Err(failed(rep.status, &body)) }
+    Ok((rep.status, body))
+  }
+
+  /// The answer's body; an error says it in Docker's words. Done already (304) is done.
+  fn send(&self, method: &str, path: &str) -> io::Result<Vec<u8>> {
+    let (status, body) = self.call(method, path)?;
+    if status < 400 { Ok(body) } else { Err(failed(status, &body)) }
   }
 
   fn get<T: DeserializeOwned>(&self, path: &str) -> io::Result<T> {
@@ -213,8 +219,18 @@ impl Docker {
   /// Removes a container after a stop it can handle, as `docker compose down`: removed by force,
   /// a running one is killed at once. Its anonymous volumes stay, as with `docker rm`.
   pub fn remove(&self, id: &str) -> io::Result<()> {
-    self.stop(id)?;
-    self.send("DELETE", &format!("/containers/{id}")).map(drop)
+    let path = format!("/containers/{id}");
+    let (status, body) = self.call("POST", &format!("{path}/stop"))?;
+    let (status, body) = if status < 400 { self.call("DELETE", &path)? } else { (status, body) };
+    match status {
+      // one run with `--rm` goes by itself once it stops: gone already, or going
+      404 => Ok(()),
+      409 if failed(status, &body).to_string().contains("already in progress") => {
+        self.call("POST", &format!("{path}/wait?condition=removed")).map(drop)
+      }
+      400.. => Err(failed(status, &body)),
+      _ => Ok(()),
+    }
   }
 
   /// Removes a tag, and the image with its last one; an image without tags by its id.
@@ -965,6 +981,32 @@ pub mod tests {
       "GET /networks?filters=%7B%22label%22%3A%5B%22com.docker.compose.project%3Dshop%22%5D%7D";
     assert!(asked.contains(&filter.to_string()), "{asked:?}");
     assert_eq!(asked.last().unwrap(), "DELETE /networks/18391729");
+
+    // a container goes after a stop; one run with --rm is gone by then, or going
+    let going = r#"{"message":"removal of container c is already in progress"}"#;
+    let f = fake(vec![
+      ("DELETE /containers/a", empty("204 No Content")),
+      ("DELETE /containers/b", json("404 Not Found", r#"{"message":"No such container: b"}"#)),
+      ("DELETE /containers/c", json("409 Conflict", going)),
+      ("POST /containers/c/wait", json("200 OK", r#"{"StatusCode":137}"#)),
+      ("POST /containers/d/stop", json("404 Not Found", r#"{"message":"No such container: d"}"#)),
+      ("DELETE /containers/e", json("409 Conflict", r#"{"message":"container e is paused"}"#)),
+      ("POST ", empty("204 No Content")),
+    ]);
+    let d = &f.docker;
+    assert!(["a", "b", "c", "d"].iter().all(|x| d.remove(x).is_ok()));
+    assert_eq!(d.remove("e").unwrap_err().to_string(), "container e is paused");
+    let asked = f.asked();
+    assert_eq!(asked[..2], ["POST /containers/a/stop", "DELETE /containers/a"]);
+    assert_eq!(
+      asked[4..8],
+      [
+        "POST /containers/c/stop",
+        "DELETE /containers/c",
+        "POST /containers/c/wait?condition=removed",
+        "POST /containers/d/stop",
+      ]
+    );
 
     // no VM at the socket
     let gone = Docker::new("/nonexistent/docker.sock".into());

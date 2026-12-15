@@ -2190,15 +2190,17 @@ pub mod tests {
       ["POST /containers/prune", "POST /images/prune", "POST /volumes/prune", "POST /build/prune"]
     );
     assert_eq!(asked[3], "POST /build/prune?all=1");
+    let (_, said) = run(job(What::Clean(vec![Prune::Build], 12_288), "the build cache"));
+    assert_eq!(said, "Cleaned the build cache, freed 12K");
 
     // a failure in Docker's words
-    let no = json("409 Conflict", r#"{"message":"removal of container a is already in progress"}"#);
+    let no = json("409 Conflict", r#"{"message":"cannot remove container a: its files are busy"}"#);
     let (oops, stopped) = (b"HTTP/1.1 500 Oops\r\n\r\n".to_vec(), empty("304 Not Modified"));
     let f =
       fake(vec![("DELETE /containers/", no), ("POST /containers/c/", oops), ("POST ", stopped)]);
     let x = job(What::Remove(ids(&["a", "b"]), Some("shop".into())), "shop");
     let e = x.run(&f.docker).unwrap_err();
-    assert_eq!(x.failed(&e), "Cannot delete shop: removal of container a is already in progress");
+    assert_eq!(x.failed(&e), "Cannot delete shop: cannot remove container a: its files are busy");
     assert!(!f.asked().iter().any(|x| x.contains("networks")));
     let x = job(What::Stop(ids(&["c"])), "web");
     assert_eq!(x.failed(&x.run(&f.docker).unwrap_err()), "Cannot stop web: Docker answered 500");
