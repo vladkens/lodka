@@ -34,7 +34,7 @@ policies, stop timeouts, binfmt, `share = none`, a killed VM), then one in a VM 
 own (a full disk, grown). Everything goes at the end unless `--keep`; `--json` saves the results.
 A case during which dockerd died fails, whatever it checked; one during which Docker's API didn't
 answer is an error. The cases that write gigabytes skip when the Mac has no room for them. A full
-run takes about 15 minutes, 12 VM starts, and pulls about 3.5 GB.
+run takes about 50 minutes, 14 VM starts, and pulls about 3.5 GB.
 """
 
 import argparse

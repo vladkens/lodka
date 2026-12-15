@@ -16,6 +16,62 @@ alone on one Mac, with the same image.
 | The Mac itself | 143ms |  | 221ms | 1.00s |  |  |
 | lodka against the best other | 5.2× faster | 8.1× faster | 4.3× faster | 17% slower | 7% faster | 18% slower |
 
+## Live reload
+
+Dev servers in containers, their code in a folder of the Mac and edited there: from a save to the
+first answer with the new code, median / worst of 200 saves of each kind (5 after sitting idle),
+and the saves never served. lodka alone so far: 0.4.0, main at ff59b84, on 2026-12-15 with
+macOS 27.2.1.
+
+### FastAPI under `uvicorn --reload`
+
+| | lodka |
+|---|---:|
+| Written in place | 778ms / 790ms |
+| Saved by rename | 775ms / 798ms |
+| Truncated and rewritten | 777ms / 794ms |
+| A new file | 775ms / 796ms |
+| A file removed | 774ms / 791ms |
+| In a folder nine deep | 774ms / 792ms |
+| Five saves in a row | 780ms / 792ms |
+| `git checkout` of 216 files | 707ms / 743ms |
+| After sitting idle | 797ms / 1705ms |
+| Reloads missed | 0 of 1605 |
+
+### vite
+
+| | lodka |
+|---|---:|
+| Written in place | 22ms / 30ms |
+| Saved by rename | 21ms / 35ms |
+| Truncated and rewritten | 21ms / 34ms |
+| A new file | 22ms / 29ms |
+| A file removed | 122ms / 127ms |
+| In a folder nine deep | 18ms / 36ms |
+| Five saves in a row | 19ms / 24ms |
+| `git checkout` of 216 files | 47ms / 70ms |
+| After sitting idle | 32ms / 1017ms |
+| Reloads missed | 0 of 1605 |
+
+### `inotifywait`
+
+| | lodka |
+|---|---:|
+| Written in place | 14ms / 20ms |
+| Saved by rename | 14ms / 80ms |
+| Truncated and rewritten | 14ms / 70ms |
+| A new file | 15ms / 26ms |
+| A file removed | 16ms / 19ms |
+| In a folder nine deep | 15ms / 25ms |
+| Five saves in a row | 12ms / 22ms |
+| `git checkout` of 216 files | 1ms / 1ms |
+| After sitting idle | 19ms / 1013ms |
+| Reloads missed | 0 of 1605 |
+
+The worst after sitting idle is FSEvents' own: macOS tells a watcher that heard nothing for 15 s
+of the next change late. On this Mac with no VM, a save after 30 s of quiet was told a median
+265 ms and at worst 1.5 s after it, and 11 ms after it when saves follow one another.
+
 ## Containers
 
 | | `docker run` | `npm ci` | 1 GiB written, fsync | `docker build` |

@@ -1,5 +1,7 @@
 # Live reload of the Mac's edits, tested with real dev servers
 
+Done: 2026-12-15
+
 bench.py times a Mac edit seen by a tiny watcher (inotify and `stat`, 12–13 ms), and compat's F5–F7 take single events from other VMs' bug reports. Neither runs what a person runs: a dev server in a container, its code in a folder of the Mac, edited there by an editor or git, and expected to serve the new code at once, every time. Other Docker VMs lost such events or delivered them late for years. Done when real dev servers on M2 show, for each way an edit is made, how soon the new code answers and how many of 200 edits in a row are missed; the speed is a bench.py command any Docker VM can be put through, the lost events are compat cases, and what lodka misses or serves late is fixed here with numbers before and after.
 
 ## Decisions
@@ -28,13 +30,23 @@ Each link opened and its title read on 2026-12-15.
 ## Tasks
 
 - [x] 1. `scripts/livereload.py`: the project, the servers, the edits; tried against uvicorn and vite on the Mac itself.
-- [ ] 2. `bench.py reload`, `--docker`, its results file and tables.
-- [ ] 3. compat's F19–F23 and L6.
-- [ ] 4. On M2 with main's CI build: 200 edits of each kind for each server; the compat cases.
-- [ ] 5. What lodka misses or serves late: the cause, the fix, before and after.
-- [ ] 6. docs/benchmarks.md.
+- [x] 2. `bench.py reload`, `--docker`, its results file and tables.
+- [x] 3. compat's F19–F23 and L6.
+- [x] 4. On M2 with main's CI build: 200 edits of each kind for each server; the compat cases.
+- [x] 5. What lodka misses or serves late: the cause, the fix, before and after.
+- [x] 6. docs/benchmarks.md.
 
 ## Checks
 
 - `make check`, `make test`; ruff on the scripts.
 - On M2, lodka in folders of its own under `/private/tmp`: `bench.py setup` and `bench.py reload --vms lodka`; `compat.py run --cases 'F19,F2?,L6'`.
+
+## Result
+
+- lodka (CI build of main at ff59b84) on M2: none of 1 605 edits missed by any of the three servers, 200 of each kind and 5 after a minute idle, and none of 1 601 in a first run. Medians: uvicorn 774–780 ms (a checkout 707), vite 18–22 ms (a file removed 122, a checkout 47), `inotifywait` 12–16 ms. The numbers are in `docs/benchmarks.md` and `results/reload-mac-pro-m2.json`.
+- compat's F19–F23 and L6 pass with 200 saves of each kind, in 37 min. L6: with `sleep = 5s` and uvicorn running the VM stayed awake for the minute watched, and the save after it was served.
+- uvicorn's time is its own: the same save made inside the container, the project on its disk, takes 733 ms (10 saves), and `import main` takes 310 ms from the Mac's folder and from the container's disk alike.
+- Linux itself (the control) missed none of 200 of each kind: uvicorn 1 114–1 164 ms on that slower machine, vite 5–8 ms (a file removed 106, a checkout 88), `inotifywait` 1–3 ms.
+- Nothing of lodka's was found to fix. One thing is slow and is macOS's: FSEvents tells a watcher that heard nothing for 15 s of the next change late. With no VM, a save after 30 s of quiet was told a median 265 ms and at worst 1.5 s after it on M2, against 11 ms for saves in a row; with the whole home watched, as lodka's default share does, 5 of 12 such saves came 0.5–1.5 s late on M2 and none of 12 on a Mac in use, whose home other programs keep writing to. In lodka it shows as the worst after sitting idle (`inotifywait` 19 ms median, 1 013 ms worst). In a probe with no VM, a watcher that called `FSEventStreamFlushSync` every 5 s was told in 11 ms after every one of 12 pauses; lodka's code is left as it is.
+- `bench.py reload --docker lodka` ran against a started lodka with 3 edits of each kind.
+- Not checked: the other VMs (the job that measures them runs this case), the Mac's own sleep, a checkout of thousands of files.
