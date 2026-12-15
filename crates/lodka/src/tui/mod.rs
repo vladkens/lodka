@@ -256,6 +256,8 @@ struct Link {
   used: Instant,
   /// When the UI let go, or lost the connection.
   left: Option<Instant>,
+  /// It was Docker that ended the events or didn't answer, not the UI that let go.
+  lost: bool,
   /// A key or a click came with no connection, or the VM woke for someone else.
   wanted: bool,
   /// It looked again by itself since the last key and found nothing running: not twice.
@@ -379,7 +381,8 @@ impl App {
   fn new(docker: Docker, vm: Vm, info: vm::Info, now: Instant) -> Self {
     let (tx, rx) = mpsc::channel();
     // the start is the person at the UI: a sleeping VM wakes for it
-    let link = Link { events: None, n: 0, used: now, left: None, wanted: true, looked: false };
+    let link =
+      Link { events: None, n: 0, used: now, left: None, lost: false, wanted: true, looked: false };
     Self {
       docker,
       tx,
@@ -442,21 +445,23 @@ impl App {
       // Docker isn't up yet: the VM's state says when
       Vm::Starting => Step::Stay,
       _ if self.link.wanted => Step::Connect,
-      // awake past its sleep time: someone else keeps it up, and may have started containers.
-      // Awake anyway, with sleep off or a container running, Docker itself ended the events:
-      // no sleep time to wait out. One look: a look keeps the VM awake too, and two UIs would
-      // take each other's for a use
-      Vm::Up => match self.link.left {
-        Some(t) if !self.link.looked => {
-          let wait = match sleep {
-            Some(x) if self.running() == 0 => x + GRACE,
-            _ => GRACE,
-          };
+      Vm::Up => {
+        let Some(t) = self.link.left else { return Step::Stay };
+        let wait = match sleep {
+          // awake anyway, with sleep off or a container running: Docker itself ended the events
+          // or didn't answer, and is asked until it does
+          None => GRACE,
+          Some(_) if self.running() > 0 => GRACE,
+          // else one look: a look keeps the VM awake too, and two UIs would take each other's
+          // for a use
+          Some(_) if self.link.looked => return Step::Stay,
+          Some(_) if self.link.lost => GRACE,
+          // awake past its sleep time: someone else keeps it up, and may have started containers
+          Some(x) => x + GRACE,
+        };
 
-          if now.saturating_duration_since(t) >= wait { Step::Connect } else { Step::Stay }
-        }
-        _ => Step::Stay,
-      },
+        if now.saturating_duration_since(t) >= wait { Step::Connect } else { Step::Stay }
+      }
       Vm::Asleep => Step::Stay,
     }
   }
@@ -501,14 +506,14 @@ impl App {
     let (mine, s) = match stream {
       Ok(x) => x,
       Err(e) => {
-        self.link.left = Some(now);
+        (self.link.left, self.link.lost) = (Some(now), true);
         self.msg = warn(format!("Docker's socket: {e}"));
         return;
       }
     };
 
     self.link.n += 1;
-    self.link.events = Some(mine);
+    (self.link.events, self.link.lost) = (Some(mine), false);
     let (n, tx) = (self.link.n, self.tx.clone());
     thread::spawn(move || {
       if let Ok(lines) = docker::events(s) {
@@ -608,7 +613,11 @@ impl App {
   fn take(&mut self, msg: Msg, now: Instant) {
     match msg {
       Msg::Linked(n) | Msg::Changed(n) if n == self.link.n => self.read(),
-      Msg::Gone(n) if n == self.link.n && self.link.events.is_some() => self.let_go(now),
+      // Docker ended them: the UI's own letting go takes the connection first
+      Msg::Gone(n) if n == self.link.n && self.link.events.is_some() => {
+        self.let_go(now);
+        self.link.lost = true;
+      }
       Msg::Linked(_) | Msg::Changed(_) | Msg::Gone(_) => {}
       Msg::Lists(lists) => {
         (self.reading, self.failed) = (false, lists.is_err());
@@ -2060,35 +2069,65 @@ pub mod tests {
     a.info.conf.sleep = Some(Duration::from_secs(300));
     assert_eq!((a.step(after(489)), a.step(after(490))), (Step::Stay, Step::Connect));
 
-    // awake anyway, with sleep off or a container running: Docker ended the events itself
+    // Docker ended the events itself, or didn't answer: one look soon, whatever the sleep time
+    a.link.lost = true;
+    assert_eq!((a.step(after(189)), a.step(after(190))), (Step::Stay, Step::Connect));
+    a.link.looked = true;
+    assert_eq!(a.step(after(360_000)), Step::Stay);
+
+    // and asked until it answers when the VM is awake anyway: sleep off, or a container running
     a.info.conf.sleep = None;
     assert_eq!((a.step(after(189)), a.step(after(190))), (Step::Stay, Step::Connect));
     (a.info.conf.sleep, a.containers) = (Some(Duration::from_secs(300)), app().containers);
     assert_eq!((a.step(after(189)), a.step(after(190))), (Step::Stay, Step::Connect));
-    a.link.looked = true;
-    assert_eq!(a.step(after(360_000)), Step::Stay);
   }
 
   #[test]
   fn connects_again_when_docker_ends_the_events() {
     let t = Instant::now();
     let after = |s: u64| t + Duration::from_secs(s);
-    // a stream that ends at once, as when dockerd restarts in the VM, with containers running
+    // a stream that ends at once, as when dockerd restarts in the VM
     let ended = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
-    let f = fake([vec![("GET /events", ended.to_vec())], recorded()].concat());
-    let mut a = App::new(f.docker.clone(), Vm::Up, vm::Info::sample(), t);
-    a.at = NOW;
-    let lost = |a: &App| a.loaded && !a.reads() && a.link.events.is_none();
-    settle(&mut a, t, lost);
-    assert_eq!((asked(&f, "GET /events"), a.running() > 0), (1, true));
+    let start = |routes: Vec<(&'static str, Vec<u8>)>| {
+      let f = fake([vec![("GET /events", ended.to_vec())], routes].concat());
+      let mut a = App::new(f.docker.clone(), Vm::Up, vm::Info::sample(), t);
+      a.at = NOW;
+      (a, f)
+    };
 
-    // the VM is awake anyway: half a minute later the UI connects and reads again
+    // the lists read `n` times, the events ended each time
+    let lost = |a: &mut App, f: &Fake, now: Instant, n: usize| {
+      let done = |a: &App| a.loaded && !a.reads() && a.link.events.is_none();
+      settle(a, now, |a| asked(f, "GET /volumes") == n && done(a));
+      assert_eq!((asked(f, "GET /events"), a.link.lost), (n, true));
+    };
+
+    // containers run, the VM is awake anyway: every half a minute until Docker keeps them
+    let (mut a, f) = start(recorded());
+    lost(&mut a, &f, t, 1);
+    assert!(a.running() > 0);
     a.tick(after(29));
     assert_eq!(asked(&f, "GET /events"), 1);
-    settle(&mut a, after(30), |a| asked(&f, "GET /volumes") == 2 && lost(a));
-    assert_eq!(asked(&f, "GET /events"), 2);
+    lost(&mut a, &f, after(30), 2);
     a.tick(after(59));
     assert_eq!(asked(&f, "GET /events"), 2);
+    lost(&mut a, &f, after(60), 3);
+
+    // nothing runs: one look soon, not after the sleep time, and no second that keeps the VM up
+    let (mut a, f) = start(idle());
+    lost(&mut a, &f, t, 1);
+    a.tick(after(29));
+    assert_eq!(asked(&f, "GET /events"), 1);
+    lost(&mut a, &f, after(30), 2);
+    a.tick(after(36_000));
+    assert_eq!(asked(&f, "GET /events"), 2);
+
+    // a key asks again; with sleep off the UI asks by itself, as it would hold
+    press(&mut a, &[KeyCode::Char('j')]);
+    lost(&mut a, &f, after(36_000), 3);
+    a.info.conf.sleep = None;
+    lost(&mut a, &f, after(36_030), 4);
+    lost(&mut a, &f, after(36_060), 5);
   }
 
   #[test]
