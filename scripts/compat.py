@@ -33,7 +33,7 @@ policies, stop timeouts, binfmt, `share = none`, a killed VM), then one in a VM 
 own (a full disk, grown). Everything goes at the end unless `--keep`; `--json` saves the results.
 A case during which dockerd died fails, whatever it checked; one during which Docker's API didn't
 answer is an error. The cases that write gigabytes skip when the Mac has no room for them. A full
-run takes about 15 minutes, 12 VM starts, and pulls about 3 GB.
+run takes about 15 minutes, 12 VM starts, and pulls about 3.5 GB.
 """
 
 import argparse
@@ -75,6 +75,9 @@ UBUNTU = f"{MIRROR}/ubuntu:24.04"
 DEBIAN = f"{MIRROR}/debian:12"
 HELLO = f"{MIRROR}/hello-world"
 ELASTIC = f"{MIRROR}/elasticsearch:8.15.0"
+MONGO = f"{MIRROR}/mongo:7"
+TEMURIN = f"{MIRROR}/eclipse-temurin:21"
+NODE = f"{MIRROR}/node:22-alpine"
 BINFMT = "tonistiigi/binfmt:latest"
 PULL = [ALPINE, NGINX, REDIS, PY, POSTGRES]  # the others as cases need them
 MIN_FREE = 2  # GiB on the Mac to start; heavier cases ask for more
@@ -1600,6 +1603,49 @@ def b3(t: Lab):
     )
 
 
+def rosetta(t: Lab):
+    """Skips a case for Rosetta in a VM without it: lodka.conf's `rosetta = false`, or none on
+    the Mac."""
+    r = t.guest("cat /proc/sys/fs/binfmt_misc/rosetta 2>/dev/null; true")
+    if r.returncode != 0:
+        raise Broken(f"lodka ssh: {trim(out(r))}")
+    if "enabled" not in r.stdout:
+        raise Skip("no Rosetta in the VM: lodka status says why")
+
+
+@case("B4", "Images that need AVX under Rosetta", "feature")
+def b4(t: Lab):
+    """MongoDB 5 and later is built for AVX: mongod starts and answers a ping."""
+    rosetta(t)
+    need(3)
+    ping = 'mongosh --quiet --eval "db.runCommand({ping: 1}).ok"'
+    cmd = f"mongod --fork --logpath /tmp/log > /dev/null && {ping}"
+    r = t.docker("run", "--rm", "--platform", "linux/amd64", MONGO, "bash", "-c", cmd, timeout=600)
+    t.docker("rmi", MONGO, timeout=120)
+    return r.stdout.strip().endswith("1"), f"amd64 mongo:7, mongod's ping → {trim(out(r), 120)}"
+
+
+@case("B5", "JIT runtimes under Rosetta", "bug")
+def b5(t: Lab):
+    """Java compiling and running a source file, node a hot loop: the code their JITs make,
+    which Rosetta translates as it runs."""
+    rosetta(t)
+    need(3)
+    want = str(sum(i % 7 for i in range(10**8)))
+    java = "class T { public static void main(String[] a) { long s = 0; "
+    java += "for (int i = 0; i < 100000000; i++) s += i % 7; System.out.println(s); } }"
+    node = "let s = 0; for (let i = 0; i < 1e8; i++) s += i % 7; console.log(s)"
+    amd64 = ["run", "--rm", "--platform", "linux/amd64"]
+    cmd = 'echo "$SRC" > /tmp/T.java && java /tmp/T.java'
+    j = t.docker(*amd64, "-e", f"SRC={java}", TEMURIN, "sh", "-c", cmd, timeout=600)
+    n = t.docker(*amd64, NODE, "node", "-e", node, timeout=600)
+    t.docker("rmi", TEMURIN, NODE, timeout=120)
+    return (
+        j.stdout.strip() == want and n.stdout.strip() == want,
+        f"amd64 java 21 → {trim(out(j), 80)}, node 22 → {trim(out(n), 80)} (want {want})",
+    )
+
+
 # MARK: Guest kernel
 
 
@@ -1805,17 +1851,21 @@ manual(
     "L1",
     "After sleep and wake",
     """
-docker run -d --name l1 -p 8086:80 nginx:alpine; pmset sleepnow; wait 10 minutes, wake:
-curl -s -o /dev/null -w '%{http_code}\\n' http://localhost:8086/; docker ps -q | wc -l
-docker run --rm alpine wget -qO /dev/null -T 5 https://example.com && echo net-ok
-Expected: 200, a count, net-ok.""",
+The Mac must really sleep, its lid closed: scripts/after-sleep.py runs lodka and tells when.
+It starts nginx on a published port, then after the wake logs each second when the port from the
+Mac, docker ps, docker run, lodka ssh, DNS and HTTPS from a container and the clock (T1) work.
+Expected: each works within seconds of the wake and stays so.""",
 )
 manual(
     "S7",
     "Living beside Docker Desktop, OrbStack or Colima",
     """
-A second VM is needed, which this script won't run beside lodka. lodka start makes `lodka`
-the current context; start the other, check `docker context show` and its warnings.""",
+Another VM installed and running is needed, which this script won't run lodka beside. Then:
+lodka start; docker context show: lodka. Start or restart the other: its context (Docker
+Desktop's desktop-linux, orbstack, colima), and lodka status says `context: <it>, not lodka`.
+A port the other publishes already: lodka's docker run -p with it fails, the port taken (P6).
+lodka stop: the context stays lodka, docker fails until `docker context use <it>`; colima stop
+removes its context, and docker goes to /var/run/docker.sock, Docker Desktop's or OrbStack's.""",
 )
 manual(
     "L4",
@@ -1829,18 +1879,6 @@ manual(
     "Speed of bind mounts",
     """
 scripts/bench.py measures it against the other VMs (docs/benchmarks.md).""",
-)
-manual(
-    "B4",
-    "Images that need AVX under Rosetta",
-    """
-For when Rosetta lands: docker run --rm --platform linux/amd64 mongo:7 mongod --version""",
-)
-manual(
-    "B5",
-    "JIT runtimes under Rosetta",
-    """
-For when Rosetta lands: docker run --rm --platform linux/amd64 eclipse-temurin:21 java -version""",
 )
 
 
