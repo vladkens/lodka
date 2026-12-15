@@ -49,13 +49,20 @@ static FIRST_FILES: OnceLock<libc::rlimit> = OnceLock::new();
 pub static STOPPING: AtomicBool = AtomicBool::new(false);
 /// How long the processes left after dockerd get to end when the VM powers off.
 const REST_WAIT: Duration = Duration::from_secs(5);
-/// How long the processes killed then get to end and close their files.
+/// How long the processes killed then get to end, and what they wrote to reach the data disk and
+/// NFS and SMB servers.
 const KILL_WAIT: Duration = Duration::from_secs(2);
+/// How long the processes stuck on an NFS or SMB server get to end once it's cut off.
+const CUT_WAIT: Duration = Duration::from_secs(1);
 /// How long the data disk's trim gets as the VM powers off.
 const TRIM_WAIT: Duration = Duration::from_secs(1);
 // The guest powers off within the time lodka gives it.
 const _: () = assert!(
-  DOCKERD_STOP_WAIT.as_secs() + REST_WAIT.as_secs() + KILL_WAIT.as_secs() + TRIM_WAIT.as_secs()
+  DOCKERD_STOP_WAIT.as_secs()
+    + REST_WAIT.as_secs()
+    + KILL_WAIT.as_secs()
+    + CUT_WAIT.as_secs()
+    + TRIM_WAIT.as_secs()
     < POWEROFF_WAIT.as_secs()
 );
 /// How long dockerd may take to make its socket.
@@ -214,6 +221,13 @@ fn var() -> io::Result<()> {
   mount(DATA_DEV, "/var/lib", "ext4", libc::MS_NOATIME, "discard")?;
   if let Err(e) = sys::grow_ext4("/var/lib", DATA_DEV) {
     log!("{e}");
+  }
+
+  // NFS 4's client name is the host name, the same on every lodka, without this: a server takes
+  // two Macs for one client restarting and drops the first's opens and locks.
+  let id = sys::ext4_uuid(DATA_DEV);
+  if let Err(e) = id.and_then(|x| fs::write("/sys/fs/nfs/net/nfs_client/identifier", x)) {
+    log!("NFS client id: {e}");
   }
 
   // root's home keeps what a person leaves there.
@@ -747,13 +761,52 @@ pub fn shutdown(restart: bool) -> ! {
 
   // SAFETY: as above.
   unsafe { libc::kill(-1, libc::SIGKILL) };
+  // Before the cut, what the killed processes wrote goes out, NFS's commits too, which a kill
+  // doesn't wait for: a live server gets it, a gone one holds this sync until the cut.
+  // SAFETY: flushes the file systems.
+  let synced = thread::spawn(|| unsafe { libc::sync() });
   let t1 = Instant::now();
-  while t1.elapsed() < KILL_WAIT && !sys::others().is_empty() {
+  while t1.elapsed() < KILL_WAIT && (!sys::others().is_empty() || !synced.is_finished()) {
+    thread::sleep(Duration::from_millis(10));
+  }
+
+  cut_network_mounts();
+  let t1 = Instant::now();
+  while t1.elapsed() < CUT_WAIT && !sys::others().is_empty() {
     thread::sleep(Duration::from_millis(10));
   }
 
   unmount_data();
   sys::poweroff(restart)
+}
+
+/// Cuts NFS and SMB off, whose server may be gone, as a container's own NFS server stops with the
+/// others: a process writing to one outlives SIGKILL, and the last sync waits for the server past
+/// lodka's POWEROFF_WAIT. Each NFS superblock's `shutdown` (Linux 6.8) fails its calls with EIO,
+/// then and later, those dockerd detached (moby/sys's `Unmount`) too. SMB's shutdown fails the
+/// writes it hasn't sent, retried ones too, and a forced unmount wakes those waiting.
+fn cut_network_mounts() {
+  for x in fs::read_dir("/sys/fs/nfs").into_iter().flatten().flatten() {
+    let knob = x.path().join("shutdown");
+    if knob.exists()
+      && let Err(e) = fs::write(&knob, "1")
+    {
+      log!("{}: {e}", knob.display());
+    }
+  }
+
+  let info = fs::read("/proc/self/mountinfo").unwrap_or_default();
+  for (path, kind) in sys::network_mounts(&String::from_utf8_lossy(&info)) {
+    if matches!(kind.as_str(), "cifs" | "smb3")
+      && let Err(e) = sys::smb_shutdown(&path)
+    {
+      log!("{e}");
+    }
+
+    if let Err(e) = sys::umount_force(&path) {
+      log!("{e}");
+    }
+  }
 }
 
 /// Closes the data disk's journal, so the next boot replays none: unmounts the disk's other

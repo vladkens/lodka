@@ -29,6 +29,7 @@ docker run --rm hello-world   # then the docker commands you know
 - 🔌 Containers' ports on `localhost`; the VM's own address (new each start) reachable too
 - 🏠 `host.docker.internal` in containers and builds is the Mac's `localhost`, every port
 - 🧬 x86-64 images (`--platform linux/amd64`) run through the Mac's own Rosetta
+- 🧩 Swarm services on published ports, WireGuard in containers, NFS and SMB volumes
 - 💾 Docker's data on a sparse disk that gives freed space back to the Mac
 - 🪶 A small guest: a kernel with only what Docker needs and a read-only erofs root
 - 🦀 One Rust binary with its own VMM on Hypervisor.framework, no QEMU
@@ -134,6 +135,20 @@ lodka stop && lodka start
 ```
 
 The VM trusts the root CAs: dockerd's pulls and pushes, `docker build`'s `FROM` and `ADD`, `lodka ssh`. A container trusts its image's own, as on Linux, unless given the VM's: `docker run -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro`. A daemon.json that isn't JSON fails `lodka start` with its line; one dockerd refuses (a value of the wrong type, `hosts`, which is lodka's) or can't start with (a storage driver the VM lacks) leaves Docker running with lodka's defaults, and `lodka start` and `lodka status` say why.
+
+## 🗄️ NFS and SMB volumes
+
+Docker's `local` driver mounts NFS and SMB shares as volumes, as on Linux. dockerd mounts them itself, with no `mount.nfs`, so the server goes in `addr` and the NFS version in `nfsvers`: none means 3, `4` means 4.0, and `4.1` or `4.2` ask for those.
+
+```sh
+docker volume create --driver local --opt type=nfs --opt device=:/export \
+  --opt o=addr=192.168.1.10,rw,nfsvers=4.1 nfs-data
+docker volume create --driver local --opt type=cifs --opt device=//192.168.1.10/share \
+  --opt o=username=me,password=secret smb-data
+docker run --rm -v nfs-data:/data alpine ls /data
+```
+
+NFS 3 needs `nolock` among the options: the VM runs no rpcbind, which NFS 3's locks need, so its locks stay in the VM. The server sees the VM's connections come from ports above 1023, as the Mac's NAT gives them: a Linux export needs `insecure`, the Mac's own NFS server `nfs.server.mount.require_resv_port = 0` in `/etc/nfs.conf`.
 
 ## ⚖️ Compared to Docker Desktop, OrbStack and Colima
 
