@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use docker::{Container, Df, Docker, Image, Prune, Sample, Volume};
 use logs::Logs;
+use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
   self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
   Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -1376,7 +1377,8 @@ pub fn run() -> io::Result<()> {
 
 /// Runs `f` on the terminal as it was before the UI, which steps aside and comes back after.
 fn aside<T>(term: &mut DefaultTerminal, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-  execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture, LeaveAlternateScreen)?;
+  // the cursor too, which every frame hides: a shell is typed in, and Ctrl+C there ends lodka
+  execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture, LeaveAlternateScreen, Show)?;
   disable_raw_mode()?;
   let res = f();
   enable_raw_mode()?;
