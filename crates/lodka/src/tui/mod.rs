@@ -363,6 +363,8 @@ pub struct App {
   confirm: Option<Confirm>,
   /// The dialog's selected button: yes, no.
   button: usize,
+  /// Where a click opened the dialog, which may come up under the pointer.
+  opened: Option<Position>,
   msg: Span<'static>,
   hits: Hits,
   /// The info panel under the containers, while it is open; it follows the selection.
@@ -407,6 +409,7 @@ impl App {
       confirm: None,
       button: 0,
       msg: Span::default(),
+      opened: None,
       hits: Hits::default(),
       panel: false,
       help: false,
@@ -802,8 +805,9 @@ impl App {
     }
 
     if self.confirm.is_some() {
+      // a click where one opened the dialog is the rest of a double click, not an answer
       return match self.hits.buttons.iter().position(|x| x.contains(at)) {
-        Some(i) if wheel == 0 => self.press(i),
+        Some(i) if wheel == 0 && self.opened != Some(at) => self.press(i),
         _ => Action::None,
       };
     }
@@ -834,7 +838,10 @@ impl App {
     } else if rows.contains(at) {
       let i = list.offset + usize::from(at.y - rows.y);
       match keys.get(i) {
-        Some(x) if *x == list.sel => self.open(),
+        Some(x) if *x == list.sel => {
+          self.open();
+          self.opened = Some(at);
+        }
         Some(_) => list.select(&keys, i),
         None => {}
       }
@@ -938,7 +945,7 @@ impl App {
 
     match asked {
       Ok(x) if x.job.rows.iter().any(|x| self.busy.contains_key(x)) => {}
-      Ok(x) => (self.confirm, self.button) = (Some(x), 0),
+      Ok(x) => (self.confirm, self.button, self.opened) = (Some(x), 0, None),
       Err(why) => self.msg = why,
     }
   }

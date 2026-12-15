@@ -276,6 +276,35 @@ mod tests {
   }
 
   #[test]
+  fn a_double_click_cleans_nothing() {
+    use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+    use ratatui::layout::Position;
+
+    use super::super::tests::{click, screen_of};
+
+    // on a low terminal the dialog comes up over the rows, its Clean under the pointer
+    let left = MouseEventKind::Down(MouseButton::Left);
+    let mut a = app();
+    press(&mut a, &[KeyCode::Char('4'), KeyCode::Char('G'), KeyCode::Char('d')]);
+    screen_of(&mut a, 100, 13);
+    let yes = a.hits.buttons[0].as_position();
+    press(&mut a, &[KeyCode::Char('n')]);
+    screen_of(&mut a, 100, 13);
+    assert!(a.hits.rows.contains(yes), "{yes:?} {:?}", a.hits.rows);
+
+    // a click on the selected row opens the dialog; one more there is no answer
+    assert_eq!(a.sel(), "All of these");
+    for _ in 0..2 {
+      assert_eq!(click(&mut a, left, yes), Action::None);
+      screen_of(&mut a, 100, 13);
+      assert!(a.confirm.as_ref().is_some_and(|x| x.name == "all of these"));
+    }
+
+    // a click beside it on the button is one
+    assert!(matches!(click(&mut a, left, Position::new(yes.x + 1, yes.y)), Action::Job(_)));
+  }
+
+  #[test]
   fn cleans_after_a_confirmation() {
     let mut a = app();
     press(&mut a, &[KeyCode::Char('4'), KeyCode::Char('d')]);
