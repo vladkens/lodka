@@ -341,6 +341,9 @@ pub struct App {
   /// A read of the lists is on its way; another follows it when something changed meanwhile.
   reading: bool,
   stale: bool,
+  /// The same for the disk usage, apart: dockerd measures a big store for seconds.
+  measuring: bool,
+  unmeasured: bool,
   sampling: bool,
   sampled: Instant,
   link: Link,
@@ -382,6 +385,8 @@ impl App {
       jobs: 0,
       reading: false,
       stale: false,
+      measuring: false,
+      unmeasured: false,
       sampling: false,
       sampled: now,
       link,
@@ -413,7 +418,7 @@ impl App {
       Vm::Stopped => Step::Stay,
       _ if held => {
         let idle = now.saturating_duration_since(self.link.used) >= HOLD;
-        let busy = self.running() > 0 || self.jobs > 0 || self.reading;
+        let busy = self.running() > 0 || self.jobs > 0 || self.reads();
         if idle && !busy && sleep.is_some() { Step::LetGo } else { Step::Stay }
       }
       // Docker isn't up yet: the VM's state says when
@@ -493,7 +498,7 @@ impl App {
     self.link.left = Some(now);
   }
 
-  /// Reads the lists, then the disk usage, on a thread; once more after it when asked meanwhile.
+  /// Reads the lists on a thread, the disk usage after them; once more when asked meanwhile.
   fn read(&mut self) {
     if self.reading {
       self.stale = true;
@@ -504,13 +509,25 @@ impl App {
     let (d, tx, at) = (self.docker.clone(), self.tx.clone(), self.at);
     thread::spawn(move || {
       let lists = || Ok((d.containers(at)?, d.images()?, d.volumes()?));
-      let lists = lists();
-      let df = lists.is_ok().then(|| d.df());
-      let _ = tx.send(Msg::Lists(lists));
-      if let Some(df) = df {
-        let _ = tx.send(Msg::Df(df));
-      }
+      let _ = tx.send(Msg::Lists(lists()));
     });
+  }
+
+  /// Reads the disk usage on a thread of its own, so the lists never wait for it.
+  fn measure(&mut self) {
+    if self.measuring {
+      self.unmeasured = true;
+      return;
+    }
+
+    (self.measuring, self.unmeasured) = (true, false);
+    let (d, tx) = (self.docker.clone(), self.tx.clone());
+    thread::spawn(move || _ = tx.send(Msg::Df(d.df())));
+  }
+
+  /// Whether a read of Docker is on its way.
+  fn reads(&self) -> bool {
+    self.reading || self.measuring
   }
 
   /// Reads the CPU time and memory of the running containers on a thread.
@@ -543,26 +560,30 @@ impl App {
       Msg::Linked(_) | Msg::Changed(_) | Msg::Gone(_) => {}
       Msg::Lists(Ok((containers, images, volumes))) => {
         (self.containers, self.images, self.volumes) = (containers, images, volumes);
-        self.loaded = true;
+        (self.loaded, self.reading) = (true, false);
 
         // the numbers of what stopped go; logs that ended read on when their container runs
         let up = |id: &String| self.containers.iter().any(|x| x.id == *id && x.up());
         self.stats = std::mem::take(&mut self.stats).into_iter().filter(|x| up(&x.0)).collect();
         self.follow_logs();
+        self.measure();
+        if self.stale {
+          self.read();
+        }
       }
       Msg::Lists(Err(e)) => {
         self.reading = false;
         self.msg = warn(format!("Docker: {e}"));
       }
       Msg::Df(df) => {
-        self.reading = false;
+        self.measuring = false;
         match df {
           Ok(x) => self.df = Some(x),
           Err(e) => self.msg = warn(format!("Docker's disk usage: {e}")),
         }
 
-        if self.stale {
-          self.read();
+        if self.unmeasured {
+          self.measure();
         }
       }
       Msg::Stats(samples) => {
@@ -617,7 +638,7 @@ impl App {
 
   /// Whether a thread may have something for the next frame soon.
   fn live(&self) -> bool {
-    self.link.events.is_some() || self.jobs > 0 || self.reading || self.logs.is_some()
+    self.link.events.is_some() || self.jobs > 0 || self.reads() || self.logs.is_some()
   }
 
   // MARK: Keys
@@ -1431,9 +1452,8 @@ pub mod tests {
     let docker = Docker::new("/nonexistent/docker.sock".into());
     let mut a = App::new(docker, Vm::Up, vm::Info::sample(), now);
     let (containers, images, volumes, df) = lists();
-    a.at = NOW;
-    a.take(Msg::Lists(Ok((containers, images, volumes))), now);
-    a.take(Msg::Df(Ok(df)), now);
+    (a.containers, a.images, a.volumes, a.df) = (containers, images, volumes, Some(df));
+    (a.at, a.loaded) = (NOW, true);
     a
   }
 
@@ -1445,7 +1465,7 @@ pub mod tests {
     f.hold.store(true, Ordering::SeqCst);
     let mut a = App::new(f.docker.clone(), Vm::Up, vm::Info::sample(), now);
     a.at = NOW;
-    settle(&mut a, now, |a| a.loaded && a.df.is_some() && !a.reading);
+    settle(&mut a, now, |a| a.loaded && a.df.is_some() && !a.reads());
     (a, f)
   }
 
@@ -1531,7 +1551,7 @@ pub mod tests {
 
   /// Runs the app's frames at `now` until it has read everything `n` times.
   fn read(a: &mut App, f: &Fake, now: Instant, n: usize) {
-    settle(a, now, |a| asked(f, "GET /system/df") == n && !a.reading && a.link.events.is_some());
+    settle(a, now, |a| asked(f, "GET /system/df") == n && !a.reads() && a.link.events.is_some());
   }
 
   #[test]
@@ -1897,9 +1917,9 @@ pub mod tests {
     // not under a job or a read, nor when the VM never sleeps
     a.jobs = 1;
     assert_eq!(a.step(after(600)), Step::Stay);
-    (a.jobs, a.reading) = (0, true);
+    (a.jobs, a.measuring) = (0, true);
     assert_eq!(a.step(after(600)), Step::Stay);
-    (a.reading, a.info.conf.sleep) = (false, None);
+    (a.measuring, a.info.conf.sleep) = (false, None);
     assert_eq!(a.step(after(600)), Step::Stay);
     a.info.conf.sleep = Some(Duration::from_secs(60));
     assert_eq!(a.step(after(600)), Step::LetGo);
@@ -2055,11 +2075,11 @@ pub mod tests {
 
     // an event reads them again, at once
     a.take(Msg::Changed(a.link.n), after(36_021));
-    settle(&mut a, after(36_021), |a| !a.reading);
+    settle(&mut a, after(36_021), |a| !a.reads());
     assert_eq!(asked(&f, "GET /containers/json"), 2);
     // one of an older connection doesn't
     a.take(Msg::Changed(a.link.n - 1), after(36_022));
-    assert!(!a.reading);
+    assert!(!a.reads());
 
     // a stopped VM has no lists and no connection
     drop(a.logs.take());
@@ -2070,6 +2090,26 @@ pub mod tests {
   }
 
   #[test]
+  fn the_lists_do_not_wait_for_the_disk_usage() {
+    let (mut a, now) = (app(), Instant::now());
+    let (containers, images, volumes, df) = lists();
+    a.read();
+    assert!(a.reading && !a.measuring);
+
+    // the lists are in while dockerd measures, and a change reads them again at once
+    a.take(Msg::Lists(Ok((vec![], images, volumes))), now);
+    assert!(a.containers.is_empty() && !a.reading && a.measuring);
+    a.read();
+    assert!(a.reading && !a.stale);
+
+    // what was measured before the change is measured once more
+    a.take(Msg::Lists(Ok((containers, vec![], vec![]))), now);
+    assert!(a.containers.len() == 11 && a.measuring && a.unmeasured);
+    a.take(Msg::Df(Ok(df)), now);
+    assert!(a.df.is_some() && a.measuring && !a.unmeasured);
+  }
+
+  #[test]
   fn a_lost_stream_is_not_asked_for_again() {
     let t = Instant::now();
     let f = fake(recorded());
@@ -2077,7 +2117,7 @@ pub mod tests {
 
     // its events read the lists once more; then Docker closed them: the lists stay, the UI lets
     // go until a key
-    settle(&mut a, t, |a| a.df.is_some() && !a.reading && a.link.events.is_none());
+    settle(&mut a, t, |a| a.df.is_some() && !a.reads() && a.link.events.is_none());
     for _ in 0..5 {
       a.tick(t + Duration::from_secs(5));
       thread::sleep(Duration::from_millis(10));
@@ -2189,7 +2229,7 @@ pub mod tests {
     assert!(matches!(press(&mut a, &[KeyCode::Char(' ')]), Action::Job(_)));
 
     // done, the rows are as Docker has them: the lists are read again
-    settle(&mut a, t, |a| a.jobs == 0 && !a.reading);
+    settle(&mut a, t, |a| a.jobs == 0 && !a.reads());
     assert!(a.busy.is_empty() && a.msg.content.is_empty());
     assert_eq!((asked(&f, "POST /containers/"), asked(&f, "GET /containers/json")), (3, 2));
     assert!(!screen(&mut a, 100).concat().contains("stopping…"));
@@ -2201,7 +2241,7 @@ pub mod tests {
     };
     a.spawn(job);
     row(&screen(&mut a, 100), "Containers  cleaning…");
-    settle(&mut a, t, |a| a.jobs == 0 && !a.reading);
+    settle(&mut a, t, |a| a.jobs == 0 && !a.reads());
     assert!(screen(&mut a, 100)[23].starts_with("── Cleaned stopped containers, freed 16K ──"));
     a.take(
       Msg::Done(
