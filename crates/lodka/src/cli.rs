@@ -18,7 +18,7 @@ use lodka_vmm::fs::Class;
 
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir, running};
 use crate::share::{Device, Folder};
-use crate::{bad, context, docker_config, dockerd, exe, share, ui};
+use crate::{bad, context, docker_config, dockerd, exe, proxy, share, ui};
 
 const START_WAIT: Duration = Duration::from_secs(120);
 /// How often `start` asks whether Docker answers. Once dockerd's socket is there, a ping waits
@@ -257,6 +257,16 @@ pub fn status() -> io::Result<()> {
   match s.sleep {
     Some(x) => field("sleep", &format!("after {} with nothing running", ui::span(x))),
     None => field("sleep", &ui::dim("off")),
+  }
+
+  let text = fs::read_to_string(dockerd::daemon_file()).unwrap_or_default();
+  let mine =
+    serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|x| x.get("proxies").is_some());
+  match (s.proxy, mine, proxy::describe()) {
+    (false, ..) => field("proxy", &ui::dim("off")),
+    (_, true, _) => field("proxy", "daemon.json's"),
+    (_, _, Some(x)) => field("proxy", &format!("the Mac's, {x}")),
+    (_, _, None) => field("proxy", &ui::dim("none on the Mac")),
   }
 
   if pid.is_none() {

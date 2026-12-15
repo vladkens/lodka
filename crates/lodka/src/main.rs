@@ -11,6 +11,7 @@ mod docker_config;
 mod dockerd;
 mod exe;
 mod ports;
+mod proxy;
 mod share;
 mod ui;
 mod vm;

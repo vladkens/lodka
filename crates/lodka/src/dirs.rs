@@ -269,6 +269,8 @@ pub struct Settings {
   pub rosetta: bool,
   /// How long the VM idles before it sleeps; None: never.
   pub sleep: Option<Duration>,
+  /// dockerd's own traffic through the Mac's proxy (proxy.rs).
+  pub proxy: bool,
 }
 
 impl Default for Settings {
@@ -276,8 +278,8 @@ impl Default for Settings {
   /// Mac; a big build gets more with `--cpus` and `--memory`. The home and the temp folders,
   /// Rosetta. Sleep after a minute idle: a wake takes about a second.
   fn default() -> Settings {
-    let sleep = Some(Duration::from_secs(60));
-    Settings { cpus: 2, memory: 4, disk: 64, shares: Share::defaults(), rosetta: true, sleep }
+    let (sleep, shares) = (Some(Duration::from_secs(60)), Share::defaults());
+    Settings { cpus: 2, memory: 4, disk: 64, shares, rosetta: true, sleep, proxy: true }
   }
 }
 
@@ -305,6 +307,13 @@ impl Settings {
         "share" => shares.push(value),
         "rosetta" => {
           s.rosetta = match value {
+            "true" => true,
+            "false" => false,
+            _ => return Err(bad(format!("lodka.conf: true or false: {line}"))),
+          }
+        }
+        "proxy" => {
+          s.proxy = match value {
             "true" => true,
             "false" => false,
             _ => return Err(bad(format!("lodka.conf: true or false: {line}"))),
@@ -498,6 +507,8 @@ mod tests {
     assert_eq!(s.shares, [Share { path: "~/Code".into(), ro: false }, ro("/Volumes/a b")]);
     assert!(Settings::parse("share = none").unwrap().shares.is_empty());
     assert!(s.rosetta && !Settings::parse("rosetta = false").unwrap().rosetta);
+    assert!(s.proxy && !Settings::parse("proxy = false").unwrap().proxy);
+    assert!(Settings::parse("proxy = off").is_err());
   }
 
   #[test]
