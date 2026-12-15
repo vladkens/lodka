@@ -135,6 +135,11 @@ impl Logs {
     self.ended
   }
 
+  /// Whether the view stays at the end as lines come.
+  pub fn follows(&self) -> bool {
+    self.follow
+  }
+
   /// Takes what the stream brought since the last frame, `AHEAD` chunks at most: a container
   /// that writes faster than the UI reads waits for it, the keys don't.
   pub fn pump(&mut self) {
@@ -503,7 +508,7 @@ mod tests {
 
   use super::super::docker::tests::{fake, json, recorded};
   use super::super::tests::{color_of, linked, press, screen, settle};
-  use super::super::{Action, Msg};
+  use super::super::{Action, App, Msg};
   use super::*;
 
   /// A view of what a stream brought so far, with no Docker behind.
@@ -866,5 +871,19 @@ mod tests {
     a.take(Msg::Lists(Ok((containers, images, volumes))), t);
     settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.ended() && !x.lines.is_empty()));
     assert_eq!(asked(&f), 2);
+
+    // one who reads above the end keeps the place, whatever the container does meanwhile
+    press(&mut a, &[KeyCode::Up, KeyCode::Up]);
+    let place = |a: &App| a.logs.as_ref().map(|x| (x.follows(), x.top, x.lines.len()));
+    let before = place(&a);
+    let same = (a.containers.clone(), a.images.clone(), a.volumes.clone());
+    a.take(Msg::Lists(Ok(same)), t);
+    assert_eq!((asked(&f), place(&a)), (2, before));
+    assert_eq!(before.map(|x| x.0), Some(false));
+
+    // and reads on with `G`
+    press(&mut a, &[KeyCode::Char('G')]);
+    settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.ended() && !x.lines.is_empty()));
+    assert_eq!(asked(&f), 3);
   }
 }

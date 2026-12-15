@@ -719,6 +719,8 @@ impl App {
         self.logs = None;
       }
 
+      // back at the end of logs that ended above: their container may run again
+      self.follow_logs();
       return Action::None;
     }
 
@@ -868,7 +870,10 @@ impl App {
   fn follow_logs(&mut self) {
     let Some(logs) = &self.logs else { return };
     let runs = self.containers.iter().any(|x| x.id == logs.id && x.state == "running");
+    // one who reads above the end keeps the place: a container that restarts in a loop would
+    // take it at every start
     if logs.ended()
+      && logs.follows()
       && runs
       && let Ok(x) = Logs::open(&self.docker, &logs.id, &logs.name)
     {
