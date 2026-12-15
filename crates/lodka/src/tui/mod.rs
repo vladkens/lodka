@@ -157,10 +157,11 @@ pub struct Job {
 enum What {
   /// Containers by id, in the order to start them.
   Start(Vec<String>),
-  Stop(Vec<String>),
+  /// In the waves to stop them, as Compose does: what depends on a service before it.
+  Stop(Vec<Vec<String>>),
   Restart(Vec<String>),
-  /// Containers, and the networks of their project.
-  Remove(Vec<String>, Option<String>),
+  /// Containers in such waves, and the networks of their project.
+  Remove(Vec<Vec<String>>, Option<String>),
   /// A tag, or the id of an image without one.
   RemoveImage(String),
   RemoveVolume(String),
@@ -186,10 +187,12 @@ impl Job {
     let name = &self.name;
     match &self.what {
       What::Start(ids) => ids.iter().try_for_each(|x| d.start(x)).map(|()| String::new()),
-      What::Stop(ids) => d.each(ids, Docker::stop).map(|()| String::new()),
+      What::Stop(waves) => {
+        waves.iter().try_for_each(|x| d.each(x, Docker::stop)).map(|()| String::new())
+      }
       What::Restart(ids) => ids.iter().try_for_each(|x| d.restart(x)).map(|()| String::new()),
-      What::Remove(ids, project) => {
-        d.each(ids, Docker::remove)?;
+      What::Remove(waves, project) => {
+        waves.iter().try_for_each(|x| d.each(x, Docker::remove))?;
         project.iter().try_for_each(|x| d.remove_networks(x))?;
         Ok(format!("Deleted {name}"))
       }
@@ -886,7 +889,7 @@ impl App {
         let (up, down): (Vec<&Container>, Vec<&Container>) = all.iter().partition(|x| x.up());
         let what = match up.is_empty() {
           true => What::Start(docker::ordered(&down)),
-          false => What::Stop(up.iter().map(|x| x.id.clone()).collect()),
+          false => What::Stop(docker::waves(&up).into_iter().rev().collect()),
         };
 
         self.job(what, name)
@@ -2295,24 +2298,24 @@ pub mod tests {
     let since = |n: usize| f.asked().split_off(n);
     let run = |x: Job| (f.asked().len(), x.run(&f.docker).unwrap());
 
-    // a project starts in its order and restarts one by one, stops all at once
+    // a project starts in its order and restarts one by one; it stops in waves, each at once
     let (n, said) = run(job(What::Start(ids(&["db", "api", "web"])), "shop"));
     let start =
       ["POST /containers/db/start", "POST /containers/api/start", "POST /containers/web/start"];
     assert_eq!((said.as_str(), since(n)), ("", start.map(String::from).to_vec()));
     let (n, _) = run(job(What::Restart(ids(&["db", "web"])), "shop"));
     assert_eq!(since(n), ["POST /containers/db/restart", "POST /containers/web/restart"]);
-    let (n, said) = run(job(What::Stop(ids(&["a", "b", "c"])), "shop"));
+    let (n, said) = run(job(What::Stop(vec![ids(&["web"]), ids(&["a", "b"])]), "shop"));
     let mut stops = since(n);
-    stops.sort();
+    stops[1..].sort();
     assert_eq!(
       stops,
-      ["POST /containers/a/stop", "POST /containers/b/stop", "POST /containers/c/stop"]
+      ["POST /containers/web/stop", "POST /containers/a/stop", "POST /containers/b/stop"]
     );
     assert_eq!(said, "");
 
     // a delete says what went; a project's networks go after its containers
-    let (n, said) = run(job(What::Remove(ids(&["a"]), None), "old"));
+    let (n, said) = run(job(What::Remove(vec![ids(&["a"])], None), "old"));
     assert_eq!(
       (said.as_str(), since(n)),
       (
@@ -2320,7 +2323,7 @@ pub mod tests {
         ["POST /containers/a/stop", "DELETE /containers/a"].map(String::from).to_vec()
       )
     );
-    let (n, said) = run(job(What::Remove(ids(&["a"]), Some("shop".into())), "shop"));
+    let (n, said) = run(job(What::Remove(vec![ids(&["a"])], Some("shop".into())), "shop"));
     let asked = since(n);
     assert_eq!((said.as_str(), asked.len()), ("Deleted shop", 4));
     assert!(
@@ -2357,11 +2360,11 @@ pub mod tests {
     let (oops, stopped) = (b"HTTP/1.1 500 Oops\r\n\r\n".to_vec(), empty("304 Not Modified"));
     let f =
       fake(vec![("DELETE /containers/", no), ("POST /containers/c/", oops), ("POST ", stopped)]);
-    let x = job(What::Remove(ids(&["a", "b"]), Some("shop".into())), "shop");
+    let x = job(What::Remove(vec![ids(&["a", "b"])], Some("shop".into())), "shop");
     let e = x.run(&f.docker).unwrap_err();
     assert_eq!(x.failed(&e), "Cannot delete shop: cannot remove container a: its files are busy");
     assert!(!f.asked().iter().any(|x| x.contains("networks")));
-    let x = job(What::Stop(ids(&["c"])), "web");
+    let x = job(What::Stop(vec![ids(&["c"])]), "web");
     assert_eq!(x.failed(&x.run(&f.docker).unwrap_err()), "Cannot stop web: Docker answered 500");
     for (what, verb) in [
       (What::Start(vec![]), "start"),

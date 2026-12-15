@@ -130,11 +130,12 @@ impl App {
       }
     };
 
-    let mut rows = ids.clone();
+    let mut rows = ids;
     rows.push(self.sel().to_string());
     rows.dedup();
-    let job =
-      Job { what: What::Remove(ids, self.project().map(String::from)), name: name.clone(), rows };
+    let waves = docker::waves(&all).into_iter().rev().collect();
+    let job = What::Remove(waves, self.project().map(String::from));
+    let job = Job { what: job, name: name.clone(), rows };
     Ok(Confirm { ask: "Remove", name, size, what, note, yes: "Delete", job })
   }
 
@@ -499,10 +500,11 @@ mod tests {
       names.iter().map(id).collect()
     };
 
-    // a project that runs stops, all of it at once; its rows and its heading say so meanwhile
-    let shop = ["shop-api-1", "shop-db-1", "shop-web-1"];
+    // a project that runs stops as Compose stops it: web before the api it depends on; its
+    // rows and its heading say so meanwhile
+    let shop = vec![ids(&a, &["shop-web-1"]), ids(&a, &["shop-api-1", "shop-db-1"])];
     let (what, name, rows) = job(&mut a, &[KeyCode::Char(' ')]);
-    assert_eq!((what, name.as_str()), (What::Stop(ids(&a, &shop)), "shop"));
+    assert_eq!((what, name.as_str()), (What::Stop(shop), "shop"));
     assert_eq!(rows, ["shop-api-1", "shop-db-1", "shop-web-1", "project shop"]);
     assert!(screen(&mut a, 100)[23].contains("| space stop |"));
 
@@ -518,7 +520,7 @@ mod tests {
       .filter(|x| x.name() == "shop-db-1")
       .for_each(|x| x.state = "exited".into());
     let (what, ..) = job(&mut a, &[KeyCode::Char(' ')]);
-    assert_eq!(what, What::Stop(ids(&a, &["shop-api-1", "shop-web-1"])));
+    assert_eq!(what, What::Stop(vec![ids(&a, &["shop-web-1"]), ids(&a, &["shop-api-1"])]));
     a.containers
       .iter_mut()
       .filter(|x| x.project().is_some())
@@ -534,7 +536,7 @@ mod tests {
     let (what, name, rows) = job(&mut a, &[KeyCode::Char(' ')]);
     assert_eq!(
       (what, name.as_str(), rows),
-      (What::Stop(ids(&a, &["sick"])), "sick", vec!["sick".to_string()])
+      (What::Stop(vec![ids(&a, &["sick"])]), "sick", vec!["sick".to_string()])
     );
     press(&mut a, &[KeyCode::Up]);
     assert_eq!(job(&mut a, &[KeyCode::Char(' ')]).0, What::Start(ids(&a, &["old"])));
@@ -544,7 +546,7 @@ mod tests {
     for (name, ups) in [("loop", 4), ("frozen", 6)] {
       press(&mut a, &[KeyCode::Char('G')]);
       press(&mut a, &vec![KeyCode::Up; ups]);
-      assert_eq!(job(&mut a, &[KeyCode::Char(' ')]).0, What::Stop(ids(&a, &[name])));
+      assert_eq!(job(&mut a, &[KeyCode::Char(' ')]).0, What::Stop(vec![ids(&a, &[name])]));
     }
   }
 
@@ -596,12 +598,12 @@ mod tests {
     let (what, name, rows) = job(&mut a, &[KeyCode::Enter]);
     assert_eq!(
       (what, name.as_str(), rows),
-      (What::Remove(vec![old.clone()], None), "old", vec!["old".to_string()])
+      (What::Remove(vec![vec![old.clone()]], None), "old", vec!["old".to_string()])
     );
     assert!(a.confirm.is_none());
     assert_eq!(
       job(&mut a, &[KeyCode::Char('d'), KeyCode::Char('н')]).0,
-      What::Remove(vec![old], None)
+      What::Remove(vec![vec![old]], None)
     );
 
     // one that runs is stopped first, which the dialog says
@@ -618,12 +620,14 @@ mod tests {
     row(&rows, "│  3 containers: shop-api-1, shop-db-1, shop-web-1 ");
     row(&rows, "│  Stops those up. Its networks go too, its volumes stay   │");
     assert_eq!(color_of(&mut a, "This cannot be undone", "This"), DIM);
+
+    // as Compose takes it down: web before the api it depends on
     let (what, name, rows) = job(&mut a, &[KeyCode::Char('y')]);
-    let What::Remove(ids, project) = what else { panic!() };
-    assert_eq!(
-      (named(&a, &ids), project.as_deref(), name.as_str()),
-      (rows[..3].to_vec(), Some("shop"), "shop")
-    );
+    let What::Remove(waves, project) = what else { panic!() };
+    let waves: Vec<Vec<String>> = waves.iter().map(|x| named(&a, x)).collect();
+    assert_eq!(waves, [vec!["shop-web-1"], vec!["shop-api-1", "shop-db-1"]]);
+    assert_eq!(rows, ["shop-api-1", "shop-db-1", "shop-web-1", "project shop"]);
+    assert_eq!((project.as_deref(), name.as_str()), (Some("shop"), "shop"));
   }
 
   #[test]

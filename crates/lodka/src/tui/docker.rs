@@ -297,7 +297,7 @@ impl Docker {
     Ok(done.freed)
   }
 
-  /// Runs `f` for every id at once, as Compose stops a project; the first error of any.
+  /// Runs `f` for every id at once; the first error of any.
   pub fn each(
     &self,
     ids: &[String],
@@ -536,8 +536,15 @@ impl Container {
 }
 
 /// The ids of a project's `containers` in the order to start them: one after those its service
-/// depends on, as Compose's label says; a circle, or a service not there, in the list's order.
+/// depends on.
 pub fn ordered(containers: &[&Container]) -> Vec<String> {
+  waves(containers).concat()
+}
+
+/// The ids of a project's `containers` in the waves Compose starts them in: each wave after
+/// those its services depend on, as Compose's label says; a circle, or a service not there, in
+/// the list's order. Backwards they are the waves to stop in: what depends on a service first.
+pub fn waves(containers: &[&Container]) -> Vec<Vec<String>> {
   let service = |x: &Container| x.labels.get(SERVICE).cloned().unwrap_or_default();
   let needs = |x: &Container| -> Vec<String> {
     let deps = x.labels.get(DEPENDS).map(String::as_str).unwrap_or_default();
@@ -545,16 +552,16 @@ pub fn ordered(containers: &[&Container]) -> Vec<String> {
   };
 
   let mut left: Vec<&Container> = containers.to_vec();
-  let mut out: Vec<&Container> = Vec::new();
+  let mut out: Vec<Vec<String>> = Vec::new();
   while !left.is_empty() {
     let waits = |x: &Container| needs(x).iter().any(|d| left.iter().any(|y| &service(y) == d));
     let ready: Vec<&Container> = left.iter().copied().filter(|x| !waits(x)).collect();
     let ready = if ready.is_empty() { left.clone() } else { ready };
     left.retain(|x| !ready.iter().any(|y| y.id == x.id));
-    out.extend(ready);
+    out.push(ready.iter().map(|x| x.id.clone()).collect());
   }
 
-  out.iter().map(|x| x.id.clone()).collect()
+  out
 }
 
 /// Seconds in the time a status says in words, as go-units' HumanDuration writes it: `Up 2
@@ -1179,6 +1186,10 @@ pub mod tests {
       c("db", ""),
     );
     assert_eq!(ordered(&[&web, &api, &db]), ["db", "api", "web"]);
+
+    // what has nothing between it starts together, and stops so: a cache beside the database
+    let cache = c("cache", "");
+    assert_eq!(waves(&[&web, &api, &db, &cache]), [vec!["db", "cache"], vec!["api"], vec!["web"]]);
 
     // a circle, and the recorded project
     let (a, b) = (c("a", "b:service_started:false"), c("b", "a:service_started:false"));
