@@ -1418,7 +1418,7 @@ pub mod tests {
   use ratatui::backend::TestBackend;
   use ratatui::buffer::Cell as Shown;
 
-  use super::docker::tests::{Fake, NOW, fake, json, lists, recorded};
+  use super::docker::tests::{Fake, NOW, empty, fake, json, lists, recorded};
   use super::*;
 
   /// A container that has stopped, as Docker lists it.
@@ -2117,13 +2117,16 @@ pub mod tests {
     let (n, said) = run(job(What::Remove(ids(&["a"]), None), "old"));
     assert_eq!(
       (said.as_str(), since(n)),
-      ("Deleted old", vec!["DELETE /containers/a?force=1".to_string()])
+      (
+        "Deleted old",
+        ["POST /containers/a/stop", "DELETE /containers/a"].map(String::from).to_vec()
+      )
     );
     let (n, said) = run(job(What::Remove(ids(&["a"]), Some("shop".into())), "shop"));
     let asked = since(n);
-    assert_eq!((said.as_str(), asked.len()), ("Deleted shop", 3));
+    assert_eq!((said.as_str(), asked.len()), ("Deleted shop", 4));
     assert!(
-      asked[1].starts_with("GET /networks?filters=") && asked[2] == "DELETE /networks/41856c8725be"
+      asked[2].starts_with("GET /networks?filters=") && asked[3] == "DELETE /networks/41856c8725be"
     );
     let (n, said) = run(job(What::RemoveImage("demo/built:1".into()), "demo/built:1"));
     assert_eq!(
@@ -2149,14 +2152,15 @@ pub mod tests {
     assert_eq!(asked[3], "POST /build/prune?all=1");
 
     // a failure in Docker's words
-    let no = json("409 Conflict", r#"{"message":"cannot remove container: it is paused"}"#);
+    let no = json("409 Conflict", r#"{"message":"removal of container a is already in progress"}"#);
+    let (oops, stopped) = (b"HTTP/1.1 500 Oops\r\n\r\n".to_vec(), empty("304 Not Modified"));
     let f =
-      fake(vec![("DELETE /containers/", no), ("POST ", b"HTTP/1.1 500 Oops\r\n\r\n".to_vec())]);
+      fake(vec![("DELETE /containers/", no), ("POST /containers/c/", oops), ("POST ", stopped)]);
     let x = job(What::Remove(ids(&["a", "b"]), Some("shop".into())), "shop");
     let e = x.run(&f.docker).unwrap_err();
-    assert_eq!(x.failed(&e), "Cannot delete shop: cannot remove container: it is paused");
+    assert_eq!(x.failed(&e), "Cannot delete shop: removal of container a is already in progress");
     assert!(!f.asked().iter().any(|x| x.contains("networks")));
-    let x = job(What::Stop(ids(&["a"])), "web");
+    let x = job(What::Stop(ids(&["c"])), "web");
     assert_eq!(x.failed(&x.run(&f.docker).unwrap_err()), "Cannot stop web: Docker answered 500");
     for (what, verb) in [
       (What::Start(vec![]), "start"),

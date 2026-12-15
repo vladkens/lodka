@@ -210,9 +210,11 @@ impl Docker {
     self.send("POST", &format!("/containers/{id}/restart")).map(drop)
   }
 
-  /// Removes a container, a running one too; its anonymous volumes stay, as with `docker rm`.
+  /// Removes a container after a stop it can handle, as `docker compose down`: removed by force,
+  /// a running one is killed at once. Its anonymous volumes stay, as with `docker rm`.
   pub fn remove(&self, id: &str) -> io::Result<()> {
-    self.send("DELETE", &format!("/containers/{id}?force=1")).map(drop)
+    self.stop(id)?;
+    self.send("DELETE", &format!("/containers/{id}")).map(drop)
   }
 
   /// Removes a tag, and the image with its last one; an image without tags by its id.
