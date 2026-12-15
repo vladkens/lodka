@@ -443,12 +443,18 @@ impl App {
       Vm::Starting => Step::Stay,
       _ if self.link.wanted => Step::Connect,
       // awake past its sleep time: someone else keeps it up, and may have started containers.
-      // One look: a look keeps the VM awake too, and two UIs would take each other's for a use
-      Vm::Up => match (self.link.left, sleep) {
-        (Some(t), Some(x)) if !self.link.looked => match now.saturating_duration_since(t) {
-          past if past >= x + GRACE => Step::Connect,
-          _ => Step::Stay,
-        },
+      // Awake anyway, with sleep off or a container running, Docker itself ended the events:
+      // no sleep time to wait out. One look: a look keeps the VM awake too, and two UIs would
+      // take each other's for a use
+      Vm::Up => match self.link.left {
+        Some(t) if !self.link.looked => {
+          let wait = match sleep {
+            Some(x) if self.running() == 0 => x + GRACE,
+            _ => GRACE,
+          };
+
+          if now.saturating_duration_since(t) >= wait { Step::Connect } else { Step::Stay }
+        }
         _ => Step::Stay,
       },
       Vm::Asleep => Step::Stay,
@@ -2053,6 +2059,36 @@ pub mod tests {
     assert_eq!((a.step(after(249)), a.step(after(250))), (Step::Stay, Step::Connect));
     a.info.conf.sleep = Some(Duration::from_secs(300));
     assert_eq!((a.step(after(489)), a.step(after(490))), (Step::Stay, Step::Connect));
+
+    // awake anyway, with sleep off or a container running: Docker ended the events itself
+    a.info.conf.sleep = None;
+    assert_eq!((a.step(after(189)), a.step(after(190))), (Step::Stay, Step::Connect));
+    (a.info.conf.sleep, a.containers) = (Some(Duration::from_secs(300)), app().containers);
+    assert_eq!((a.step(after(189)), a.step(after(190))), (Step::Stay, Step::Connect));
+    a.link.looked = true;
+    assert_eq!(a.step(after(360_000)), Step::Stay);
+  }
+
+  #[test]
+  fn connects_again_when_docker_ends_the_events() {
+    let t = Instant::now();
+    let after = |s: u64| t + Duration::from_secs(s);
+    // a stream that ends at once, as when dockerd restarts in the VM, with containers running
+    let ended = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    let f = fake([vec![("GET /events", ended.to_vec())], recorded()].concat());
+    let mut a = App::new(f.docker.clone(), Vm::Up, vm::Info::sample(), t);
+    a.at = NOW;
+    let lost = |a: &App| a.loaded && !a.reads() && a.link.events.is_none();
+    settle(&mut a, t, lost);
+    assert_eq!((asked(&f, "GET /events"), a.running() > 0), (1, true));
+
+    // the VM is awake anyway: half a minute later the UI connects and reads again
+    a.tick(after(29));
+    assert_eq!(asked(&f, "GET /events"), 1);
+    settle(&mut a, after(30), |a| asked(&f, "GET /volumes") == 2 && lost(a));
+    assert_eq!(asked(&f, "GET /events"), 2);
+    a.tick(after(59));
+    assert_eq!(asked(&f, "GET /events"), 2);
   }
 
   #[test]
