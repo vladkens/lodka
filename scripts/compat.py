@@ -1225,6 +1225,24 @@ def f17(t: Lab):
     )
 
 
+@case("F18", "Files made through docker exec, world-writable", "bug")
+def f18(t: Lab):
+    d = WORK / "f18"
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir()
+    t.d("run", "-d", "--name", "lc-f18", "-v", f"{d}:/w", "-v", "lc-f18:/v", ALPINE, "sleep", "300")
+    sh = "umask; for x in /w /v; do touch $x/f && mkdir $x/d && stat -c %a $x/f $x/d; done"
+    r = t.docker("exec", "lc-f18", "sh", "-c", sh)
+    ran = t.docker("run", "--rm", ALPINE, "sh", "-c", "umask").stdout.strip()
+    mac = [f"{(d / x).stat().st_mode & 0o777:o}" for x in ("f", "d") if (d / x).exists()]
+    t.docker("rm", "-f", "lc-f18", timeout=60)
+    t.d("volume", "rm", "lc-f18")
+    got = r.stdout.split()
+    detail = f"exec: umask, a file and a folder in a Mac folder and a volume: {' '.join(got)}; "
+    detail += f"on the Mac: {' '.join(mac)}; run: umask {ran}"
+    return got == ["0022", "644", "755", "644", "755"] and mac == ["644", "755"], detail
+
+
 # MARK: Socket and CLI
 
 

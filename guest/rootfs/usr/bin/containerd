@@ -1,0 +1,6 @@
+#!/bin/sh
+# containerd with the umask its own systemd unit gives it, 0022. dockerd clears its umask since
+# Docker 29.6 (moby/moby#52892), the containerd it starts keeps that, and so do the shims and
+# what `docker exec` runs: its files were 0666 and its folders 0777 (moby/moby#53985).
+umask 022
+exec /usr/lib/lodka/containerd "$@"
