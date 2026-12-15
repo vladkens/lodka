@@ -271,7 +271,8 @@ impl Docker {
       id: String,
     }
 
-    let filter = format!(r#"{{"label":["{PROJECT}={project}"]}}"#);
+    // a label is any text: one with a quote must not write a filter of its own
+    let filter = serde_json::json!({ "label": [format!("{PROJECT}={project}")] }).to_string();
     let all: Vec<Network> = self.get(&format!("/networks?filters={}", encode(&filter)))?;
     all.iter().try_for_each(|x| self.send("DELETE", &format!("/networks/{}", x.id)).map(drop))
   }
@@ -1002,6 +1003,12 @@ pub mod tests {
       "GET /networks?filters=%7B%22label%22%3A%5B%22com.docker.compose.project%3Dshop%22%5D%7D";
     assert!(asked.contains(&filter.to_string()), "{asked:?}");
     assert_eq!(asked.last().unwrap(), "DELETE /networks/18391729");
+
+    // a label with a quote stays one label
+    d.remove_networks(r#"a"],"dangling":["true"#).unwrap();
+    let filter = "GET /networks?filters=%7B%22label%22%3A%5B%22com.docker.compose.project%3Da\
+                  %5C%22%5D%2C%5C%22dangling%5C%22%3A%5B%5C%22true%22%5D%7D";
+    assert!(f.asked().contains(&filter.to_string()), "{:?}", f.asked());
 
     // a container goes after a stop; one run with --rm is gone by then, or going
     let going = r#"{"message":"removal of container c is already in progress"}"#;
