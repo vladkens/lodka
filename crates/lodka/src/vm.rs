@@ -40,7 +40,7 @@ use lodka_vmm::vsock::{self, Connector, Listener, Vsock};
 
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir};
 use crate::ports::{self, ACCEPT_AGAIN, Dial, Ports};
-use crate::{bad, dockerd, exe, share};
+use crate::{bad, dockerd, exe, proxy, share};
 
 /// How often the guest's clock is set from the Mac's.
 const TIME_EVERY: Duration = Duration::from_secs(30);
@@ -221,10 +221,13 @@ pub fn serve() -> io::Result<()> {
       Ok(b)
     }),
   );
-  listeners.insert(HOST_PORT, reach());
+  // dockerd's proxy (proxy.rs); the files kept for the next boot are without its port.
+  let proxy = s.proxy.then(proxy::reserve).transpose()?;
+  let to_guest = proxy.map_or(files.clone(), |x| proxy::for_dockerd(&files, x).into());
+  listeners.insert(HOST_PORT, reach(proxy.map(|x| (x, proxy::serve as _))));
 
   listeners.insert(AGENT_PORT, Box::new(agent));
-  listeners.insert(FILES_PORT, give_once(files.clone()));
+  listeners.insert(FILES_PORT, give_once(to_guest));
   let vsock = Vsock::new(listeners)?;
   let conn = vsock.connector();
 
@@ -679,12 +682,12 @@ fn dial(conn: Connector) -> Dial {
 }
 
 /// Each connection a container makes to the Mac's address, which the guest opens: on a thread of
-/// its own to the Mac's localhost.
-fn reach() -> Listener {
-  Box::new(|| {
+/// its own to the Mac's localhost, or to lodka's own server at that port.
+fn reach(own: Option<ports::Own>) -> Listener {
+  Box::new(move || {
     let (a, b) = vsock::pair()?;
     let run = move || {
-      if let Err(e) = ports::reach(a) {
+      if let Err(e) = ports::reach(a, own) {
         eprintln!("lodka: host.docker.internal: {e}");
       }
     };

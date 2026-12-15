@@ -38,7 +38,7 @@ pub type Dial = Arc<dyn Fn(Proto, SocketAddr) -> io::Result<UnixStream> + Send +
 /// How often a relay looks again at the Unix socket it reads: under load, macOS now and then
 /// doesn't wake a blocked reader when the other end writes or shuts down. A UDP port's listener
 /// looks at whether it is closed as often.
-const RECHECK: Duration = Duration::from_millis(250);
+pub const RECHECK: Duration = Duration::from_millis(250);
 
 /// How long a listener waits after it fails to take a connection: out of files, it would spin.
 pub const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
@@ -313,9 +313,9 @@ fn serve(rx: Receiver<TcpStream>, addr: SocketAddr, dial: &Dial) {
 }
 
 /// A connection from the guest to the Mac's localhost: its first line names the port, which
-/// lodka connects to on 127.0.0.1, else on ::1 (Node's `localhost`), and answers a line, empty
-/// once it did, else why not; then joins the two.
-pub fn reach(mut x: UnixStream) -> io::Result<()> {
+/// lodka connects to on 127.0.0.1, else on ::1 (Node's `localhost`), or serves itself (`own`),
+/// and answers a line, empty once it did, else why not; then joins the two.
+pub fn reach(mut x: UnixStream, own: Option<Own>) -> io::Result<()> {
   let mut line = Vec::new();
   let mut b = [0u8; 1];
   // A byte at a time: what follows the line is the connection's own data.
@@ -336,6 +336,13 @@ pub fn reach(mut x: UnixStream) -> io::Result<()> {
     .ok()
     .and_then(|x| x.parse().ok())
     .ok_or_else(|| io::Error::other(format!("bad port {line:?}")))?;
+  if let Some((p, serve)) = own
+    && p == port
+  {
+    x.write_all(b"\n")?;
+    return serve(x);
+  }
+
   match TcpStream::connect(&LOCAL.map(|ip| SocketAddr::new(ip, port))[..]) {
     Ok(tcp) => {
       x.write_all(b"\n")?;
@@ -345,8 +352,11 @@ pub fn reach(mut x: UnixStream) -> io::Result<()> {
   }
 }
 
+/// A port of the Mac's that lodka serves for the guest itself, and how.
+pub type Own = (u16, fn(UnixStream) -> io::Result<()>);
+
 /// Copies between the two connections both ways until both are done.
-fn relay(a: TcpStream, b: UnixStream) -> io::Result<()> {
+pub fn relay(a: TcpStream, b: UnixStream) -> io::Result<()> {
   let _ = a.set_nodelay(true);
   let _ = b.set_read_timeout(Some(RECHECK));
   let (a2, b2) = (a.try_clone()?, b.try_clone()?);
@@ -362,7 +372,7 @@ fn relay(a: TcpStream, b: UnixStream) -> io::Result<()> {
 }
 
 /// io::copy with a buffer of 256 KiB, not 8: a fast stream moves in fewer calls.
-fn copy(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
+pub fn copy(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
   let mut buf = vec![0u8; 256 * 1024];
   loop {
     match from.read(&mut buf) {
@@ -570,7 +580,7 @@ mod tests {
       });
 
       let (guest, mac) = UnixStream::pair().unwrap();
-      thread::spawn(move || reach(mac));
+      thread::spawn(move || reach(mac, None));
       (&guest).write_all(format!("{port}\nping").as_bytes()).unwrap();
       let mut buf = [0u8; 5];
       (&guest).read_exact(&mut buf).unwrap();
@@ -580,16 +590,25 @@ mod tests {
     // Nothing listens: the reason, then the end.
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let (guest, mac) = UnixStream::pair().unwrap();
-    thread::spawn(move || reach(mac));
+    thread::spawn(move || reach(mac, None));
     (&guest).write_all(format!("{port}\n").as_bytes()).unwrap();
     let mut rep = String::new();
     (&guest).read_to_string(&mut rep).unwrap();
     assert!(rep.contains("refused") && rep.ends_with('\n'), "{rep}");
 
+    // lodka's own port: served here, whatever listens on it.
+    let own: Own = (port, |mut x| x.write_all(b"own"));
+    let (guest, mac) = UnixStream::pair().unwrap();
+    thread::spawn(move || reach(mac, Some(own)));
+    (&guest).write_all(format!("{port}\n").as_bytes()).unwrap();
+    let mut rep = String::new();
+    (&guest).read_to_string(&mut rep).unwrap();
+    assert_eq!(rep, "\nown");
+
     for bad in ["http\n", "70000\n", "123456\n"] {
       let (guest, mac) = UnixStream::pair().unwrap();
       (&guest).write_all(bad.as_bytes()).unwrap();
-      assert!(reach(mac).is_err(), "{bad}");
+      assert!(reach(mac, None).is_err(), "{bad}");
     }
   }
 

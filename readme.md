@@ -28,6 +28,7 @@ docker run --rm hello-world   # then the docker commands you know
 - 🧠 **Light when idle**: about 1% of one core and 0.5 GB; freed memory goes back to the Mac
 - 🔌 Containers' ports on `localhost`; the VM's own address (new each start) reachable too
 - 🏠 `host.docker.internal` in containers and builds is the Mac's `localhost`, every port
+- 🌐 Pulls and pushes through the Mac's proxy and its bypass list, with no hand edits
 - 🧬 x86-64 images (`--platform linux/amd64`) run through the Mac's own Rosetta
 - 🧩 Swarm services on published ports, WireGuard in containers, NFS and SMB volumes
 - 💾 Docker's data on a sparse disk that gives freed space back to the Mac
@@ -135,6 +136,16 @@ lodka stop && lodka start
 ```
 
 The VM trusts the root CAs: dockerd's pulls and pushes, `docker build`'s `FROM` and `ADD`, `lodka ssh`. A container trusts its image's own, as on Linux, unless given the VM's: `docker run -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro`. A daemon.json that isn't JSON fails `lodka start` with its line; one dockerd refuses (a value of the wrong type, `hosts`, which is lodka's) or can't start with (a storage driver the VM lacks) leaves Docker running with lodka's defaults, and `lodka start` and `lodka status` say why.
+
+## 🌐 The Mac's proxy
+
+dockerd's pulls, pushes and builds' image fetches go through the Mac's web proxy, the HTTP and HTTPS ones in System Settings › Network › Proxies, with no hand edits; hosts its bypass list names, the LAN and `.local` names go straight. A proxy turned on or off there counts from the next pull. `proxies` in `~/.config/lodka/daemon.json` takes its place, and `proxy = false` in `~/.config/lodka/lodka.conf` turns it off, from the next `lodka start`; `lodka status` shows which. A PAC file, a SOCKS proxy or one that asks for a password isn't followed.
+
+Containers' own traffic doesn't go through it: the Docker CLI gives them a proxy from `proxies` in `~/.docker/config.json`, as on Linux:
+
+```json
+{ "proxies": { "default": { "httpProxy": "http://host.docker.internal:3128", "httpsProxy": "http://host.docker.internal:3128" } } }
+```
 
 ## 🗄️ NFS and SMB volumes
 
