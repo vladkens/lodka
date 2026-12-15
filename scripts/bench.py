@@ -862,7 +862,7 @@ def reload_table(res: dict):
     """Live reload as Markdown: a table for each dev server, a row for each kind of edit with the
     median and the worst of its edits, a column for each VM, then lodka against the best other."""
     vms = list(res["vms"])
-    others = [x for x in vms if x != "lodka"] if "lodka" in vms else []
+    others = [x for x in vms if x not in ("lodka", "docker:lodka")] if "lodka" in vms else []
     print(f"{res['chip']}, {res['memory_gb']} GB, macOS {res['macos']}, docker {res['docker']}\n")
     print("| | Version | Docker | Kernel | Date |")
     print("|---|---|---|---|---|")
