@@ -350,7 +350,8 @@ pub struct App {
   stale: bool,
   /// The last read of the lists failed: a key asks again.
   failed: bool,
-  /// The same for the disk usage, apart: dockerd measures a big store for seconds.
+  /// The disk usage is read apart, and only for what shows it: dockerd walks every volume and
+  /// layer for it, seconds on a big store. `unmeasured`: the lists changed since.
   measuring: bool,
   unmeasured: bool,
   sampling: bool,
@@ -543,16 +544,20 @@ impl App {
     let up = |id: &String| self.containers.iter().any(|x| x.id == *id && x.up());
     self.stats = std::mem::take(&mut self.stats).into_iter().filter(|x| up(&x.0)).collect();
     self.follow_logs();
-    self.measure();
+    self.unmeasured = true;
+  }
+
+  /// Whether what shows has sizes that only Docker's disk usage gives.
+  fn sized(&self) -> bool {
+    match self.tab {
+      Tab::Volumes | Tab::Cleanup => true,
+      Tab::Containers => self.panel && self.logs.is_none(),
+      Tab::Images | Tab::Vm => false,
+    }
   }
 
   /// Reads the disk usage on a thread of its own, so the lists never wait for it.
   fn measure(&mut self) {
-    if self.measuring {
-      self.unmeasured = true;
-      return;
-    }
-
     (self.measuring, self.unmeasured) = (true, false);
     let (d, tx) = (self.docker.clone(), self.tx.clone());
     thread::spawn(move || _ = tx.send(Msg::Df(d.df())));
@@ -602,19 +607,14 @@ impl App {
           self.read();
         }
       }
-      Msg::Df(df) => {
+      Msg::Df(Ok(x)) => (self.df, self.measuring) = (Some(x), false),
+      Msg::Df(Err(e)) => {
         self.measuring = false;
-        match df {
-          Ok(x) => self.df = Some(x),
-          Err(e) => self.msg = warn(format!("Docker's disk usage: {e}")),
-        }
-
-        if self.unmeasured {
-          self.measure();
-        }
+        self.msg = warn(format!("Docker's disk usage: {e}"));
       }
       Msg::Stats(samples) => {
         self.sampling = false;
+
         for (id, x) in samples {
           let before = self.stats.get(&id);
           let load = before.and_then(|b| x.load(&b.0)).or(before.and_then(|b| b.1));
@@ -655,10 +655,16 @@ impl App {
       Step::Stay => {}
     }
 
+    // not on each event of a container that restarts in a loop, whatever the tab
+    let held = self.link.events.is_some();
+    if held && self.unmeasured && !self.measuring && self.sized() {
+      self.measure();
+    }
+
     // CPU and memory of what runs, while the Containers tab shows them
     let shown = self.tab == Tab::Containers && self.logs.is_none();
     let due = now.saturating_duration_since(self.sampled) >= STATS;
-    if self.link.events.is_some() && shown && self.running() > 0 && !self.sampling && due {
+    if held && shown && self.running() > 0 && !self.sampling && due {
       self.sample(now);
     }
   }
@@ -1509,7 +1515,7 @@ pub mod tests {
     let f = quiet(routes);
     let mut a = App::new(f.docker.clone(), Vm::Up, vm::Info::sample(), now);
     a.at = NOW;
-    settle(&mut a, now, |a| a.loaded && a.df.is_some() && !a.reads());
+    settle(&mut a, now, |a| a.loaded && !a.reads());
     (a, f)
   }
 
@@ -1593,9 +1599,9 @@ pub mod tests {
     f.asked().iter().filter(|x| x.starts_with(start)).count()
   }
 
-  /// Runs the app's frames at `now` until it has read everything `n` times.
+  /// Runs the app's frames at `now` until it has read the lists `n` times.
   fn read(a: &mut App, f: &Fake, now: Instant, n: usize) {
-    settle(a, now, |a| asked(f, "GET /system/df") == n && !a.reads() && a.link.events.is_some());
+    settle(a, now, |a| asked(f, "GET /volumes") == n && !a.reads() && a.link.events.is_some());
   }
 
   #[test]
@@ -2020,13 +2026,7 @@ pub mod tests {
 
     // one connection, to the events; the lists were read once and are not polled
     f.wait_open(1);
-    let once = [
-      "GET /events",
-      "GET /containers/json?all=1",
-      "GET /images/json",
-      "GET /volumes",
-      "GET /system/df",
-    ];
+    let once = ["GET /events", "GET /containers/json?all=1", "GET /images/json", "GET /volumes"];
     assert_eq!(f.asked(), once);
     a.tick(after(59));
     assert!(a.link.events.is_some() && open(&f) == 1);
@@ -2044,7 +2044,7 @@ pub mod tests {
     }
 
     thread::sleep(Duration::from_millis(50));
-    assert_eq!((f.asked().len(), open(&f), a.link.events.is_none()), (5, 0, true));
+    assert_eq!((f.asked().len(), open(&f), a.link.events.is_none()), (4, 0, true));
 
     // the bottom line says it sleeps, the lists stay as they were
     let rows = screen(&mut a, 120);
@@ -2056,16 +2056,16 @@ pub mod tests {
     a.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), after(360_001));
     a.tick(after(360_001));
     thread::sleep(Duration::from_millis(50));
-    assert_eq!((f.asked().len(), open(&f)), (5, 0));
+    assert_eq!((f.asked().len(), open(&f)), (4, 0));
 
     // a key connects again and reads everything
     a.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), after(360_002));
     read(&mut a, &f, after(360_002), 2);
     f.wait_open(1);
-    assert_eq!(f.asked()[5..], once);
+    assert_eq!(f.asked()[4..], once);
     a.see(Vm::Up);
     a.tick(after(360_003));
-    assert_eq!(f.asked().len(), 10);
+    assert_eq!(f.asked().len(), 8);
 
     // and a minute after that key it lets go again; so after a click
     a.tick(after(360_062));
@@ -2074,7 +2074,7 @@ pub mod tests {
     a.handle_mouse(m, after(360_100));
     read(&mut a, &f, after(360_100), 3);
     f.wait_open(1);
-    assert_eq!(f.asked().len(), 15);
+    assert_eq!(f.asked().len(), 12);
   }
 
   #[test]
@@ -2170,23 +2170,61 @@ pub mod tests {
   }
 
   #[test]
+  fn the_disk_usage_is_read_for_what_shows_it() {
+    let t = Instant::now();
+    let (mut a, f) = linked(recorded(), t);
+    let measured = |f: &Fake| asked(f, "GET /system/df");
+    let change = |a: &mut App, n: usize| {
+      a.take(Msg::Changed(a.link.n), t);
+      read(a, &f, t, n);
+    };
+
+    // the containers show without it, however often they change: dockerd walks every volume
+    // and layer for it
+    change(&mut a, 2);
+    change(&mut a, 3);
+    assert_eq!((measured(&f), a.df.is_none()), (0, true));
+
+    // Cleanup shows it: read once there, and again after a change
+    press(&mut a, &[KeyCode::Char('4')]);
+    settle(&mut a, t, |a| a.df.is_some() && !a.reads());
+    assert!(screen(&mut a, 100).iter().any(|x| x.contains("Build cache")));
+    a.tick(t);
+    assert_eq!(measured(&f), 1);
+    change(&mut a, 4);
+    settle(&mut a, t, |a| measured(&f) == 2 && !a.reads());
+
+    // so do Volumes and the details of a container, not Images
+    press(&mut a, &[KeyCode::Char('2')]);
+    change(&mut a, 5);
+    assert_eq!(measured(&f), 2);
+    press(&mut a, &[KeyCode::Char('3')]);
+    settle(&mut a, t, |a| measured(&f) == 3 && !a.reads());
+    press(&mut a, &[KeyCode::Char('1')]);
+    change(&mut a, 6);
+    assert_eq!(measured(&f), 3);
+    press(&mut a, &[KeyCode::Char('i')]);
+    settle(&mut a, t, |a| measured(&f) == 4 && !a.reads());
+  }
+
+  #[test]
   fn the_lists_do_not_wait_for_the_disk_usage() {
     let (mut a, now) = (app(), Instant::now());
     let (containers, images, volumes, df) = lists();
     a.read();
-    assert!(a.reading && !a.measuring);
+    assert!(a.reading && !a.unmeasured);
 
-    // the lists are in while dockerd measures, and a change reads them again at once
+    // the lists are in before dockerd has measured, and a change reads them again at once
+    a.measuring = true;
     a.take(Msg::Lists(Ok((vec![], images, volumes))), now);
-    assert!(a.containers.is_empty() && !a.reading && a.measuring);
+    assert!(a.containers.is_empty() && !a.reading && a.unmeasured);
     a.read();
     assert!(a.reading && !a.stale);
 
-    // what was measured before the change is measured once more
+    // what was measured before the change is to measure once more
     a.take(Msg::Lists(Ok((containers, vec![], vec![]))), now);
-    assert!(a.containers.len() == 11 && a.measuring && a.unmeasured);
     a.take(Msg::Df(Ok(df)), now);
-    assert!(a.df.is_some() && a.measuring && !a.unmeasured);
+    assert!(a.containers.len() == 11 && a.df.is_some() && !a.measuring && a.unmeasured);
   }
 
   #[test]
@@ -2222,7 +2260,7 @@ pub mod tests {
 
     // its events read the lists once more; then Docker closed them: the lists stay, the UI lets
     // go until a key
-    settle(&mut a, t, |a| a.df.is_some() && !a.reads() && a.link.events.is_none());
+    settle(&mut a, t, |a| a.loaded && !a.reads() && a.link.events.is_none());
     for _ in 0..5 {
       a.tick(t + Duration::from_secs(5));
       thread::sleep(Duration::from_millis(10));
@@ -2343,7 +2381,9 @@ pub mod tests {
     assert!(!screen(&mut a, 100).concat().contains("stopping…"));
 
     // what a delete or a clean did is said; a failure is red
-    press(&mut a, &[KeyCode::Char('4'), KeyCode::Char('g'), KeyCode::Down]);
+    press(&mut a, &[KeyCode::Char('4')]);
+    settle(&mut a, t, |a| a.df.is_some());
+    press(&mut a, &[KeyCode::Char('g'), KeyCode::Down]);
     let Action::Job(job) = press(&mut a, &[KeyCode::Char('d'), KeyCode::Char('y')]) else {
       panic!()
     };
