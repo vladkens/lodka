@@ -702,6 +702,11 @@ impl App {
       return Action::Quit;
     }
 
+    // a shell's Ctrl+R or Ctrl+D is not `r` or `d`: it must not restart or delete
+    if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
+      return Action::None;
+    }
+
     self.touch(now);
     if let Some(logs) = &mut self.logs {
       if logs.handle_key(code) {
@@ -1806,6 +1811,24 @@ pub mod tests {
       assert_eq!(a.handle_key(ctrl_c, Instant::now()), Action::Quit, "{open:?}");
       assert_eq!(a.handle_key(ctrl_c_ru, Instant::now()), Action::Quit, "{open:?}");
     }
+  }
+
+  #[test]
+  fn a_key_with_ctrl_or_alt_is_not_the_key() {
+    // Ctrl+R out of a shell's habit restarts nothing, Ctrl+D asks nothing, Ctrl+Space stops
+    // nothing; Shift is how a capital comes
+    let mut a = app();
+    for held in [KeyModifiers::CONTROL, KeyModifiers::ALT, KeyModifiers::SUPER] {
+      for c in ['r', 'd', ' ', 'x', '2', 'j', 'к'] {
+        let key = KeyEvent::new(KeyCode::Char(c), held);
+        assert_eq!(a.handle_key(key, Instant::now()), Action::None, "{held:?} {c}");
+      }
+    }
+
+    assert!(a.jobs == 0 && a.confirm.is_none() && a.tab == Tab::Containers);
+    assert_eq!(at(&mut a), "shop");
+    a.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT), Instant::now());
+    assert_eq!(at(&mut a), "sick");
   }
 
   #[test]
