@@ -134,9 +134,10 @@ impl Logs {
     self.ended
   }
 
-  /// Takes what the stream brought since the last frame.
+  /// Takes what the stream brought since the last frame, `AHEAD` chunks at most: a container
+  /// that writes faster than the UI reads waits for it, the keys don't.
   pub fn pump(&mut self) {
-    loop {
+    for _ in 0..AHEAD {
       match self.rx.try_recv() {
         Ok(Ok(data)) => self.feed(&data),
         Ok(Err(e)) => self.failed = Some(e),
@@ -616,6 +617,15 @@ mod tests {
     x.feed(b"more\nand more\n");
     assert_eq!((x.lines.len(), x.lines[0].to_string().as_str(), x.top), (KEEP, "line 52", 498));
     assert_eq!(x.lines[498].to_string(), "line 550");
+
+    // a frame takes what a channel holds and no more, so a fast stream leaves the keys their turn
+    let (tx, rx) = mpsc::channel();
+    let mut x = Logs::new("0a1b", "web", rx, UnixStream::pair().unwrap().0);
+    (0..AHEAD + 5).for_each(|i| tx.send(Ok(format!("{i}\n").into_bytes())).unwrap());
+    x.pump();
+    assert_eq!(x.lines.len(), AHEAD);
+    x.pump();
+    assert_eq!(x.lines.len(), AHEAD + 5);
 
     // a line with no end is shown in pieces
     let mut x = logs(&vec![b'x'; LONG - 1]);
