@@ -1398,6 +1398,11 @@ fn aside<T>(term: &mut DefaultTerminal, f: impl FnOnce() -> io::Result<T>) -> io
   let res = f();
   enable_raw_mode()?;
   execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
+  // what was typed meanwhile and nobody read: a second Space while the VM started would stop it
+  while event::poll(Duration::ZERO)? {
+    event::read()?;
+  }
+
   // a resize to the same size repaints all, and unlike clear() asks the terminal nothing
   let area = term.size()?.into();
   term.resize(area)?;
