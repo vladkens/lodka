@@ -60,6 +60,7 @@ pub struct Logs {
   /// The connection, shut when the stream ends or the view closes: an open one keeps the VM
   /// awake.
   stream: UnixStream,
+  /// Docker closed the stream: the container stopped, or was stopped all along.
   ended: bool,
   failed: Option<String>,
   lines: VecDeque<Line<'static>>,
@@ -130,14 +131,11 @@ impl Logs {
     }
   }
 
-  /// Whether Docker closed the stream: the container stopped, or was stopped all along.
-  pub fn ended(&self) -> bool {
-    self.ended
-  }
-
-  /// Whether the view stays at the end as lines come.
-  pub fn follows(&self) -> bool {
-    self.follow
+  /// Whether the view is at the end of a stream Docker closed, to read on from when its
+  /// container runs again. Not above the end, where one reads and keeps the place; not after a
+  /// stream Docker refused, which it would refuse again.
+  pub fn waits(&self) -> bool {
+    self.ended && self.follow && self.failed.is_none()
   }
 
   /// Takes what the stream brought since the last frame, `AHEAD` chunks at most: a container
@@ -537,7 +535,7 @@ mod tests {
   fn pump(x: &mut Logs, n: usize) {
     for _ in 0..500 {
       x.pump();
-      if x.ended() || x.failed.is_some() || n > 0 && x.lines.len() >= n {
+      if x.ended || x.failed.is_some() || n > 0 && x.lines.len() >= n {
         return;
       }
 
@@ -755,7 +753,7 @@ mod tests {
     pump(&mut tty, 0);
     let rows = shown(&mut tty, 60, 14);
     assert_eq!((rows[1].trim_end(), rows[11].trim_end()), (" note 1", " note 11"));
-    assert!(rows[13].starts_with("── lines 1–11 of 11 ──") && tty.ended());
+    assert!(rows[13].starts_with("── lines 1–11 of 11 ──") && tty.ended);
     assert_eq!(tty.lines[0].spans[0].style.fg, Some(Color::Green));
 
     // stdout and stderr in frames, in the order they came
@@ -778,6 +776,18 @@ mod tests {
     pump(&mut gone, 0);
     let low = shown(&mut gone, 80, 6).remove(5);
     assert!(low.starts_with("── Cannot read the logs: No such container: gone ──"), "{low}");
+
+    // and not asked for again at every key and every change, as logs that ended are
+    for _ in 0..500 {
+      gone.pump();
+      if gone.ended {
+        break;
+      }
+
+      thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(gone.ended && gone.follow && !gone.waits());
   }
 
   #[test]
@@ -787,13 +797,13 @@ mod tests {
     let mut x = Logs::new("0a1b", "web", rx, ours);
     theirs.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
     x.pump();
-    assert!(!x.ended() && theirs.read(&mut [0; 1]).is_err());
+    assert!(!x.ended && theirs.read(&mut [0; 1]).is_err());
 
     // the container stopped and the view stays open: nothing of it holds Docker, or the VM
     // would never sleep under it
     drop(tx);
     x.pump();
-    assert!(x.ended());
+    assert!(x.ended);
     assert_eq!(theirs.read(&mut [0; 1]).unwrap(), 0);
   }
 
@@ -853,7 +863,7 @@ mod tests {
     let (mut a, f) = linked(recorded(), t);
     f.hold.store(false, Ordering::SeqCst);
     press(&mut a, &[KeyCode::Down, KeyCode::Right]);
-    settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.ended()));
+    settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.ended));
     let asked = |f: &super::super::docker::tests::Fake| {
       f.asked().iter().filter(|x| x.contains("/logs?")).count()
     };
@@ -869,12 +879,12 @@ mod tests {
       (a.containers.clone(), a.images.clone(), a.volumes.clone());
     containers.iter_mut().for_each(|x| x.state = "running".into());
     a.take(Msg::Lists(Ok((containers, images, volumes))), t);
-    settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.ended() && !x.lines.is_empty()));
+    settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.ended && !x.lines.is_empty()));
     assert_eq!(asked(&f), 2);
 
     // one who reads above the end keeps the place, whatever the container does meanwhile
     press(&mut a, &[KeyCode::Up, KeyCode::Up]);
-    let place = |a: &App| a.logs.as_ref().map(|x| (x.follows(), x.top, x.lines.len()));
+    let place = |a: &App| a.logs.as_ref().map(|x| (x.follow, x.top, x.lines.len()));
     let before = place(&a);
     let same = (a.containers.clone(), a.images.clone(), a.volumes.clone());
     a.take(Msg::Lists(Ok(same)), t);
@@ -883,7 +893,7 @@ mod tests {
 
     // and reads on with `G`
     press(&mut a, &[KeyCode::Char('G')]);
-    settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.ended() && !x.lines.is_empty()));
+    settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.ended && !x.lines.is_empty()));
     assert_eq!(asked(&f), 3);
   }
 }
