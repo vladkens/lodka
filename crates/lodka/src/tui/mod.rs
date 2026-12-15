@@ -847,7 +847,11 @@ impl App {
   fn open(&mut self) {
     match self.tab {
       Tab::Containers => self.open_logs(),
-      Tab::Cleanup => self.ask(),
+      Tab::Cleanup => {
+        // the key that opened it presses its button: on No, or a held Enter would clean
+        self.ask();
+        self.button = 1;
+      }
       _ => {}
     }
   }

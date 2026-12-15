@@ -296,13 +296,15 @@ mod tests {
       x => panic!("{x:?}"),
     };
 
-    // Enter opens it too; what goes is named
+    // Enter opens it too, on No: held or hit twice, the key that opened it cleans nothing
     press(&mut a, &[KeyCode::Down, KeyCode::Enter]);
     let rows = screen(&mut a, 100);
     row(&rows, "╭─ Clean stopped containers? ─");
     row(&rows, " frees 16K ─╮");
     row(&rows, "│  3 containers: made, old, failed ");
-    let (what, name, on) = job(&mut a, &[KeyCode::Enter]);
+    assert_eq!(press(&mut a, &[KeyCode::Enter]), Action::None);
+    assert!(a.confirm.is_none());
+    let (what, name, on) = job(&mut a, &[KeyCode::Enter, KeyCode::Left, KeyCode::Enter]);
     assert_eq!(
       (what, name.as_str(), on),
       (
@@ -334,7 +336,7 @@ mod tests {
       row(&rows, x);
     }
 
-    let (what, name, _) = job(&mut a, &[KeyCode::Enter]);
+    let (what, name, _) = job(&mut a, &[KeyCode::Char('y')]);
     let all = vec![Prune::Containers, Prune::Images, Prune::Volumes, Prune::Build];
     assert_eq!((what, name.as_str()), (What::Clean(all, 12_288), "all of these"));
 
