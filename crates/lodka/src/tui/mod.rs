@@ -554,11 +554,12 @@ impl App {
     self.unmeasured = true;
   }
 
-  /// Whether what shows has sizes that only Docker's disk usage gives.
+  /// Whether what shows has sizes that only Docker's disk usage gives: the volumes, the
+  /// cleans, what a container wrote in the dialog before it goes.
   fn sized(&self) -> bool {
     match self.tab {
       Tab::Volumes | Tab::Cleanup => true,
-      Tab::Containers => self.panel && self.logs.is_none(),
+      Tab::Containers => self.confirm.is_some(),
       Tab::Images | Tab::Vm => false,
     }
   }
@@ -614,7 +615,13 @@ impl App {
           self.read();
         }
       }
-      Msg::Df(Ok(x)) => (self.df, self.measuring) = (Some(x), false),
+      Msg::Df(Ok(x)) => {
+        (self.df, self.measuring) = (Some(x), false);
+        // a container's dialog, asked before its size was read, says it now
+        if self.tab == Tab::Containers && self.confirm.is_some() {
+          self.confirm = self.ask_container().ok().or(self.confirm.take());
+        }
+      }
       Msg::Df(Err(e)) => {
         (self.measuring, self.failed) = (false, true);
         self.msg = warn(format!("Docker's disk usage: {e}"));
@@ -1280,8 +1287,13 @@ fn draw_confirm(f: &mut Frame, x: &Confirm, button: usize) -> [Rect; 2] {
   let name = shorten_end(&x.name, usize::from(w).saturating_sub(taken));
   let block = frame()
     .title(left(vec![heading(format!("{} {name}?", x.ask))]))
-    .title(right(vec![text(x.size.clone())]))
     .padding(Padding::new(2, 2, 1, 1));
+  // a size not read yet leaves no gap in the border
+  let block = match x.size.is_empty() {
+    true => block,
+    false => block.title(right(vec![text(x.size.clone())])),
+  };
+
   let rows = lines.len() as u16;
   let area = centered(f.area(), w, (rows + 6).min(f.area().height));
   let inner = block.inner(area);
@@ -2227,11 +2239,17 @@ pub mod tests {
     assert_eq!(measured(&f), 3);
     press(&mut a, &[KeyCode::Char('3')]);
     settle(&mut a, t, |a| measured(&f) == 4 && !a.reads());
-    press(&mut a, &[KeyCode::Char('1')]);
+    press(&mut a, &[KeyCode::Char('1'), KeyCode::Char('i')]);
     change(&mut a, 7);
     assert_eq!(measured(&f), 4);
-    press(&mut a, &[KeyCode::Char('i')]);
+
+    // a container's delete says what it wrote, once that is read
+    a.df = None;
+    press(&mut a, &[KeyCode::Char('G'), KeyCode::Char('d')]);
+    assert!(row(&screen(&mut a, 100), "╭─ Remove sick? ─").contains("────╮"));
     settle(&mut a, t, |a| measured(&f) == 5 && !a.reads());
+    assert!(row(&screen(&mut a, 100), "╭─ Remove sick? ─").contains("── 4K ─╮"));
+    assert_eq!((a.button, press(&mut a, &[KeyCode::Char('n')])), (0, Action::None));
   }
 
   #[test]
