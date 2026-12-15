@@ -348,7 +348,7 @@ pub struct App {
   /// A read of the lists is on its way; another follows it when something changed meanwhile.
   reading: bool,
   stale: bool,
-  /// The last read of the lists failed: a key asks again.
+  /// The last read of the lists or of the disk usage failed: a key reads again.
   failed: bool,
   /// The disk usage is read apart, and only for what shows it: dockerd walks every volume and
   /// layer for it, seconds on a big store. `unmeasured`: the lists changed since.
@@ -609,7 +609,7 @@ impl App {
       }
       Msg::Df(Ok(x)) => (self.df, self.measuring) = (Some(x), false),
       Msg::Df(Err(e)) => {
-        self.measuring = false;
+        (self.measuring, self.failed) = (false, true);
         self.msg = warn(format!("Docker's disk usage: {e}"));
       }
       Msg::Stats(samples) => {
@@ -2203,17 +2203,26 @@ pub mod tests {
     change(&mut a, 4);
     settle(&mut a, t, |a| measured(&f) == 2 && !a.reads());
 
+    // it failed: said in red, not asked in a loop; a key reads again
+    a.take(Msg::Df(Err(io::Error::other("layer store is busy"))), t);
+    assert!(screen(&mut a, 100)[23].starts_with("── Docker's disk usage: layer store is busy ──"));
+    a.tick(t);
+    assert_eq!((measured(&f), a.reads()), (2, false));
+    press(&mut a, &[KeyCode::Down]);
+    settle(&mut a, t, |a| measured(&f) == 3 && !a.reads());
+    assert!(!a.failed);
+
     // so do Volumes and the details of a container, not Images
     press(&mut a, &[KeyCode::Char('2')]);
-    change(&mut a, 5);
-    assert_eq!(measured(&f), 2);
-    press(&mut a, &[KeyCode::Char('3')]);
-    settle(&mut a, t, |a| measured(&f) == 3 && !a.reads());
-    press(&mut a, &[KeyCode::Char('1')]);
     change(&mut a, 6);
     assert_eq!(measured(&f), 3);
-    press(&mut a, &[KeyCode::Char('i')]);
+    press(&mut a, &[KeyCode::Char('3')]);
     settle(&mut a, t, |a| measured(&f) == 4 && !a.reads());
+    press(&mut a, &[KeyCode::Char('1')]);
+    change(&mut a, 7);
+    assert_eq!(measured(&f), 4);
+    press(&mut a, &[KeyCode::Char('i')]);
+    settle(&mut a, t, |a| measured(&f) == 5 && !a.reads());
   }
 
   #[test]
