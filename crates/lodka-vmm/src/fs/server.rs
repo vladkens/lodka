@@ -126,6 +126,8 @@ pub struct Server {
   /// The ioctls answered, on one file.
   ioctls: Option<Ioctls>,
   misses: Mutex<Misses>,
+  /// Whether each volume, by number, is a disk of the Mac's, as told at a written file's close.
+  locals: Mutex<HashMap<i32, bool>>,
   tell: OnceLock<Tell>,
 }
 
@@ -369,6 +371,8 @@ impl AsRawFd for Fd {
 
 struct Handle {
   fd: OwnedFd,
+  /// Its volume's number.
+  dev: i32,
   /// The node it is open for, whose class counts as it is now: stricter as the guest finds the
   /// file by a read-only name too.
   node: u64,
@@ -502,6 +506,7 @@ impl Server {
       moves: AtomicU64::new(0),
       ioctls: None,
       misses: Mutex::default(),
+      locals: Mutex::default(),
       tell: OnceLock::new(),
     })
   }
@@ -1044,9 +1049,10 @@ impl Server {
       abi::RELEASE | abi::RELEASEDIR => {
         let x: abi::ReleaseIn = arg(r.args, 0)?;
         let h = self.handles.lock().unwrap().remove(&x.fh);
-        match x.flags & 3 {
-          0 => drop(h), // O_RDONLY
-          _ => close_later(h),
+        // Not O_RDONLY.
+        match h {
+          Some(h) if x.flags & 3 != 0 && self.local(&h) => close_later(h),
+          h => drop(h),
         }
 
         Ok(Out::Bytes(Vec::new()))
@@ -1806,6 +1812,18 @@ impl Server {
     Ok(by_path.then_some((path, moved)))
   }
 
+  /// Whether the volume of `h` is a disk of the Mac's: one over the network (SMB, NFS) renames a
+  /// file removed while open to a hidden name beside it, which keeps its folder from going.
+  fn local(&self, h: &Handle) -> bool {
+    if let Some(&x) = self.locals.lock().unwrap().get(&h.dev) {
+      return x;
+    }
+
+    let x = mac::local(h.fd.as_raw_fd());
+    self.locals.lock().unwrap().insert(h.dev, x);
+    x
+  }
+
   /// Whether the volume of `st`, found at `path`, finds no path by inode: asked at each lookup of
   /// a volume's root, as another may have been mounted with its number since. What tells nothing
   /// keeps the last answer.
@@ -2045,7 +2063,8 @@ impl Server {
     }
 
     let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-    handles.insert(fh, Arc::new(Handle { fd, node, place: Mutex::new((class, u64::MAX)) }));
+    let place = Mutex::new((class, u64::MAX));
+    handles.insert(fh, Arc::new(Handle { fd, dev: st.dev, node, place }));
     drop(handles);
 
     // A save over the file on the Mac gave the node the new one meanwhile (`replaced`): the guest
@@ -2734,9 +2753,8 @@ impl Server {
 /// Closes a file the guest wrote on a thread of its own, its RELEASE answered at once: the guest's
 /// close() waits, and macOS takes 12 µs to close a file just written, 1 µs to hand it over (M2).
 /// One only read closes in place: handed over, its open and close took 3 µs more.
-fn close_later(h: Option<Arc<Handle>>) {
+fn close_later(h: Arc<Handle>) {
   static CLOSER: OnceLock<Option<SyncSender<Arc<Handle>>>> = OnceLock::new();
-  let Some(h) = h else { return };
   let tx = CLOSER.get_or_init(|| {
     let (tx, rx) = mpsc::sync_channel::<Arc<Handle>>(CLOSING);
     let t =
@@ -4379,6 +4397,15 @@ mod tests {
     let c = abi::CreateIn { flags: 2, mode: 0o100600, ..Default::default() };
     assert_eq!(t.call(abi::CREATE, abi::ROOT_ID, &cat(&[abi::bytes(&c), &z("f")]), 256).0, 0);
     assert_eq!(std::fs::metadata(t.dir.join("f")).unwrap().mode() & 0o7777, 0o666);
+  }
+
+  /// The tests' folder is on the Mac's disk, where a written file is closed off the vCPU.
+  #[test]
+  fn local_volumes() {
+    let t = T::new("local");
+    let f = std::fs::File::create(t.dir.join("f")).unwrap();
+    assert!(mac::local(f.as_raw_fd()));
+    assert!(!mac::local(-1));
   }
 
   /// A file the guest made has no capability, known with no call to the Mac, until the guest
