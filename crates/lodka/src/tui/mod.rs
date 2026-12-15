@@ -28,8 +28,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use docker::{Container, Df, Docker, Image, Prune, Sample, Volume};
 use logs::Logs;
 use ratatui::crossterm::event::{
-  self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-  KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+  self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+  Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -1277,7 +1277,7 @@ pub fn run() -> io::Result<()> {
   let vm = Vm::read();
   let mut app = App::new(Docker::new(dirs::docker_sock()), vm, vm::Info::read(vm), now);
   ratatui::run(|term| {
-    let _mouse = Mouse::capture()?;
+    let _input = Input::capture()?;
     let mut read = now;
     loop {
       let now = Instant::now();
@@ -1335,11 +1335,11 @@ pub fn run() -> io::Result<()> {
 
 /// Runs `f` on the terminal as it was before the UI, which steps aside and comes back after.
 fn aside<T>(term: &mut DefaultTerminal, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-  execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen)?;
+  execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture, LeaveAlternateScreen)?;
   disable_raw_mode()?;
   let res = f();
   enable_raw_mode()?;
-  execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+  execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
   // a resize to the same size repaints all, and unlike clear() asks the terminal nothing
   let area = term.size()?.into();
   term.resize(area)?;
@@ -1418,19 +1418,21 @@ fn copy(text: &str) {
   }
 }
 
-/// Clicks and the wheel go to lodka while it lives, instead of selecting text in the terminal.
-struct Mouse;
+/// Clicks and the wheel go to lodka while it lives, instead of selecting text in the terminal;
+/// pasted text comes as one event, which it drops, not as keys: a `d` and a line end in it
+/// would delete what is selected.
+struct Input;
 
-impl Mouse {
+impl Input {
   fn capture() -> io::Result<Self> {
-    execute!(io::stdout(), EnableMouseCapture)?;
+    execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
     Ok(Self)
   }
 }
 
-impl Drop for Mouse {
+impl Drop for Input {
   fn drop(&mut self) {
-    _ = execute!(io::stdout(), DisableMouseCapture);
+    _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
   }
 }
 
