@@ -49,7 +49,7 @@ their code in `$BENCH` (FastAPI under `uvicorn --reload`, vite, and `inotifywait
 time, through `--edits` edits of each kind made on the Mac (scripts/livereload.py says which),
 from each edit to the first answer with the new code, then `--pauses` edits, each after the three
 sat `--idle` seconds. It takes about 40 minutes a VM, and skips the VMs it has measured through as
-many edits. `--docker` measures the Docker that already runs under a context instead, any VM's,
+many edits and pauses as long. `--docker` measures the Docker that already runs under a context instead, any VM's,
 neither started nor stopped, and keeps it as `docker:CONTEXT`.
 
 Times inside the container come from a small node timer. What the bench makes in a VM (its
@@ -699,7 +699,7 @@ def live(edits: int, wait: float, pauses: int) -> dict:
     livereload.images(BENCH / "reload.tar")
     info = sh("docker", "info", "--format", "{{.ServerVersion}}|{{.KernelVersion}}")
     docker, kernel = info.split("|")
-    r = {"date": now(), "docker": docker, "kernel": kernel, "servers": {}}
+    r = {"date": now(), "docker": docker, "kernel": kernel, "idle_s": wait, "servers": {}}
     for name in SERVERS:
         r["servers"][name] = livereload.follow(RELOAD, name, livereload.KINDS, edits, say)
 
@@ -1084,9 +1084,9 @@ def mac(args):
     print(line(found))
 
 
-def measured(saved: dict | None, version: str, edits: int, pauses: int) -> bool:
-    """Whether a VM's saved live reload is of this version and of as many edits as asked."""
-    if not saved or saved["version"] != version:
+def measured(saved: dict | None, version: str, edits: int, pauses: int, wait: float) -> bool:
+    """Whether a VM's saved live reload is of this version and made as this one is asked for."""
+    if not saved or saved["version"] != version or saved["idle_s"] != wait:
         return False
 
     runs = saved["servers"].values()
@@ -1096,16 +1096,13 @@ def measured(saved: dict | None, version: str, edits: int, pauses: int) -> bool:
 def reload(args):
     need_setup()
     res = load("reload")
+    asked = (args.edits, args.pauses, args.idle)
     for name in [args.docker] if args.docker else chosen(args.vms):
         vm = None if args.docker else Vm(name)
         # A context is kept apart from the VM of its name, and measured each time it is asked for.
         key = name if vm else f"docker:{name}"
         version = vm.version() if vm else ""
-        if (
-            vm
-            and not args.clean
-            and measured(res["vms"].get(key), version, args.edits, args.pauses)
-        ):
+        if vm and not args.clean and measured(res["vms"].get(key), version, *asked):
             continue
 
         print(f"reload {name}", flush=True)

@@ -10,6 +10,7 @@
       "date": "2026-12-15T15:02:36+00:00",
       "docker": "29.9.3",
       "kernel": "6.18.65",
+      "idle_s": 60.0,
       "servers": {
         "uvicorn": {
           "write": [
