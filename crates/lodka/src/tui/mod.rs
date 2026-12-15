@@ -1303,8 +1303,8 @@ pub fn run() -> io::Result<()> {
         Action::Shell(id, name) => {
           let sock = dirs::docker_sock();
           app.msg = match aside(term, || shell(&sock, &id)) {
-            Ok(Some(126 | 127)) => warn(format!("No shell in {name}")),
-            Ok(_) => Span::default(),
+            Ok(false) => warn(format!("No shell in {name}")),
+            Ok(true) => Span::default(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
               warn("A shell needs the Docker CLI: brew install docker")
             }
@@ -1336,11 +1336,14 @@ fn aside<T>(term: &mut DefaultTerminal, f: impl FnOnce() -> io::Result<T>) -> io
   res
 }
 
-/// A shell in container `id` through the Docker CLI, on the terminal; its exit code.
-fn shell(sock: &Path, id: &str) -> io::Result<Option<i32>> {
+/// A shell in container `id` through the Docker CLI, on the terminal; false when it has none.
+fn shell(sock: &Path, id: &str) -> io::Result<bool> {
   let mut docker = Command::new("docker");
   docker.arg("-H").arg(format!("unix://{}", sock.display()));
-  Ok(docker.args(["exec", "-it", id, "sh", "-c", SHELL]).status()?.code())
+  let start = Instant::now();
+  let code = docker.args(["exec", "-it", id, "sh", "-c", SHELL]).status()?.code();
+  // 126 and 127 at once: nothing to run. Later they are the code of the shell's last command
+  Ok(!(matches!(code, Some(126 | 127)) && start.elapsed() < Duration::from_secs(2)))
 }
 
 /// `lodka start` on the terminal, where it prints its lines; why it failed, if it did: the last
