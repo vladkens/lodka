@@ -1,9 +1,9 @@
 # Benchmarks
 
 How fast each Docker VM does a developer's everyday work on a Mac: commands in the Mac's folders
-from a container, containers and builds, the start and the stop, and what it costs idle. Every VM
-gets the same CPUs and memory, no containers of its own, and runs alone on one Mac, with the
-same image.
+from a container, live reload of the Mac's edits, containers and builds, the start and the stop,
+and what it costs idle. Every VM gets the same CPUs and memory, no containers of its own, and runs
+alone on one Mac, with the same image.
 
 ## The Mac's folders in a container
 
@@ -69,6 +69,18 @@ replays the disk's journal, and part of the stop's work moves into the start.
   sees its new size: by inotify (`fs.watch`), and by `stat` in a busy loop. Colima delivers no
   inotify events for changes made on the Mac (its `--mount-inotify` is off by default); its `stat`
   sees them after about 1 s.
+- Live reload: three dev servers, one at a time, each in a container with its project in the
+  Mac's folder and its port on the Mac's localhost: FastAPI under `uvicorn --reload` (watchfiles),
+  vite, and `inotifywait` feeding a small node server that reads the files only when an event
+  comes. The project holds FastAPI's own repository (3 300 files), which the API imports. Each
+  kind of edit is made on the Mac 200 times, the next 0.1 s after the one before is served: a file
+  written in place at the same size, saved by a temp file renamed over it, truncated and
+  rewritten, a file made and then removed, a file nine folders down, five saves in a row, and
+  `git checkout` between two tags 216 files apart; then one save after the three servers sat
+  5 min with no edit and no request. The time runs from the edit's last call returning on the Mac
+  to the first answer with the new code, as median / worst; an edit not served in 10 s (30 s for a
+  checkout) is missed. Most of uvicorn's time is its own: it waits for 50 ms without events, then
+  starts Python again, which imports FastAPI from source.
 - `docker run`: `docker run --rm` of the bench image running `true`, 10 runs, timed on the Mac.
 - 1 GiB written: `dd if=/dev/zero bs=1M count=1024 conv=fsync` on the container's disk, 3 runs.
 - `docker build`: `--no-cache` of a small TypeScript app, `npm ci` with the npm cache from the
@@ -100,5 +112,5 @@ macOS 27.0.1, on 2026-11-30, with the docker 29.8.0 client. The Mac itself ran n
 
 Rerun it with `scripts/bench.py setup` once, in lodka or, with `--vm`, in another VM that reaches
 the internet (here OrbStack: TLS from lodka's VM failed on this Mac). Then stop every VM and run
-`scripts/bench.py run` and `scripts/bench.py idle`; `scripts/bench.py table` prints these tables.
-The raw numbers are in [results/](../results).
+`scripts/bench.py run`, `scripts/bench.py idle` and `scripts/bench.py reload`;
+`scripts/bench.py table` prints these tables. The raw numbers are in [results/](../results).

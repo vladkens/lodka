@@ -8,6 +8,7 @@
     scripts/bench.py setup [--vm lodka]
     scripts/bench.py run [--vms lodka,orbstack,colima,desktop|all] [--rounds 3] [--pause] [--clean]
     scripts/bench.py idle [--vms lodka,orbstack,colima,desktop|all] [--runs 3] [--pause] [--clean]
+    scripts/bench.py reload [--vms lodka,orbstack,colima,desktop|all | --docker CONTEXT] [--clean]
     scripts/bench.py mac
     scripts/bench.py clean [--vms lodka,orbstack,colima,desktop|all]
     scripts/bench.py table [results/bench-<machine>.json]
@@ -20,7 +21,8 @@ Colima's profile is `$COLIMA_PROFILE`, `default` if unset.
 `setup` makes the data in `$BENCH` (`~/lodka-bench.noindex` by default, a name Spotlight skips):
 kubernetes at a fixed commit, an npm project of about 490 packages with its npm cache, a small app
 for `docker build`, and the bench image (node 22 on Alpine with git), built in `--vm` and saved as
-a tarball that the other VMs load. That VM needs the internet.
+a tarball that the other VMs load; and for `reload`, FastAPI's repository at two tags and the
+images of its dev servers, a tarball too. That VM needs the internet.
 
 `run` measures round by round, the VMs taking turns, until each has `--rounds` rounds, and keeps
 each round in `results/bench-<machine>.json` as it comes; run it again to continue. A round starts
@@ -41,6 +43,13 @@ Virtualization.framework ones) every 5 s from 10 s after Docker answers to 5 min
 (`phys_footprint`) at both ends, and the CPU time and disk writes in between. `mac` measures the
 folders on the Mac itself, for scale. `clean` takes the bench's images out of each VM. `table`
 prints the results as Markdown.
+
+`reload` times live reload, into `results/reload-<machine>.json`: dev servers in containers with
+their code in `$BENCH` (FastAPI under `uvicorn --reload`, vite, and `inotifywait`), one at a
+time, through `--edits` edits of each kind made on the Mac (scripts/livereload.py says which),
+from each edit to the first answer with the new code, then one edit after the three sat `--idle`
+seconds. It takes about 25 minutes a VM, and skips the VMs it has measured. `--docker` measures
+the Docker that already runs under a context instead, any VM's, neither started nor stopped.
 
 Times inside the container come from a small node timer. What the bench makes in a VM (its
 container, the app's image, build cache) goes when its work there ends, or at the VM's next start
@@ -68,6 +77,8 @@ from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
 from statistics import median
+
+import livereload
 
 SELF = Path(__file__).resolve()
 REPO = SELF.parents[1]
@@ -156,6 +167,12 @@ IDLE = {
     "writes": ("Disk writes", "MB", 1),
 }
 NAMES = {"lodka": "lodka", "orbstack": "OrbStack", "colima": "Colima", "desktop": "Docker Desktop"}
+RELOAD = BENCH / "reload"  # the project `reload`'s dev servers serve
+SERVERS = {
+    "uvicorn": "FastAPI under `uvicorn --reload`",
+    "vite": "vite",
+    "inotifywait": "`inotifywait`",
+}
 
 FILES = {
     "npm/package.json": """\
@@ -423,6 +440,9 @@ def tidy(vm: Vm):
         return
 
     quiet("docker", "rm", "-f", BOX)
+    for x in livereload.SERVERS.values():
+        livereload.stop(x)
+
     quiet("docker", "rmi", APP)
     uncache(stamp(since.read_text()))
     since.unlink()
@@ -671,6 +691,28 @@ def idle_of(vm: Vm) -> dict:
     return r
 
 
+def live(edits: int, wait: float) -> dict:
+    """Live reload in the Docker at hand: each dev server through the edits, by kind the ms of
+    each, None for a missed one; then an edit after all three sat idle."""
+    livereload.prepare(RELOAD)
+    livereload.images(BENCH / "reload.tar")
+    info = sh("docker", "info", "--format", "{{.ServerVersion}}|{{.KernelVersion}}")
+    docker, kernel = info.split("|")
+    r = {"date": now(), "docker": docker, "kernel": kernel, "servers": {}}
+    for name in SERVERS:
+        r["servers"][name] = livereload.follow(RELOAD, name, livereload.KINDS, edits, say)
+
+    for name, ms in livereload.idle(RELOAD, list(SERVERS), wait).items():
+        r["servers"][name]["idle"] = [ms]
+        say(f"{name} idle: {livereload.stats([ms])}")
+
+    return r
+
+
+def say(text: str):
+    print(f"  {text}", flush=True)
+
+
 # MARK: Results
 
 
@@ -683,17 +725,18 @@ def machine() -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
 
 
-def results_file() -> Path:
-    return REPO / "results" / f"bench-{machine()}.json"
+def results_file(kind: str = "bench") -> Path:
+    return REPO / "results" / f"{kind}-{machine()}.json"
 
 
-def load() -> dict:
-    """This Mac's results so far; they start over when the Mac changed."""
+def load(kind: str = "bench") -> dict:
+    """This Mac's results so far, `run`'s and `idle`'s or `reload`'s; they start over when the Mac
+    changed."""
     mac = {"machine": machine(), "chip": sh("sysctl", "-n", "machdep.cpu.brand_string")}
     mac |= {"memory_gb": int(sh("sysctl", "-n", "hw.memsize")) >> 30}
     mac |= {"macos": platform.mac_ver()[0]}
     mac |= {"docker": re.search(r"version ([^,]+)", sh("docker", "--version"))[1]}
-    out = results_file()
+    out = results_file(kind)
     saved = json.loads(out.read_text()) if out.exists() else {}
     changed = [f"{k} {saved[k]} → {v}" for k, v in mac.items() if saved and saved.get(k) != v]
     if changed:
@@ -703,8 +746,8 @@ def load() -> dict:
     return mac | {"vms": saved.get("vms", {}), "mac": saved.get("mac", {})}
 
 
-def save(res: dict):
-    out = results_file()
+def save(res: dict, kind: str = "bench"):
+    out = results_file(kind)
     out.parent.mkdir(exist_ok=True)
     out.write_text(json.dumps(res, indent=2) + "\n")
 
@@ -814,6 +857,50 @@ def table(res: dict):
     print("\n".join(grid(rows, IDLE, "less", "more")))
 
 
+def reload_table(res: dict):
+    """Live reload as Markdown: a table for each dev server, a row for each kind of edit with the
+    median and the worst of its edits, a column for each VM, then lodka against the best other."""
+    vms = list(res["vms"])
+    others = [x for x in vms if x != "lodka"] if "lodka" in vms else []
+    print(f"{res['chip']}, {res['memory_gb']} GB, macOS {res['macos']}, docker {res['docker']}\n")
+    print("| | Version | Docker | Kernel | Date |")
+    print("|---|---|---|---|---|")
+    for name in vms:
+        x = res["vms"][name]
+        cells = [x["version"] or "–", x["docker"], x["kernel"], x["date"][:10]]
+        print(f"| {NAMES.get(name, name)} | " + " | ".join(cells) + " |")
+
+    for server, title in SERVERS.items():
+        runs = {x: res["vms"][x]["servers"][server] for x in vms}
+        rows = []
+        for kind, text in livereload.TITLES.items():
+            got = {x: [y for y in runs[x][kind] if y is not None] for x in vms}
+            mid = {x: median(got[x]) if got[x] else None for x in vms}
+            best = min((x for x in mid.values() if x is not None), default=None)
+            cells = []
+            for x in vms:
+                worst = f" / {max(got[x]):.0f}ms" if len(got[x]) > 1 else ""
+                cells.append(cell(mid[x], "ms", 0, len(vms) > 1 and mid[x] == best) + worst)
+
+            fastest = min((mid[x] for x in others if mid[x] is not None), default=None)
+            rows.append([text, *cells, versus(mid.get("lodka"), fastest, "faster", "slower")])
+
+        lost = {x: sum(y is None for k in livereload.TITLES for y in runs[x][k]) for x in vms}
+        cells = [f"{lost[x]} of {sum(len(runs[x][k]) for k in livereload.TITLES)}" for x in vms]
+        fewest = min((lost[x] for x in others), default=None)
+        rows.append(["Reloads missed", *cells, versus(lost.get("lodka"), fewest, "fewer", "more")])
+        if any(runs[x]["stale"] for x in vms):
+            cells = [", ".join(runs[x]["stale"]) or "–" for x in vms]
+            rows.append(["The last save never served after", *cells, ""])
+
+        head = [NAMES.get(x, x) for x in vms] + ["lodka against the best other"] * bool(others)
+        print(f"\n### Live reload: {title}\n")
+        print("| | " + " | ".join(head) + " |")
+        print("|---|" + "---:|" * len(vms) + "---|" * bool(others))
+        for x in rows:
+            print("| " + " | ".join(x if others else x[:-1]) + " |")
+
+
 def line(r: dict) -> str:
     """A round or an idle run in one line: each measure's median."""
     out = []
@@ -864,7 +951,7 @@ def k8s_ready() -> bool:
 
 
 def need_setup():
-    data = [NPM / "package-lock.json", BENCH / "image.tar"]
+    data = [NPM / "package-lock.json", BENCH / "image.tar", BENCH / "reload.tar", RELOAD / "repo"]
     if not k8s_ready() or not all(x.exists() for x in data):
         sys.exit(f"no bench data in {BENCH}: run setup first")
 
@@ -881,38 +968,42 @@ def setup(args):
         sh("git", "-C", str(K8S), "fetch", "-q", "--depth", "1", url, K8S_COMMIT)
         sh("git", "-C", str(K8S), "checkout", "-q", "FETCH_HEAD")
 
-    if (BENCH / "image.tar").exists() and (NPM / "package-lock.json").exists():
+    livereload.prepare(RELOAD)
+    made = (BENCH / "image.tar").exists() and (NPM / "package-lock.json").exists()
+    if made and (BENCH / "reload.tar").exists():
         return
 
     vm = Vm(chosen(args.vm)[0])
     vm.start()
     with inside(vm):
         try:
-            sh("docker", "pull", "-q", NODE, timeout=300)
-            if not (NPM / "package-lock.json").exists():
-                opts = ["--rm", "--name", BOX, "-v", f"{BENCH}:{BENCH}", "-w", str(NPM)]
-                cache = f"{BENCH}/npm-cache"
-                install = ["npm", "install", "--no-audit", "--no-fund", "--cache", cache]
-                sh("docker", "run", *opts, NODE, *install, timeout=600)
-                shutil.rmtree(NPM / "node_modules")
+            if not made:
+                sh("docker", "pull", "-q", NODE, timeout=300)
+                if not (NPM / "package-lock.json").exists():
+                    opts = ["--rm", "--name", BOX, "-v", f"{BENCH}:{BENCH}", "-w", str(NPM)]
+                    cache = f"{BENCH}/npm-cache"
+                    install = ["npm", "install", "--no-audit", "--no-fund", "--cache", cache]
+                    sh("docker", "run", *opts, NODE, *install, timeout=600)
+                    shutil.rmtree(NPM / "node_modules")
 
-            dockerfile = f"FROM {NODE}\nRUN apk add --no-cache git\n"
-            sh("docker", "build", "-t", IMAGE, "-", input=dockerfile, timeout=300)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+                dockerfile = f"FROM {NODE}\nRUN apk add --no-cache git\n"
+                sh("docker", "build", "-t", IMAGE, "-", input=dockerfile, timeout=300)
+                part = BENCH / "image.tar.part"  # a stopped save leaves no image.tar
+                sh("docker", "save", "-o", str(part), IMAGE)
+                part.replace(BENCH / "image.tar")
+
+            livereload.images(BENCH / "reload.tar")
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, RuntimeError) as e:
             if isinstance(e, subprocess.TimeoutExpired):
                 why = f"no answer in {e.timeout:.0f} s"
             else:
-                why = e.stderr.strip()[-300:]
+                why = getattr(e, "stderr", str(e)).strip()[-300:]
 
             others = ", ".join(x for x in VMS if x != vm.name)
             raise RuntimeError(
-                f"{vm.name} could not fetch the node image or the npm packages: {why}\n"
+                f"{vm.name} could not fetch the images or the npm packages: {why}\n"
                 f"setup needs a VM with the internet: run it with --vm {others}"
             ) from None
-
-        part = BENCH / "image.tar.part"  # a stopped save leaves no image.tar
-        sh("docker", "save", "-o", str(part), IMAGE)
-        part.replace(BENCH / "image.tar")
 
     vm.stop()
 
@@ -992,12 +1083,47 @@ def mac(args):
     print(line(found))
 
 
-def show(args):
-    out = Path(args.file) if args.file else results_file()
-    if not out.exists():
-        sys.exit(f"no {out}: run `run` and `idle` first, or name a results file")
+def reload(args):
+    need_setup()
+    res = load("reload")
+    for name in [args.docker] if args.docker else chosen(args.vms):
+        vm = None if args.docker else Vm(name)
+        version = vm.version() if vm else ""
+        saved = res["vms"].get(name)
+        if saved and saved["version"] == version and not args.clean:
+            continue
 
-    table(json.loads(out.read_text()))
+        print(f"reload {name}", flush=True)
+        if vm:
+            vm.start()
+            with inside(vm):
+                found = live(args.edits, args.idle)
+
+            vm.stop()
+        else:
+            os.environ.pop("DOCKER_HOST", None)
+            os.environ["DOCKER_CONTEXT"] = name
+            found = live(args.edits, args.idle)
+
+        res["vms"][name] = {"version": version} | found
+        save(res, "reload")
+
+    reload_table(res)
+    print(results_file("reload"))
+
+
+def show(args):
+    """A results file's tables, and those of `reload`'s file beside it."""
+    out = Path(args.file) if args.file else results_file()
+    found = [out, out.with_name(out.name.replace("bench-", "reload-", 1))]
+    found = [x for x in dict.fromkeys(found) if x.exists()]
+    if not found:
+        sys.exit(f"no {out}: run `run`, `idle` or `reload` first, or name a results file")
+
+    for x in found:
+        res = json.loads(x.read_text())
+        reload_table(res) if x.name.startswith("reload-") else table(res)
+        print()
 
 
 def clean(args):
@@ -1007,7 +1133,7 @@ def clean(args):
         vm.start()
         with inside(vm):
             quiet("docker", "rm", "-f", BOX)
-            quiet("docker", "rmi", APP, IMAGE, NODE)
+            quiet("docker", "rmi", APP, IMAGE, NODE, *livereload.IMAGES)
 
         vm.stop()
 
@@ -1035,6 +1161,14 @@ def main():
     x.add_argument("--pause", action="store_true", help="pause the VM's own containers")
     x.add_argument("--clean", action="store_true", help="start these VMs' idle runs over")
     x.set_defaults(fn=idle)
+
+    x = sub.add_parser("reload")
+    x.add_argument("--vms", default="all", help=f"{every}, or all")
+    x.add_argument("--docker", help="a Docker context that runs already, measured as it is")
+    x.add_argument("--edits", type=int, default=200, help="of each kind, for each dev server")
+    x.add_argument("--idle", type=float, default=300, help="seconds idle before the last edit")
+    x.add_argument("--clean", action="store_true", help="measure these VMs again")
+    x.set_defaults(fn=reload)
 
     x = sub.add_parser("mac")
     x.set_defaults(fn=mac)

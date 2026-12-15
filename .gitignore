@@ -3,3 +3,4 @@ target/
 .worktrees/
 .DS_Store
 guest/out/
+__pycache__/
