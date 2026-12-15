@@ -8,9 +8,10 @@
     scripts/compat.py run [--cases P1,F*] [--keep] [--json FILE]
     scripts/compat.py list [--cases …]
 
-The cases come from the issue trackers of Colima, Lima, OrbStack, Docker for Mac, Podman and
-Rancher Desktop: ports, the network, DNS, the engine's settings, folders, Docker's socket, time,
-the disk, memory, the VM's life, builds and the guest's kernel. Each prints a verdict:
+The cases come from the issue trackers of Colima, Lima, OrbStack, Docker for Mac, Kiri, Podman and
+Rancher Desktop: ports, the network, DNS, the engine's settings, folders, live reload of the Mac's
+edits, Docker's socket, time, the disk, memory, the VM's life, builds and the guest's kernel. Each
+prints a verdict:
 
 - pass: works as on Linux or Docker Desktop;
 - fail: a bug of lodka's;
@@ -56,6 +57,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from statistics import median
 
+import livereload
+
 HOME = Path.home()
 # Absolute: lodka ignores a relative XDG folder and would take the Mac's own.
 ROOT = Path(os.environ.get("COMPAT", "/private/tmp/lodka-compat")).absolute()
@@ -93,6 +96,7 @@ RUNS += [["-f", "limactl hostagent"], ["-f", "qemu-system"]]
 CA_DIR = "/usr/local/share/ca-certificates"
 AGENT_KEY = "lodka-compat"  # the throwaway key's comment
 VERDICTS = ["pass", "fail", "missing", "design", "error", "skip", "manual"]
+SAVES = 200  # of each kind, for a dev server that follows the Mac's edits
 
 
 # MARK: Commands on the Mac
@@ -1243,6 +1247,70 @@ def f18(t: Lab):
     return got == ["0022", "644", "755", "644", "755"] and mac == ["644", "755"], detail
 
 
+def reloads(names: list[str], kinds: list[str]):
+    """Dev servers in containers, their code in a Mac folder, through SAVES edits of each kind made
+    on the Mac (scripts/livereload.py): whether each served every edit, and each kind's last one
+    still a second later."""
+    root, ok, detail = WORK / "reload", True, []
+    try:
+        livereload.prepare(root)
+        livereload.images()
+        for name in names:
+            found = livereload.follow(root, name, kinds, SAVES, say=lambda _: None)
+            stale = found.pop("stale")
+            lost = {k: v.count(None) for k, v in found.items() if None in v}
+            got = [x for v in found.values() for x in v if x is not None]
+            text = f"{name}: {sum(lost.values())} of {sum(map(len, found.values()))} saves missed"
+            text += f" ({', '.join(f'{k} {v}' for k, v in lost.items())})" if lost else ""
+            text += f", median {median(got):.0f} ms, worst {max(got):.0f} ms" if got else ""
+            text += f", the last save not served after {', '.join(stale)}" if stale else ""
+            detail.append(text)
+            ok = ok and not lost and not stale
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        raise Broken(trim(e)) from None
+
+    return ok, "; ".join(detail)
+
+
+SAVED = [x for x in livereload.KINDS if x != "checkout"]
+
+
+@case("F19", "FastAPI under uvicorn --reload follows saves made on the Mac", "guard")
+def f19(t: Lab):
+    """200 saves of each kind: in place, by rename, truncated, a file made and removed, nine
+    folders down, five in a row."""
+    return reloads(["uvicorn"], SAVED)
+
+
+@case("F20", "vite follows saves made on the Mac", "guard")
+def f20(t: Lab):
+    return reloads(["vite"], SAVED)
+
+
+@case("F21", "inotifywait hears saves made on the Mac", "guard")
+def f21(t: Lab):
+    return reloads(["inotifywait"], SAVED)
+
+
+@case("F22", "Dev servers follow git checkout on the Mac", "guard")
+def f22(t: Lab):
+    """200 checkouts between two tags of FastAPI, 216 files apart."""
+    return reloads(list(livereload.SERVERS), ["checkout"])
+
+
+@case("F23", "Dev servers follow a save after 3 minutes idle", "guard")
+def f23(t: Lab):
+    try:
+        livereload.prepare(WORK / "reload")
+        livereload.images()
+        found = livereload.idle(WORK / "reload", list(livereload.SERVERS), 180)
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        raise Broken(trim(e)) from None
+
+    detail = ", ".join(f"{k} {'missed' if v is None else f'{v:.0f} ms'}" for k, v in found.items())
+    return None not in found.values(), f"a save after 180 s with no save and no request: {detail}"
+
+
 # MARK: Socket and CLI
 
 
@@ -1563,6 +1631,32 @@ def l5(t: Lab):
         t.conf(CONF.format(volume=t.volumes["shared"]))
         t.restart()
         t.docker("volume", "rm", "lc-l5", timeout=30)
+
+
+@case("L6", "A dev server keeps the VM awake and reloads", "guard", "restart")
+def l6(t: Lab):
+    """sleep = 5s with uvicorn --reload running: the VM awake a minute later, a save served."""
+    t.conf(CONF.format(volume=t.volumes["shared"]).replace("sleep = off", "sleep = 5s"))
+    t.restart()
+    s = livereload.SERVERS["uvicorn"]
+    try:
+        livereload.prepare(WORK / "reload")
+        livereload.images()
+        livereload.start(WORK / "reload", s)
+        if not livereload.ready(WORK / "reload", s):
+            return False, "uvicorn follows no save"
+
+        slept = until(lambda: "asleep" in t.lodka("status").stdout, 60, 1)
+        ms = livereload.served(s, "truncate", livereload.save(WORK / "reload", s, "truncate"), 10)
+        detail = f"sleep = 5s, uvicorn --reload running: asleep in the next 60 s: {slept}; "
+        detail += f"a save after them {'missed' if ms is None else f'served in {ms:.0f} ms'}"
+        return not slept and ms is not None, detail
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        raise Broken(trim(e)) from None
+    finally:
+        livereload.stop(s)
+        t.conf(CONF.format(volume=t.volumes["shared"]))
+        t.restart()
 
 
 # MARK: Builds
