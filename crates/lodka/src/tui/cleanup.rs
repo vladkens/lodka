@@ -18,6 +18,8 @@ use super::{App, Confirm, Job, What};
 /// Cells of SIZE and FREES.
 const WIDTHS: [u16; 2] = [6, 6];
 const ALL: &str = "All of these";
+/// Said instead of a dialog whose numbers Docker has not given yet.
+pub const MEASURING: &str = "Docker is still measuring the disk";
 
 /// A row of the tab: a kind of what Docker keeps on the disk.
 pub struct Clean {
@@ -142,8 +144,8 @@ impl App {
 
   /// The dialog before a clean: what goes and how much it frees.
   pub fn ask_clean(&self) -> Result<Confirm, Span<'static>> {
-    if self.df.is_none() {
-      return Err(faint("Docker is still measuring the disk"));
+    if self.df.is_none() || !self.settled() {
+      return Err(faint(MEASURING));
     }
 
     let all = self.cleans();
@@ -272,7 +274,44 @@ mod tests {
     let rows = screen(&mut a, 100);
     assert!(rows[1].starts_with(" VM disk  3.2G") && rows.concat().contains("measuring the disk…"));
     press(&mut a, &[KeyCode::Char('d')]);
-    assert!(a.confirm.is_none() && a.msg == faint("Docker is still measuring the disk"));
+    assert!(a.confirm.is_none() && a.msg == faint(MEASURING));
+  }
+
+  #[test]
+  fn a_clean_is_asked_of_what_docker_has_now() {
+    use super::super::Msg;
+    use super::super::docker::tests::lists;
+
+    let now = std::time::Instant::now();
+    let stopped = |a: &App| a.containers.iter().filter(|x| !x.up()).count();
+    let said = |a: &App| a.confirm.as_ref().map(|x| x.what.clone()).unwrap_or_default();
+
+    // the UI let go of Docker a while ago: its lists may be old, `d` only has them read
+    let mut a = app();
+    a.link.linked = false;
+    press(&mut a, &[KeyCode::Char('4'), KeyCode::Down, KeyCode::Char('d')]);
+    assert!(a.confirm.is_none() && a.msg == faint(MEASURING));
+    a.link.linked = true;
+    press(&mut a, &[KeyCode::Char('d')]);
+    assert_eq!(said(&a), "3 containers: made, old, failed");
+
+    // a container stops while the dialog is open: yes waits for the disk usage read after it,
+    // and the dialog names it too
+    let n = stopped(&a);
+    a.containers.iter_mut().find(|x| x.name() == "notes").unwrap().state = "exited".into();
+    a.unmeasured = true;
+    assert_eq!((stopped(&a), press(&mut a, &[KeyCode::Char('y')])), (n + 1, Action::None));
+    assert!(a.confirm.is_some() && a.msg == faint(MEASURING));
+    a.unmeasured = false;
+    a.take(Msg::Df(Ok(lists().3)), now);
+    assert_eq!(said(&a), "4 containers: made, old, failed, notes");
+    assert!(matches!(press(&mut a, &[KeyCode::Char('y')]), Action::Job(_)));
+
+    // with nothing left to clean it closes
+    press(&mut a, &[KeyCode::Char('d')]);
+    a.containers.clear();
+    a.take(Msg::Df(Ok(lists().3)), now);
+    assert!(a.confirm.is_none() && a.msg == faint("Nothing to clean: no stopped containers"));
   }
 
   #[test]

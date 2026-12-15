@@ -250,6 +250,8 @@ enum Step {
 struct Link {
   /// The open connection, shut to let go.
   events: Option<UnixStream>,
+  /// Docker's events came on it: what is read from then on misses nothing after it.
+  linked: bool,
   /// The number of the last connection: an older one's messages are dropped.
   n: u64,
   /// The last key or click, or when the UI last connected.
@@ -381,8 +383,16 @@ impl App {
   fn new(docker: Docker, vm: Vm, info: vm::Info, now: Instant) -> Self {
     let (tx, rx) = mpsc::channel();
     // the start is the person at the UI: a sleeping VM wakes for it
-    let link =
-      Link { events: None, n: 0, used: now, left: None, lost: false, wanted: true, looked: false };
+    let link = Link {
+      events: None,
+      linked: false,
+      n: 0,
+      used: now,
+      left: None,
+      lost: false,
+      wanted: true,
+      looked: false,
+    };
     Self {
       docker,
       tx,
@@ -513,7 +523,7 @@ impl App {
     };
 
     self.link.n += 1;
-    (self.link.events, self.link.lost) = (Some(mine), false);
+    (self.link.events, self.link.linked, self.link.lost) = (Some(mine), false, false);
     let (n, tx) = (self.link.n, self.tx.clone());
     thread::spawn(move || {
       if let Ok(lines) = docker::events(s) {
@@ -534,7 +544,7 @@ impl App {
       let _ = s.shutdown(Shutdown::Both);
     }
 
-    self.link.left = Some(now);
+    (self.link.linked, self.link.left) = (false, Some(now));
   }
 
   /// Reads the lists on a thread, the disk usage after them; once more when asked meanwhile.
@@ -587,6 +597,29 @@ impl App {
     self.reading || self.measuring
   }
 
+  /// Whether the lists and the disk usage are Docker's as of its last event: none being read,
+  /// none due. A clean goes by what Docker has when asked, so its dialog is of then or waits.
+  pub fn settled(&self) -> bool {
+    self.link.linked && !self.reads() && !self.unmeasured && !self.failed
+  }
+
+  /// Whether the open dialog is a clean's.
+  fn cleaning(&self) -> bool {
+    matches!(&self.confirm, Some(x) if matches!(x.job.what, What::Clean(..)))
+  }
+
+  /// A clean's open dialog names what goes as the lists are now, or closes with nothing left.
+  fn renew(&mut self) {
+    if !self.cleaning() || !self.settled() {
+      return;
+    }
+
+    match self.ask_clean() {
+      Ok(x) => self.confirm = Some(x),
+      Err(why) => (self.confirm, self.msg) = (None, why),
+    }
+  }
+
   /// Reads the CPU time and memory of the running containers on a thread.
   fn sample(&mut self, now: Instant) {
     (self.sampling, self.sampled) = (true, now);
@@ -612,7 +645,10 @@ impl App {
 
   fn take(&mut self, msg: Msg, now: Instant) {
     match msg {
-      Msg::Linked(n) | Msg::Changed(n) if n == self.link.n => self.read(),
+      Msg::Linked(n) | Msg::Changed(n) if n == self.link.n => {
+        self.link.linked = self.link.events.is_some();
+        self.read();
+      }
       // Docker ended them: the UI's own letting go takes the connection first
       Msg::Gone(n) if n == self.link.n && self.link.events.is_some() => {
         self.let_go(now);
@@ -639,6 +675,7 @@ impl App {
         }
 
         (self.df, self.measuring) = (Some(x), false);
+        self.renew();
       }
       Msg::Df(Err(e)) => {
         (self.measuring, self.failed) = (false, true);
@@ -978,6 +1015,11 @@ impl App {
 
   /// What button `i` of the dialog does: yes or no.
   fn press(&mut self, i: usize) -> Action {
+    if i == 0 && self.cleaning() && !self.settled() {
+      self.msg = faint(cleanup::MEASURING);
+      return Action::None;
+    }
+
     match self.confirm.take() {
       Some(x) if i == 0 => Action::Job(x.job),
       _ => Action::None,
@@ -1551,7 +1593,7 @@ pub mod tests {
     let mut a = App::new(docker, Vm::Up, vm::Info::sample(), now);
     let (containers, images, volumes, df) = lists();
     (a.containers, a.images, a.volumes, a.df) = (containers, images, volumes, Some(df));
-    (a.at, a.loaded) = (NOW, true);
+    (a.at, a.loaded, a.link.linked) = (NOW, true, true);
     a
   }
 
