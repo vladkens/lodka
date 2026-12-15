@@ -138,7 +138,7 @@ The VM trusts the root CAs: dockerd's pulls and pushes, `docker build`'s `FROM` 
 
 ## 🗄️ NFS and SMB volumes
 
-Docker's `local` driver mounts NFS and SMB shares as volumes, as on Linux. dockerd mounts them itself, with no `mount.nfs`, so the server goes in `addr` and the NFS version in `nfsvers`: `4` means 4.0, and `4.1` or `4.2` asks for those.
+Docker's `local` driver mounts NFS and SMB shares as volumes, as on Linux. dockerd mounts them itself, with no `mount.nfs`, so the server goes in `addr` and the NFS version in `nfsvers`: none means 3, `4` means 4.0, and `4.1` or `4.2` ask for those.
 
 ```sh
 docker volume create --driver local --opt type=nfs --opt device=:/export \
@@ -148,7 +148,7 @@ docker volume create --driver local --opt type=cifs --opt device=//192.168.1.10/
 docker run --rm -v nfs-data:/data alpine ls /data
 ```
 
-NFS 3 needs `nolock` among the options: the VM runs no rpcbind, which NFS 3's locks need, so its locks stay in the VM.
+NFS 3 needs `nolock` among the options: the VM runs no rpcbind, which NFS 3's locks need, so its locks stay in the VM. The server sees the VM's connections come from ports above 1023, as the Mac's NAT gives them: a Linux export needs `insecure`, the Mac's own NFS server `nfs.server.mount.require_resv_port = 0` in `/etc/nfs.conf`.
 
 ## ⚖️ Compared to Docker Desktop, OrbStack and Colima
 
