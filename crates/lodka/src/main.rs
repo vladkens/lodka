@@ -38,7 +38,7 @@ fn main() -> ExitCode {
 
 fn run(cmd: Cmd) -> io::Result<()> {
   match cmd {
-    Cmd::Ui if io::stdout().is_terminal() => tui::run()?,
+    Cmd::Ui if io::stdout().is_terminal() && io::stdin().is_terminal() => tui::run()?,
     Cmd::Ui | Cmd::Help => ui::outln!("{}", args::help()),
     Cmd::Version => ui::outln!("lodka {}", env!("CARGO_PKG_VERSION")),
     Cmd::Start { cpus, memory, disk } => cli::start(cpus, memory, disk)?,
