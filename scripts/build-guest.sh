@@ -61,6 +61,8 @@ rootfs() {
   apk add -q --root $root --initdb --no-cache alpine-baselayout busybox musl ca-certificates \
     docker-engine openssh-server openssh-keygen e2fsprogs git iptables ip6tables tzdata
   rm -rf $root/var/cache/apk $root/etc/apk
+  # containerd behind guest/rootfs/usr/bin/containerd, which sets its umask
+  mkdir -p $root/usr/lib/lodka && mv $root/usr/bin/containerd $root/usr/lib/lodka/containerd
   cp -a /src/guest/rootfs/. $root/
   install -s -m 755 "/src/$GUEST_BIN" $root/sbin/lodka-guest
   # Mount points: the Mac's folders, Rosetta; /var is a tmpfs with the data disk at /var/lib
