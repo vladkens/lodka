@@ -3,7 +3,9 @@
 //! The guest kernel's FUSE requests are served from macOS files (`server`): FORGETs on queue 0,
 //! notifications of what changed on the Mac (`watch`) on queue 1, then the request queues, one
 //! per vCPU and each on a thread of its own, then the sync queues, one per vCPU too, each served
-//! on its vCPU's thread by a hypercall (lodka's kernel patches, guest/patches).
+//! on its vCPU's thread by a hypercall (lodka's kernel patches, guest/patches). A file the
+//! guest wrote on a disk of the Mac's is closed on a thread of its own, its RELEASE answered
+//! at once.
 //! https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html#x1-49600011
 
 mod abi;

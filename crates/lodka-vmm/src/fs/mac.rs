@@ -159,6 +159,15 @@ pub fn stat_at(dir: RawFd, name: &CStr) -> io::Result<Entry> {
   parse(bytes)
 }
 
+/// Whether the volume of the open file `fd` is a disk of the Mac's (MNT_LOCAL), not one over the
+/// network.
+pub fn local(fd: RawFd) -> bool {
+  // SAFETY: a plain C struct, valid zeroed.
+  let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+  // SAFETY: fstatfs fills one statfs.
+  unsafe { libc::fstatfs(fd, &mut s) == 0 && s.f_flags & libc::MNT_LOCAL as u32 != 0 }
+}
+
 /// Whether the volume of the open file `fd` exchanges two names (RENAME_SWAP). FAT says it
 /// doesn't, yet takes the flag and renames one over the other.
 pub fn swaps(fd: RawFd) -> io::Result<bool> {

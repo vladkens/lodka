@@ -9,13 +9,14 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use std::{io, thread};
 
 use super::Ioctls;
 use super::abi::{self, Pod};
@@ -50,6 +51,9 @@ const ESTALE: i32 = 116;
 /// lodka's: the guest sends the request again on a request queue (guest/patches).
 const SYNC_AGAIN: i32 = 1024;
 
+/// The extended attribute Linux keeps a file's capabilities in.
+const CAPABILITY: &CStr = c"security.capability";
+
 /// kFSEventStreamEventFlag*: events were lost; a name was made, removed or renamed; the contents
 /// changed; a directory's.
 const LOST: u32 = 0x01 | 0x02 | 0x04;
@@ -76,6 +80,8 @@ const MAX_COPY: u64 = 64 << 20;
 const MAX_XATTR: usize = 64 * 1024;
 /// Directories whose descriptors are kept for lookups in them.
 const DIRS: usize = 256;
+/// Files released and not yet closed: past this many, the next is closed at once.
+const CLOSING: usize = 4096;
 /// Listings the guest is reading at once, each with a descriptor: past this, the oldest goes.
 const LISTS: usize = 64;
 /// Nodes the guest may hold at once, some 150 bytes each: a guest kernel keeps far fewer inodes,
@@ -120,6 +126,8 @@ pub struct Server {
   /// The ioctls answered, on one file.
   ioctls: Option<Ioctls>,
   misses: Mutex<Misses>,
+  /// Whether each volume, by number, is a disk of the Mac's, as told at a written file's close.
+  locals: Mutex<HashMap<i32, bool>>,
   tell: OnceLock<Tell>,
 }
 
@@ -135,6 +143,10 @@ struct Node {
   seen: Option<((i64, u32), u64)>,
   /// The guest knows the name was made: it made the file, or was told that FSEvents saw it made.
   told: bool,
+  /// The guest made the file, and neither it nor the Mac has changed it since but by writes and
+  /// the guest's renames: it has no capability (`security.capability`). Holds `moves` then: a
+  /// move on the Mac may take it out of the share, where its changes go unseen.
+  bare: Option<u64>,
   /// The strictest it was found by: a file has one class however the guest reaches it.
   place: Place,
   /// `moves` when its class was last found from its path.
@@ -257,6 +269,7 @@ impl Nodes {
     let Some(x) = self.ids.get_mut(&id) else { return };
     let old = (x.dev, x.ino);
     (x.dev, x.ino) = (st.dev, st.ino);
+    x.bare = None;
     if self.keys.get(&old) == Some(&id) {
       self.keys.remove(&old);
     }
@@ -358,6 +371,8 @@ impl AsRawFd for Fd {
 
 struct Handle {
   fd: OwnedFd,
+  /// Its volume's number.
+  dev: i32,
   /// The node it is open for, whose class counts as it is now: stricter as the guest finds the
   /// file by a read-only name too.
   node: u64,
@@ -447,8 +462,9 @@ impl Server {
     let (dev, ino) = (st.dev, st.ino);
     let probed = finds_no_path(&st, root.as_bytes());
     let by_path = probed == Some(true);
-    let (refs, seen, told, placed, found) = (1, None, true, 0, 0);
-    let node = Node { dev, ino, kind: S_IFDIR, refs, seen, told, place, placed, by_path, found };
+    let (refs, seen, told, bare, placed, found) = (1, None, true, None, 0, 0);
+    let node =
+      Node { dev, ino, kind: S_IFDIR, refs, seen, told, bare, place, placed, by_path, found };
     let mut nodes = Nodes {
       ids: HashMap::from([(abi::ROOT_ID, node)]),
       keys: HashMap::from([((dev, ino), abi::ROOT_ID)]),
@@ -490,6 +506,7 @@ impl Server {
       moves: AtomicU64::new(0),
       ioctls: None,
       misses: Mutex::default(),
+      locals: Mutex::default(),
       tell: OnceLock::new(),
     })
   }
@@ -714,6 +731,7 @@ impl Server {
 
     let known = self.known(path, &st);
     if let Some(ino) = known {
+      self.dressed(ino);
       // Contents dropped too, or only the attributes. A folder's contents are its listing, which
       // the guest keeps across opens: dropped when it moved or its mode changed, as each may
       // take it away from the guest.
@@ -1030,7 +1048,13 @@ impl Server {
       }
       abi::RELEASE | abi::RELEASEDIR => {
         let x: abi::ReleaseIn = arg(r.args, 0)?;
-        self.handles.lock().unwrap().remove(&x.fh);
+        let h = self.handles.lock().unwrap().remove(&x.fh);
+        // Not O_RDONLY.
+        match h {
+          Some(h) if x.flags & 3 != 0 && self.local(&h) => close_later(h),
+          h => drop(h),
+        }
+
         Ok(Out::Bytes(Vec::new()))
       }
       abi::FSYNC | abi::FSYNCDIR => {
@@ -1097,6 +1121,17 @@ impl Server {
         let x: abi::GetxattrIn = arg(r.args, 0)?;
         let (name, _) = cstr(r.args, size_of::<abi::GetxattrIn>())?;
         if hidden(name.to_bytes()) {
+          return Err(ENODATA);
+        }
+
+        // Linux asks for it at a file's first write since its attributes were last fetched, to
+        // drop it: found missing on the Mac in 7.5 µs (M2), once for each file `npm ci` writes.
+        // Known while FSEvents tells of the Mac's changes, and none was lost or moved a file since.
+        let bare = self.node(id)?.bare;
+        if name == CAPABILITY
+          && bare == Some(self.moves.load(Ordering::SeqCst))
+          && self.watched.load(Ordering::Relaxed)
+        {
           return Err(ENODATA);
         }
 
@@ -1301,8 +1336,19 @@ impl Server {
     let told = n.told.remove(&(st.dev, st.ino));
     // Found again before the first change through a file it opens: a move may come between.
     let (dev, ino, kind, by_path) = (st.dev, st.ino, st.kind(), path.is_some());
-    let node =
-      Node { dev, ino, kind, refs: 1, seen, told, place, placed: 0, by_path, found: finds };
+    let node = Node {
+      dev,
+      ino,
+      kind,
+      refs: 1,
+      seen,
+      told,
+      bare: None,
+      place,
+      placed: 0,
+      by_path,
+      found: finds,
+    };
     n.ids.insert(id, node);
     // A file of another kind at a node's path, as a folder made where a file was, takes the path.
     n.set_path(id, path);
@@ -1766,6 +1812,18 @@ impl Server {
     Ok(by_path.then_some((path, moved)))
   }
 
+  /// Whether the volume of `h` is a disk of the Mac's: one over the network (SMB, NFS) renames a
+  /// file removed while open to a hidden name beside it, which keeps its folder from going.
+  fn local(&self, h: &Handle) -> bool {
+    if let Some(&x) = self.locals.lock().unwrap().get(&h.dev) {
+      return x;
+    }
+
+    let x = mac::local(h.fd.as_raw_fd());
+    self.locals.lock().unwrap().insert(h.dev, x);
+    x
+  }
+
   /// Whether the volume of `st`, found at `path`, finds no path by inode: asked at each lookup of
   /// a volume's root, as another may have been mounted with its number since. What tells nothing
   /// keeps the last answer.
@@ -1798,6 +1856,13 @@ impl Server {
   fn known(&self, path: &[u8], st: &Stat) -> Option<u64> {
     let found = self.nodes.lock().unwrap().find(path, st);
     checked(found, st)
+  }
+
+  /// The node's file may have a capability now: set by the guest, or changed on the Mac.
+  fn dressed(&self, id: u64) {
+    if let Some(x) = self.nodes.lock().unwrap().ids.get_mut(&id) {
+      x.bare = None;
+    }
   }
 
   /// The guest made the node's file: it knows the name was made.
@@ -1998,7 +2063,8 @@ impl Server {
     }
 
     let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-    handles.insert(fh, Arc::new(Handle { fd, node, place: Mutex::new((class, u64::MAX)) }));
+    let place = Mutex::new((class, u64::MAX));
+    handles.insert(fh, Arc::new(Handle { fd, dev: st.dev, node, place }));
     drop(handles);
 
     // A save over the file on the Mac gave the node the new one meanwhile (`replaced`): the guest
@@ -2061,7 +2127,7 @@ impl Server {
     let place = self.may_make(r.h.nodeid, name, false)?;
     let dir = self.dir(r.h.nodeid)?;
     let parent = self.node(r.h.nodeid)?.place;
-    let (made, stored) = match self.stat_at(dir.as_raw_fd(), name) {
+    let (mut made, stored) = match self.stat_at(dir.as_raw_fd(), name) {
       // Another spelling, as another case, is the file it finds, opened as on Docker Desktop;
       // one the rules tell apart would be opened, and maybe truncated, at the guest's class.
       Ok((stored, _)) if !self.spelled(parent, &stored, name.to_bytes()) => return Err(EEXIST),
@@ -2071,13 +2137,23 @@ impl Server {
       Err(_) => (true, name.to_bytes().to_vec()),
     };
 
-    let changes = self.mac_changes.load(Ordering::SeqCst);
+    let (changes, moves) =
+      (self.mac_changes.load(Ordering::SeqCst), self.moves.load(Ordering::SeqCst));
     let flags = mac::open_flags(x.flags) | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // A FIFO already there opens at once, as in `open_node`; ESTALE has the guest look it up.
     let fl = flags | libc::O_NONBLOCK;
     let mode = x.mode & 0o7777;
+    // Made only where none was: one the Mac made since the stat is opened as it is, and may
+    // have a capability.
+    let excl = if made { libc::O_EXCL } else { 0 };
     // SAFETY: a NUL-terminated name in an open directory.
-    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), fl, mode) };
+    let mut fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), fl | excl, mode) };
+    if fd < 0 && excl != 0 && flags & libc::O_EXCL == 0 && os() == EEXIST {
+      made = false;
+      // SAFETY: as above.
+      fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), fl, mode) };
+    }
+
     if fd < 0 {
       return Err(os());
     }
@@ -2107,6 +2183,18 @@ impl Server {
 
     let open_flags = self.opened(entry.nodeid, fd.as_raw_fd(), x.flags)?;
     let id = entry.nodeid;
+    let mut nodes = self.nodes.lock().unwrap();
+    // Read under the lock `dressed` takes: a change on the Mac since may have given it one.
+    let still = self.mac_changes.load(Ordering::SeqCst) == changes;
+    if made
+      && still
+      && let Some(n) = nodes.ids.get_mut(&id)
+    {
+      n.bare = Some(moves);
+    }
+
+    drop(nodes);
+
     let fh = self.add_handle(id, fd).inspect_err(|_| self.forget(id, 1))?;
     let open = abi::OpenOut { fh, open_flags, ..Default::default() };
     let mut out = abi::bytes(&entry).to_vec();
@@ -2640,6 +2728,7 @@ impl Server {
     }
 
     self.writable(r.h.nodeid)?;
+    self.dressed(r.h.nodeid);
     // Linux's XATTR_CREATE and XATTR_REPLACE are 1 and 2.
     let bits = [(1, libc::XATTR_CREATE), (2, libc::XATTR_REPLACE)];
     let opts = bits.into_iter().filter(|&(l, _)| x.flags & l != 0).fold(0, |f, (_, m)| f | m);
@@ -2660,6 +2749,24 @@ impl Server {
 }
 
 // MARK: Helpers
+
+/// Closes a file the guest wrote on a thread of its own, its RELEASE answered at once: the guest's
+/// close() waits, and macOS takes 12 µs to close a file just written, 1 µs to hand it over (M2).
+/// One only read closes in place: handed over, its open and close took 3 µs more.
+fn close_later(h: Arc<Handle>) {
+  static CLOSER: OnceLock<Option<SyncSender<Arc<Handle>>>> = OnceLock::new();
+  let tx = CLOSER.get_or_init(|| {
+    let (tx, rx) = mpsc::sync_channel::<Arc<Handle>>(CLOSING);
+    let t =
+      thread::Builder::new().name("fs-close".into()).spawn(move || rx.into_iter().for_each(drop));
+    t.ok().map(|_| tx)
+  });
+
+  // Full, or no thread: closed here.
+  if let Some(tx) = tx {
+    let _ = tx.try_send(h);
+  }
+}
 
 /// A notification: a reply with no request (`unique` 0), its code in place of the error.
 fn note(code: i32, parts: &[&[u8]]) -> Vec<u8> {
@@ -4290,6 +4397,66 @@ mod tests {
     let c = abi::CreateIn { flags: 2, mode: 0o100600, ..Default::default() };
     assert_eq!(t.call(abi::CREATE, abi::ROOT_ID, &cat(&[abi::bytes(&c), &z("f")]), 256).0, 0);
     assert_eq!(std::fs::metadata(t.dir.join("f")).unwrap().mode() & 0o7777, 0o666);
+  }
+
+  /// The tests' folder is on the Mac's disk, where a written file is closed off the vCPU.
+  #[test]
+  fn local_volumes() {
+    let t = T::new("local");
+    let f = std::fs::File::create(t.dir.join("f")).unwrap();
+    assert!(mac::local(f.as_raw_fd()));
+    assert!(!mac::local(-1));
+  }
+
+  /// A file the guest made has no capability, known with no call to the Mac, until the guest
+  /// sets one or the Mac changes the file.
+  #[test]
+  fn new_files_have_no_capability() {
+    let mut t = T::new("caps");
+    t.s.watched();
+    let gx = abi::GetxattrIn { size: 16, padding: 0 };
+    let cap = cat(&[abi::bytes(&gx), &z("security.capability")]);
+    let f = create(&mut t, abi::ROOT_ID, "f", b"x");
+    assert_eq!(t.call(abi::GETXATTR, f, &cap, 64).0, -ENODATA);
+
+    let sx = abi::SetxattrIn { size: 2, flags: 0, ..Default::default() };
+    let set = cat(&[&abi::bytes(&sx)[..abi::COMPAT_SETXATTR_IN_SIZE], &z("security.capability")]);
+    assert_eq!(t.call(abi::SETXATTR, f, &cat(&[&set, b"ab"]), 0).0, 0);
+    assert_eq!(t.call(abi::GETXATTR, f, &cap, 64), (0, b"ab".to_vec()));
+
+    let g = create(&mut t, abi::ROOT_ID, "g", b"x");
+    let p = CString::new(t.dir.join("g").as_os_str().as_bytes()).unwrap();
+    // SAFETY: NUL-terminated strings and a 2-byte value.
+    unsafe { libc::setxattr(p.as_ptr(), CAPABILITY.as_ptr(), b"cd".as_ptr().cast(), 2, 0, 0) };
+    let root = t.dir.canonicalize().unwrap();
+    t.s.changed_at(root.join("g").as_os_str().as_bytes(), 0x8000);
+    assert_eq!(t.call(abi::GETXATTR, g, &cap, 64), (0, b"cd".to_vec()));
+
+    // One the Mac made, the guest opens as any other.
+    std::fs::write(t.dir.join("h"), b"").unwrap();
+    // SAFETY: as above.
+    let p = CString::new(t.dir.join("h").as_os_str().as_bytes()).unwrap();
+    unsafe { libc::setxattr(p.as_ptr(), CAPABILITY.as_ptr(), b"ef".as_ptr().cast(), 2, 0, 0) };
+    let h = create(&mut t, abi::ROOT_ID, "h", b"x");
+    assert_eq!(t.call(abi::GETXATTR, h, &cap, 64), (0, b"ef".to_vec()));
+
+    // A file moved on the Mac, maybe one out of the share: any may have one, unseen.
+    let m = create(&mut t, abi::ROOT_ID, "m", b"x");
+    std::fs::write(t.dir.join("n"), b"").unwrap();
+    std::fs::rename(t.dir.join("n"), t.dir.join("o")).unwrap();
+    t.s.changed_at(root.join("o").as_os_str().as_bytes(), RENAMED);
+    let p = CString::new(t.dir.join("m").as_os_str().as_bytes()).unwrap();
+    // SAFETY: as above.
+    unsafe { libc::setxattr(p.as_ptr(), CAPABILITY.as_ptr(), b"mm".as_ptr().cast(), 2, 0, 0) };
+    assert_eq!(t.call(abi::GETXATTR, m, &cap, 64), (0, b"mm".to_vec()));
+
+    // Events lost, any file may have one.
+    let k = create(&mut t, abi::ROOT_ID, "k", b"x");
+    let p = CString::new(t.dir.join("k").as_os_str().as_bytes()).unwrap();
+    // SAFETY: as above.
+    unsafe { libc::setxattr(p.as_ptr(), CAPABILITY.as_ptr(), b"gh".as_ptr().cast(), 2, 0, 0) };
+    t.s.changed_at(root.as_os_str().as_bytes(), 0x02);
+    assert_eq!(t.call(abi::GETXATTR, k, &cap, 64), (0, b"gh".to_vec()));
   }
 
   /// A hard link made on the Mac is a new name; a directory made or removed is told as one.
