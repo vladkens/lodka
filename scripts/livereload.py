@@ -344,8 +344,8 @@ def follow(root: Path, name: str, kinds: list[str], n: int, say: Callable = prin
     s = SERVERS[name]
     steps = [["create", "delete"] if x == "create" else [x] for x in kinds]
     found: dict = {x: [] for kind in steps for x in kind} | {"stale": []}
-    start(root, s)
     try:
+        start(root, s)
         if not ready(root, s):
             say(f"{name}: follows no edit")
             return {k: [None] * n for k in found if k != "stale"} | {"stale": []}
