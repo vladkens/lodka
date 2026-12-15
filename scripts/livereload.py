@@ -221,18 +221,17 @@ def prepare(root: Path):
 
 def images(tar: Path | None = None):
     """The servers' images in the Docker at hand: there already, loaded from `tar`, or built, which
-    needs the internet, and saved to `tar`."""
-    if all(quiet("docker", "image", "inspect", x) for x in IMAGES):
-        return
-
-    if tar and tar.exists():
+    needs the internet; and `tar` made of them if it isn't there."""
+    there = all(quiet("docker", "image", "inspect", x) for x in IMAGES)
+    if not there and tar and tar.exists():
         sh("docker", "load", "-q", "-i", str(tar))
         return
 
-    for name, text in IMAGES.items():
-        sh("docker", "build", "-q", "-t", name, "-", input=text, timeout=900)
+    if not there:
+        for name, text in IMAGES.items():
+            sh("docker", "build", "-q", "-t", name, "-", input=text, timeout=900)
 
-    if tar:
+    if tar and not tar.exists():
         part = tar.with_name(f"{tar.name}.part")  # a stopped save leaves no tar
         sh("docker", "save", "-o", str(part), *IMAGES)
         part.replace(tar)
