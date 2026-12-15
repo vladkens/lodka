@@ -43,6 +43,24 @@ pub fn umount(dst: &str) -> io::Result<()> {
   check(unsafe { libc::umount2(dst_c.as_ptr(), 0) }, &format!("umount {dst}"))
 }
 
+/// Unmounts at once, a file system in use too: its pending calls are cut short (`umount_begin`).
+pub fn umount_force(dst: &str) -> io::Result<()> {
+  let dst_c = cstr(dst);
+  let flags = libc::MNT_FORCE | libc::MNT_DETACH;
+  // SAFETY: a NUL-terminated path.
+  check(unsafe { libc::umount2(dst_c.as_ptr(), flags) }, &format!("umount {dst}"))
+}
+
+/// Fails the SMB mount at `dir`'s calls from now on with EIO, without writing out what it holds.
+pub fn smb_shutdown(dir: &str) -> io::Result<()> {
+  const CIFS_IOC_SHUTDOWN: u32 = 0x8004_587d; // _IOR('X', 125, u32), fs/smb/client/cifs_ioctl.h
+  const NOLOGFLUSH: u32 = 2;
+  let f = fs::File::open(dir)?;
+  // SAFETY: the kernel reads one u32 of flags.
+  let rc = unsafe { libc::ioctl(f.as_raw_fd(), CIFS_IOC_SHUTDOWN as libc::Ioctl, &NOLOGFLUSH) };
+  check(rc, &format!("shut down {dir}"))
+}
+
 /// Makes a mounted file system read-only, all its mounts at once: ext4 then writes out its
 /// journal and marks itself clean, as an unmount does.
 pub fn remount_ro(dst: &str) -> io::Result<()> {
@@ -76,6 +94,24 @@ pub fn mounts_of(mountinfo: &str, dev: &str, dir: &str) -> Vec<String> {
     all.into_iter().filter(|x| x.1 != dir && (x.0 || below(&x.1))).map(|x| x.1).collect();
   // Deepest first; a path mounted twice is unmounted twice, the top one first.
   out.sort_by_key(|x| std::cmp::Reverse(x.matches('/').count()));
+  out
+}
+
+/// The mount points of NFS and SMB file systems in `/proc/self/mountinfo`, with their type.
+pub fn network_mounts(mountinfo: &str) -> Vec<(String, String)> {
+  let mut out = Vec::new();
+  for line in mountinfo.lines() {
+    // id, parent's id, major:minor, root, mount point, options, optional fields - type, ...
+    let Some((head, tail)) = line.split_once(" - ") else { continue };
+    let path = head.split(' ').nth(4);
+    let kind = tail.split(' ').next().unwrap_or_default();
+    if let Some(path) = path
+      && matches!(kind, "nfs" | "nfs4" | "cifs" | "smb3")
+    {
+      out.push((unescape(path), kind.to_string()));
+    }
+  }
+
   out
 }
 
@@ -914,5 +950,24 @@ eth0\t00000000\t0142A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0
     ];
     assert_eq!(mounts_of(info, "254:16", "/var/lib"), want);
     assert_eq!(unescape("/a\\040b\\134c\\0"), "/a b\\c\\0");
+  }
+
+  #[test]
+  fn network_mounts_alone() {
+    let info = "\
+31 30 254:16 / /var/lib rw,noatime - ext4 /dev/vdb rw,discard
+50 40 0:52 / /var/lib/docker/volumes/a/_data rw,relatime shared:5 - nfs4 :/export rw,vers=4.2
+51 40 0:53 / /var/lib/docker/volumes/b\\040c/_data rw - nfs :/export rw,vers=3,nolock
+52 40 0:54 / /var/lib/docker/volumes/d/_data rw - cifs //10.0.0.2/share rw,vers=3.1.1
+53 22 0:55 / /mnt/x rw - smb3 //10.0.0.2/x rw
+54 22 0:56 / /mnt/nfsd rw - nfsd nfsd rw";
+    let want = [
+      ("/var/lib/docker/volumes/a/_data", "nfs4"),
+      ("/var/lib/docker/volumes/b c/_data", "nfs"),
+      ("/var/lib/docker/volumes/d/_data", "cifs"),
+      ("/mnt/x", "smb3"),
+    ];
+    let want: Vec<_> = want.iter().map(|x| (x.0.to_string(), x.1.to_string())).collect();
+    assert_eq!(network_mounts(info), want);
   }
 }
