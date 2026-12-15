@@ -218,6 +218,8 @@ impl Job {
   }
 }
 
+type Lists = (Vec<Container>, Vec<Image>, Vec<Volume>);
+
 /// What the threads that talk to Docker send back.
 enum Msg {
   /// Docker's events come on connection `n`: nothing is missed from now on.
@@ -226,7 +228,7 @@ enum Msg {
   Changed(u64),
   /// Connection `n` to the events closed.
   Gone(u64),
-  Lists(io::Result<(Vec<Container>, Vec<Image>, Vec<Volume>)>),
+  Lists(io::Result<Lists>),
   Df(io::Result<Df>),
   Stats(Vec<(String, Sample)>),
   Done(Job, io::Result<String>),
@@ -346,6 +348,8 @@ pub struct App {
   /// A read of the lists is on its way; another follows it when something changed meanwhile.
   reading: bool,
   stale: bool,
+  /// The last read of the lists failed: a key asks again.
+  failed: bool,
   /// The same for the disk usage, apart: dockerd measures a big store for seconds.
   measuring: bool,
   unmeasured: bool,
@@ -390,6 +394,7 @@ impl App {
       jobs: 0,
       reading: false,
       stale: false,
+      failed: false,
       measuring: false,
       unmeasured: false,
       sampling: false,
@@ -446,6 +451,9 @@ impl App {
   fn touch(&mut self, now: Instant) {
     (self.link.used, self.link.looked) = (now, false);
     self.link.wanted = self.link.events.is_none();
+    if self.failed && !self.link.wanted {
+      self.read();
+    }
   }
 
   /// The VM's state as its files say now. One awake again for someone else is read again; a
@@ -525,6 +533,19 @@ impl App {
     });
   }
 
+  /// The lists as Docker has them now: the numbers of what stopped go, logs that ended read on
+  /// when their container runs, the disk usage is measured again.
+  fn listed(&mut self, (containers, images, volumes): Lists) {
+    (self.containers, self.images, self.volumes) = (containers, images, volumes);
+    self.loaded = true;
+    self.link.looked &= self.running() == 0;
+
+    let up = |id: &String| self.containers.iter().any(|x| x.id == *id && x.up());
+    self.stats = std::mem::take(&mut self.stats).into_iter().filter(|x| up(&x.0)).collect();
+    self.follow_logs();
+    self.measure();
+  }
+
   /// Reads the disk usage on a thread of its own, so the lists never wait for it.
   fn measure(&mut self) {
     if self.measuring {
@@ -570,23 +591,16 @@ impl App {
       Msg::Linked(n) | Msg::Changed(n) if n == self.link.n => self.read(),
       Msg::Gone(n) if n == self.link.n && self.link.events.is_some() => self.let_go(now),
       Msg::Linked(_) | Msg::Changed(_) | Msg::Gone(_) => {}
-      Msg::Lists(Ok((containers, images, volumes))) => {
-        (self.containers, self.images, self.volumes) = (containers, images, volumes);
-        (self.loaded, self.reading) = (true, false);
-        self.link.looked &= self.running() == 0;
+      Msg::Lists(lists) => {
+        (self.reading, self.failed) = (false, lists.is_err());
+        match lists {
+          Ok(x) => self.listed(x),
+          Err(e) => self.msg = warn(format!("Docker: {e}")),
+        }
 
-        // the numbers of what stopped go; logs that ended read on when their container runs
-        let up = |id: &String| self.containers.iter().any(|x| x.id == *id && x.up());
-        self.stats = std::mem::take(&mut self.stats).into_iter().filter(|x| up(&x.0)).collect();
-        self.follow_logs();
-        self.measure();
         if self.stale {
           self.read();
         }
-      }
-      Msg::Lists(Err(e)) => {
-        self.reading = false;
-        self.msg = warn(format!("Docker: {e}"));
       }
       Msg::Df(df) => {
         self.measuring = false;
@@ -1477,12 +1491,17 @@ pub mod tests {
     a
   }
 
-  /// An app on a Docker for tests that answers `routes` and keeps its streams, with no events
-  /// of its own, after its first read at `now`.
-  pub fn linked(routes: Vec<(&'static str, Vec<u8>)>, now: Instant) -> (App, Fake) {
-    let quiet = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
-    let f = fake([vec![("GET /events", quiet.to_vec())], routes].concat());
+  /// A Docker for tests that answers `routes` and keeps its streams, with no events of its own.
+  fn quiet(routes: Vec<(&'static str, Vec<u8>)>) -> Fake {
+    let none = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    let f = fake([vec![("GET /events", none.to_vec())], routes].concat());
     f.hold.store(true, Ordering::SeqCst);
+    f
+  }
+
+  /// An app on such a Docker, after its first read at `now`.
+  pub fn linked(routes: Vec<(&'static str, Vec<u8>)>, now: Instant) -> (App, Fake) {
+    let f = quiet(routes);
     let mut a = App::new(f.docker.clone(), Vm::Up, vm::Info::sample(), now);
     a.at = NOW;
     settle(&mut a, now, |a| a.loaded && a.df.is_some() && !a.reads());
@@ -2145,6 +2164,31 @@ pub mod tests {
     assert!(a.containers.len() == 11 && a.measuring && a.unmeasured);
     a.take(Msg::Df(Ok(df)), now);
     assert!(a.df.is_some() && a.measuring && !a.unmeasured);
+  }
+
+  #[test]
+  fn a_failed_read_is_asked_again() {
+    let t = Instant::now();
+    let broken = json("500 Internal Server Error", r#"{"message":"layer store is busy"}"#);
+    let f = quiet([vec![("GET /volumes", broken)], recorded()].concat());
+    let mut a = App::new(f.docker.clone(), Vm::Up, vm::Info::sample(), t);
+    settle(&mut a, t, |a| a.failed && !a.reading);
+    assert!(screen(&mut a, 100)[23].starts_with("── Docker: layer store is busy ──"));
+    assert_eq!(color_of(&mut a, "| quit", "Docker:"), Color::Red);
+    assert_eq!((asked(&f, "GET /volumes"), a.link.events.is_some()), (1, true));
+
+    // nothing asks by itself; a key does, on the connection it holds
+    a.tick(t);
+    assert_eq!(asked(&f, "GET /volumes"), 1);
+    press(&mut a, &[KeyCode::Down]);
+    settle(&mut a, t, |a| asked(&f, "GET /volumes") == 2 && !a.reading);
+    assert_eq!((asked(&f, "GET /events"), a.failed), (1, true));
+
+    // what changed while a read failed is read after it
+    (a.reading, a.stale) = (true, true);
+    a.take(Msg::Lists(Err(io::Error::other("layer store is busy"))), t);
+    assert!(a.reading && !a.stale);
+    settle(&mut a, t, |a| asked(&f, "GET /volumes") == 3 && !a.reading);
   }
 
   #[test]
