@@ -18,7 +18,7 @@ use lodka_vmm::fs::Class;
 
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings, mkdir, running};
 use crate::share::{Device, Folder};
-use crate::{bad, context, docker_config, dockerd, share, ui};
+use crate::{bad, context, docker_config, dockerd, exe, share, ui};
 
 const START_WAIT: Duration = Duration::from_secs(120);
 /// How often `start` asks whether Docker answers. Once dockerd's socket is there, a ping waits
@@ -443,47 +443,14 @@ pub fn delete(force: bool) -> io::Result<()> {
 
 // MARK: Helpers
 
-const ENTITLEMENTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>com.apple.security.hypervisor</key><true/>
-<key>com.apple.security.virtualization</key><true/>
-</dict></plist>
-"#;
-
-/// The VM's process needs Hypervisor.framework (the hypervisor entitlement) and a vmnet
-/// network without root (the virtualization one): lodka signs itself ad hoc with both the first
-/// time, a copy signed and then renamed over the binary. Returns the binary's path.
+/// lodka's binary for the VM's process, signed for it, by the path lodka was run by: the next
+/// `lodka _vm` that process runs, as the VM sleeps or wakes, is whatever is at that path then.
 fn signed() -> io::Result<PathBuf> {
-  let exe = std::env::current_exe()?.canonicalize()?;
-  let out =
-    Command::new("codesign").args(["-d", "--entitlements", "-", "--xml"]).arg(&exe).output()?;
-  let have = String::from_utf8_lossy(&out.stdout);
-  if have.contains("com.apple.security.hypervisor")
-    && have.contains("com.apple.security.virtualization")
-  {
-    return Ok(exe);
+  let exe = exe::path()?;
+  if exe::sign(&exe)? {
+    ui::ok("Signed lodka for Hypervisor.framework and vmnet, once per install");
   }
 
-  let plist = dirs::state_dir().join("entitlements.plist");
-  fs::write(&plist, ENTITLEMENTS)?;
-  let copy = exe.with_extension(format!("signing{}", std::process::id()));
-  fs::copy(&exe, &copy)?;
-  // Its "replacing existing signature" line only when it fails.
-  let out = Command::new("codesign")
-    .args(["--force", "--sign", "-", "--entitlements"])
-    .arg(&plist)
-    .arg(&copy)
-    .output()?;
-  let _ = fs::remove_file(&plist);
-  if !out.status.success() {
-    let _ = fs::remove_file(&copy);
-    let err = String::from_utf8_lossy(&out.stderr);
-    return Err(bad(format!("codesign {}: {}", exe.display(), err.trim())));
-  }
-
-  fs::rename(&copy, &exe)?;
-  ui::ok("Signed lodka for Hypervisor.framework and vmnet, once per install");
   Ok(exe)
 }
 
