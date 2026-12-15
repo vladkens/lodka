@@ -163,8 +163,12 @@ SERVERS = {
 # MARK: Commands on the Mac
 
 
-def sh(*cmd: str, **kw) -> str:
-    r = subprocess.run(cmd, check=False, capture_output=True, text=True, **kw)
+def sh(*cmd: str, timeout: float = 120, **kw) -> str:
+    try:
+        r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=timeout, **kw)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{' '.join(cmd[:3])}: no answer in {timeout:.0f} s") from None
+
     if r.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd[:3])}: {r.stderr.strip()[-300:]}")
 
@@ -173,11 +177,17 @@ def sh(*cmd: str, **kw) -> str:
 
 def quiet(*cmd: str) -> bool:
     null = subprocess.DEVNULL
-    return subprocess.run(cmd, check=False, stdout=null, stderr=null).returncode == 0
+    try:
+        return (
+            subprocess.run(cmd, check=False, stdout=null, stderr=null, timeout=60).returncode == 0
+        )
+    except subprocess.TimeoutExpired:
+        return False
 
 
-def git(root: Path, *args: str) -> str:
-    return sh("git", "-C", str(root / "repo"), "-c", "advice.detachedHead=false", *args)
+def git(root: Path, *args: str, timeout: float = 120) -> str:
+    cmd = ["git", "-C", str(root / "repo"), "-c", "advice.detachedHead=false", *args]
+    return sh(*cmd, timeout=timeout)
 
 
 def get(s: Server, kind: str = "") -> str | None:
@@ -214,7 +224,7 @@ def prepare(root: Path):
     ):
         shutil.rmtree(root / "repo", ignore_errors=True)  # what a stopped fetch left
         sh("git", "init", "-q", str(root / "repo"))
-        git(root, "fetch", "-q", "--depth", "1", REPO, *(f"{x}:{x}" for x in refs))
+        git(root, "fetch", "-q", "--depth", "1", REPO, *(f"{x}:{x}" for x in refs), timeout=600)
 
     git(root, "checkout", "-q", "-f", TAGS[0])
 
@@ -224,7 +234,7 @@ def images(tar: Path | None = None):
     needs the internet; and `tar` made of them if it isn't there."""
     there = all(quiet("docker", "image", "inspect", x) for x in IMAGES)
     if not there and tar and tar.exists():
-        sh("docker", "load", "-q", "-i", str(tar))
+        sh("docker", "load", "-q", "-i", str(tar), timeout=600)
         return
 
     if not there:
@@ -233,7 +243,7 @@ def images(tar: Path | None = None):
 
     if tar and not tar.exists():
         part = tar.with_name(f"{tar.name}.part")  # a stopped save leaves no tar
-        sh("docker", "save", "-o", str(part), *IMAGES)
+        sh("docker", "save", "-o", str(part), *IMAGES, timeout=600)
         part.replace(tar)
 
 
@@ -246,6 +256,17 @@ def start(root: Path, s: Server):
 
 def stop(s: Server):
     quiet("docker", "rm", "-f", f"lr-{s.name}")
+
+
+def logs(s: Server) -> str:
+    """The last lines the server wrote, or why Docker gave none."""
+    cmd = ["docker", "logs", "--tail", "5", f"lr-{s.name}"]
+    try:
+        r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return "docker logs: no answer in 30 s"
+
+    return (r.stderr or r.stdout).strip()
 
 
 # MARK: Edits
@@ -310,9 +331,7 @@ def ready(root: Path, s: Server) -> bool:
     end = time.monotonic() + 120
     while get(s) is None:
         if time.monotonic() > end:
-            r = subprocess.run(["docker", "logs", "--tail", "5", f"lr-{s.name}"],
-                               check=False, capture_output=True, text=True)  # fmt: skip
-            raise RuntimeError(f"{s.name} never answered: {(r.stderr or r.stdout).strip()[-300:]}")
+            raise RuntimeError(f"{s.name} never answered: {logs(s)[-300:]}")
 
         time.sleep(0.2)
 
