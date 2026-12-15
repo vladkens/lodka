@@ -18,7 +18,7 @@ use super::widgets::tilde;
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings};
 use crate::{dockerd, proxy, share, ui};
 
-/// Cells of a row's label.
+/// Cells of a row's label: with the gap after it, the column of the info panel's values.
 const LABEL: u16 = 9;
 
 /// The VM, as its lock and its state file say.
@@ -165,25 +165,25 @@ impl Info {
     let (proxy, on) = &self.proxy;
     let proxy = if *on { text(proxy.clone()) } else { dim(proxy.clone()) };
     let mut out = vec![
-      field("state", state, None),
-      plain("cpus", self.conf.cpus.to_string()),
-      plain("memory", format!("{} GiB", self.conf.memory)),
-      field("disk", vec![text(disk)], Some(self.files[0].clone())),
-      field("rosetta", vec![rosetta], None),
-      field("proxy", vec![proxy], None),
+      field("State", state, None),
+      plain("CPUs", self.conf.cpus.to_string()),
+      plain("Memory", format!("{} GiB", self.conf.memory)),
+      field("Disk", vec![text(disk)], Some(self.files[0].clone())),
+      field("Rosetta", vec![rosetta], None),
+      field("Proxy", vec![proxy], None),
     ];
 
     out.extend(self.shares.iter().map(|x| match folder(x) {
       Some(path) => {
         let how = x[path.as_os_str().len()..].to_string();
-        field("share", vec![Span::styled(tilde(&path), FOLDER), text(how)], Some(path))
+        field("Folder", vec![Span::styled(tilde(&path), FOLDER), text(how)], Some(path))
       }
-      None => field("share", vec![dim(x.clone())], None),
+      None => field("Folder", vec![dim(x.clone())], None),
     }));
 
-    let mut settings = file("settings", 1);
+    let mut settings = file("Settings", 1);
     settings.value.extend(self.bad.iter().map(|x| warn(format!("  {x}"))));
-    out.extend([settings, file("logs", 2)]);
+    out.extend([settings, file("Logs", 2)]);
     out
   }
 }
@@ -271,58 +271,66 @@ mod tests {
     press(&mut a, &[KeyCode::Char('5')]);
     let rows = screen(&mut a, 100);
     let want = [
-      " state     ● running  up 3h 12m",
-      " cpus      2",
-      " memory    4 GiB",
-      " disk      64 GiB, 3.2 GiB used",
-      " rosetta   on",
-      " proxy     none on the Mac",
-      " share     /Users/me, read-write, Library and dot names hidden",
-      " share     /private/tmp, read-write",
-      " settings  /Users/me/.config/lodka/lodka.conf",
-      " logs      /Users/me/.local/state/lodka/lodka.log",
+      " State     ● running  up 3h 12m",
+      " CPUs      2",
+      " Memory    4 GiB",
+      " Disk      64 GiB, 3.2 GiB used",
+      " Rosetta   on",
+      " Proxy     none on the Mac",
+      " Folder    /Users/me, read-write, Library and dot names hidden",
+      " Folder    /private/tmp, read-write",
+      " Settings  /Users/me/.config/lodka/lodka.conf",
+      " Logs      /Users/me/.local/state/lodka/lodka.log",
     ];
     for (i, x) in want.iter().enumerate() {
       assert_eq!(rows[2 + i].trim_end(), *x);
     }
 
     assert!(rows[23].ends_with("── ? | quit | space stop | Finder ──"), "{}", rows[23]);
+
+    // one hand with the info panel: its labels' case and faint, the column of its values
+    press(&mut a, &[KeyCode::Char('1'), KeyCode::Down, KeyCode::Char('i')]);
+    let panel = screen(&mut a, 100);
+    assert_eq!(row(&panel, " Image ").find("alpine"), rows[2].find("● running"));
+    let label = cell_of(&mut a, " Image ", "Image").style();
+    press(&mut a, &[KeyCode::Char('5')]);
+    assert_eq!(cell_of(&mut a, "CPUs ", "CPUs").style(), label);
     press(&mut a, &[KeyCode::Down]);
-    assert!(cell_of(&mut a, "state ", "state").modifier.contains(Modifier::DIM));
+    assert!(cell_of(&mut a, "State ", "State").modifier.contains(Modifier::DIM));
     for (mark, text, want) in [
-      ("state ", "●", Color::Green),
-      ("state ", "up 3h", DIM),
-      ("proxy ", "none", DIM),
-      ("share ", "/Users/me", FOLDER),
-      ("share ", ", read-write", TEXT),
-      ("settings ", "/Users", FOLDER),
+      ("State ", "●", Color::Green),
+      ("State ", "up 3h", DIM),
+      ("Proxy ", "none", DIM),
+      ("Folder ", "/Users/me", FOLDER),
+      ("Folder ", ", read-write", TEXT),
+      ("Settings ", "/Users", FOLDER),
     ] {
       assert_eq!(color_of(&mut a, mark, text), want, "{mark} {text}");
     }
 
     // asleep, stopped, booting; no Rosetta, a proxy, a lodka.conf that doesn't read
     for (vm, want) in [
-      (Vm::Asleep, " state     ● asleep  for 3h 12m"),
-      (Vm::Stopped, " state     ○ stopped"),
-      (Vm::Starting, " state     ● starting"),
+      (Vm::Asleep, " State     ● asleep  for 3h 12m"),
+      (Vm::Stopped, " State     ○ stopped"),
+      (Vm::Starting, " State     ● starting"),
     ] {
       a.vm = vm;
       assert_eq!(screen(&mut a, 100)[2].trim_end(), want);
     }
 
-    assert_eq!(color_of(&mut a, "state ", "●"), Color::Yellow);
+    assert_eq!(color_of(&mut a, "State ", "●"), Color::Yellow);
     a.info.rosetta = NO_ROSETTA.into();
     a.info.proxy = ("the Mac's, HTTP proxy.corp:3128".into(), true);
     a.info.bad = Some("lodka.conf: not a positive number: cpus = no".into());
     a.info.shares = vec!["none".into()];
     let rows = screen(&mut a, 120);
     assert_eq!(
-      color_of(&mut a, "rosetta ", "not installed: softwareupdate --install-rosetta"),
+      color_of(&mut a, "Rosetta ", "not installed: softwareupdate --install-rosetta"),
       Color::Yellow
     );
-    assert_eq!(color_of(&mut a, "proxy ", "the Mac's, HTTP proxy.corp:3128"), TEXT);
-    assert_eq!(color_of(&mut a, "settings ", "lodka.conf: not a positive number"), Color::Red);
-    assert_eq!(row(&rows, " share ").trim_end(), " share     none");
+    assert_eq!(color_of(&mut a, "Proxy ", "the Mac's, HTTP proxy.corp:3128"), TEXT);
+    assert_eq!(color_of(&mut a, "Settings ", "lodka.conf: not a positive number"), Color::Red);
+    assert_eq!(row(&rows, " Folder ").trim_end(), " Folder    none");
   }
 
   #[test]
@@ -334,7 +342,7 @@ mod tests {
     // from any row; while it stops the state says so and takes no other
     assert_eq!(press(&mut a, &[KeyCode::Char('G'), KeyCode::Char(' ')]), Action::Job(stop.clone()));
     a.busy.insert("0".into(), stop.doing());
-    assert_eq!(screen(&mut a, 100)[2].trim_end(), " state     stopping…");
+    assert_eq!(screen(&mut a, 100)[2].trim_end(), " State     stopping…");
     assert_eq!(press(&mut a, &[KeyCode::Char(' ')]), Action::None);
     a.busy.clear();
 
@@ -368,13 +376,14 @@ mod tests {
     a.info.files = [dir.join("data.img"), dir.join("lodka.conf"), dir.join("lodka.log")];
     press(&mut a, &[KeyCode::Char('5')]);
 
-    // the state, a size and a share that isn't one have nothing to show
-    let rows =
-      ["state", "cpus", "memory", "disk", "rosetta", "proxy", "share", "share", "settings", "logs"];
+    // the state, a size and a folder that isn't one have nothing to show
+    let rows = [
+      "State", "CPUs", "Memory", "Disk", "Rosetta", "Proxy", "Folder", "Folder", "Settings", "Logs",
+    ];
     for (i, label) in rows.iter().enumerate() {
       let want = match (i, *label) {
         (6, _) => Action::Reveal(dir.clone()),
-        (_, "logs") => Action::Reveal(dir.join("lodka.log")),
+        (_, "Logs") => Action::Reveal(dir.join("lodka.log")),
         _ => Action::None,
       };
 
@@ -382,7 +391,7 @@ mod tests {
       let said = a.msg.content.to_string();
       assert_eq!(
         said.ends_with("is not there"),
-        ["disk", "settings"].contains(label),
+        ["Disk", "Settings"].contains(label),
         "{label}: {said}"
       );
       press(&mut a, &[KeyCode::Down]);
