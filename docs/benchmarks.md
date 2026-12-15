@@ -76,11 +76,11 @@ replays the disk's journal, and part of the stop's work moves into the start.
   kind of edit is made on the Mac 200 times, the next 0.1 s after the one before is served: a file
   written in place at the same size, saved by a temp file renamed over it, truncated and
   rewritten, a file made and then removed, a file nine folders down, five saves in a row, and
-  `git checkout` between two tags 216 files apart; then one save after the three servers sat
-  5 min with no edit and no request. The time runs from the edit's last call returning on the Mac
-  to the first answer with the new code, as median / worst; an edit not served in 10 s (30 s for a
-  checkout) is missed. Most of uvicorn's time is its own: it waits for 50 ms without events, then
-  starts Python again, which imports FastAPI from source.
+  `git checkout` between two tags 216 files apart; then five saves, each after the three servers
+  sat a minute with no edit and no request. The time runs from the edit's last call returning on
+  the Mac to the first answer with the new code, as median / worst; an edit not served in 10 s
+  (30 s for a checkout) is missed. Most of uvicorn's time is its own: it starts Python again,
+  which imports FastAPI from source.
 - `docker run`: `docker run --rm` of the bench image running `true`, 10 runs, timed on the Mac.
 - 1 GiB written: `dd if=/dev/zero bs=1M count=1024 conv=fsync` on the container's disk, 3 runs.
 - `docker build`: `--no-cache` of a small TypeScript app, `npm ci` with the npm cache from the

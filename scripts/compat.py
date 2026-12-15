@@ -1298,17 +1298,18 @@ def f22(t: Lab):
     return reloads(list(livereload.SERVERS), ["checkout"])
 
 
-@case("F23", "Dev servers follow a save after 3 minutes idle", "guard")
+@case("F23", "Dev servers follow a save after a minute idle", "guard")
 def f23(t: Lab):
+    """Three saves, each after a minute with no save and no request."""
     try:
         livereload.prepare(WORK / "reload")
         livereload.images()
-        found = livereload.idle(WORK / "reload", list(livereload.SERVERS), 180)
+        found = livereload.idle(WORK / "reload", list(livereload.SERVERS), 60, 3)
     except (RuntimeError, subprocess.TimeoutExpired) as e:
         raise Broken(trim(e)) from None
 
-    detail = ", ".join(f"{k} {'missed' if v is None else f'{v:.0f} ms'}" for k, v in found.items())
-    return None not in found.values(), f"a save after 180 s with no save and no request: {detail}"
+    detail = "; ".join(f"{k}: {livereload.stats(v)}" for k, v in found.items())
+    return all(None not in v for v in found.values()), f"each after 60 s idle: {detail}"
 
 
 # MARK: Socket and CLI

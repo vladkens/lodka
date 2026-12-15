@@ -361,27 +361,31 @@ def follow(root: Path, name: str, kinds: list[str], n: int, say: Callable = prin
     return found
 
 
-def idle(root: Path, names: list[str], secs: float) -> dict:
-    """A save after the servers sat `secs` with no edit and no request, each file's saved once
-    for the servers of it: the ms until each serves it, None for a missed one."""
+def idle(root: Path, names: list[str], secs: float, n: int = 1) -> dict:
+    """n saves, each after the servers sat `secs` with no edit and no request, a file's saved once
+    for the servers of it: the ms until each serves each, None for a missed one."""
     servers = [SERVERS[x] for x in names]
+    found: dict = {s.name: [] for s in servers}
     try:
         for s in servers:
             start(root, s)
 
         awake = [s for s in servers if ready(root, s)]
-        time.sleep(secs)
-        saved: dict = {}
-        for s in awake:
-            saved[s.ext] = saved.get(s.ext) or save(root, s, "truncate")
+        for _ in range(n):
+            time.sleep(secs)
+            saved: dict = {}
+            for s in awake:
+                saved[s.ext] = saved.get(s.ext) or save(root, s, "truncate")
 
-        with ThreadPoolExecutor() as pool:
-            ms = list(pool.map(lambda s: served(s, "truncate", saved[s.ext], 10), awake))
+            with ThreadPoolExecutor() as pool:
+                asks = [pool.submit(served, s, "truncate", saved[s.ext], 10) for s in awake]
+                for s, x in zip(awake, asks, strict=True):
+                    found[s.name].append(x.result())
     finally:
         for s in servers:
             stop(s)
 
-    return {s.name: None for s in servers} | {s.name: x for s, x in zip(awake, ms, strict=True)}
+    return {k: v or [None] * n for k, v in found.items()}
 
 
 def stats(ms: list[float | None]) -> str:

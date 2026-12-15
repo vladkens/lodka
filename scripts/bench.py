@@ -47,9 +47,10 @@ prints the results as Markdown.
 `reload` times live reload, into `results/reload-<machine>.json`: dev servers in containers with
 their code in `$BENCH` (FastAPI under `uvicorn --reload`, vite, and `inotifywait`), one at a
 time, through `--edits` edits of each kind made on the Mac (scripts/livereload.py says which),
-from each edit to the first answer with the new code, then one edit after the three sat `--idle`
-seconds. It takes about 25 minutes a VM, and skips the VMs it has measured. `--docker` measures
-the Docker that already runs under a context instead, any VM's, neither started nor stopped.
+from each edit to the first answer with the new code, then `--pauses` edits, each after the three
+sat `--idle` seconds. It takes about 40 minutes a VM, and skips the VMs it has measured. `--docker`
+measures the Docker that already runs under a context instead, any VM's, neither started nor
+stopped.
 
 Times inside the container come from a small node timer. What the bench makes in a VM (its
 container, the app's image, build cache) goes when its work there ends, or at the VM's next start
@@ -691,9 +692,9 @@ def idle_of(vm: Vm) -> dict:
     return r
 
 
-def live(edits: int, wait: float) -> dict:
+def live(edits: int, wait: float, pauses: int) -> dict:
     """Live reload in the Docker at hand: each dev server through the edits, by kind the ms of
-    each, None for a missed one; then an edit after all three sat idle."""
+    each, None for a missed one; then the edits after all three sat idle."""
     livereload.prepare(RELOAD)
     livereload.images(BENCH / "reload.tar")
     info = sh("docker", "info", "--format", "{{.ServerVersion}}|{{.KernelVersion}}")
@@ -702,9 +703,9 @@ def live(edits: int, wait: float) -> dict:
     for name in SERVERS:
         r["servers"][name] = livereload.follow(RELOAD, name, livereload.KINDS, edits, say)
 
-    for name, ms in livereload.idle(RELOAD, list(SERVERS), wait).items():
-        r["servers"][name]["idle"] = [ms]
-        say(f"{name} idle: {livereload.stats([ms])}")
+    for name, ms in livereload.idle(RELOAD, list(SERVERS), wait, pauses).items():
+        r["servers"][name]["idle"] = ms
+        say(f"{name} idle: {livereload.stats(ms)}")
 
     return r
 
@@ -1097,13 +1098,13 @@ def reload(args):
         if vm:
             vm.start()
             with inside(vm):
-                found = live(args.edits, args.idle)
+                found = live(args.edits, args.idle, args.pauses)
 
             vm.stop()
         else:
             os.environ.pop("DOCKER_HOST", None)
             os.environ["DOCKER_CONTEXT"] = name
-            found = live(args.edits, args.idle)
+            found = live(args.edits, args.idle, args.pauses)
 
         res["vms"][name] = {"version": version} | found
         save(res, "reload")
@@ -1166,7 +1167,8 @@ def main():
     x.add_argument("--vms", default="all", help=f"{every}, or all")
     x.add_argument("--docker", help="a Docker context that runs already, measured as it is")
     x.add_argument("--edits", type=int, default=200, help="of each kind, for each dev server")
-    x.add_argument("--idle", type=float, default=300, help="seconds idle before the last edit")
+    x.add_argument("--pauses", type=int, default=5, help="saves made after sitting idle")
+    x.add_argument("--idle", type=float, default=60, help="seconds idle before each of them")
     x.add_argument("--clean", action="store_true", help="measure these VMs again")
     x.set_defaults(fn=reload)
 

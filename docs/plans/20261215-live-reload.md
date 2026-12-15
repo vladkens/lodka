@@ -6,7 +6,7 @@ bench.py times a Mac edit seen by a tiny watcher (inotify and `stat`, 12–13 ms
 
 - Three dev servers, one at a time, each in a container with the project mounted from the Mac at its own path and its port on the Mac's localhost: FastAPI under `uvicorn --reload` (watchfiles), vite, and `inotifywait -m -r` feeding a small node server, which polls nothing and is the baseline. Each answers with the code as it last loaded it (uvicorn what it imported, vite its transformed modules, the baseline the files read at its last event), so an answer changes only once the server heard of the edit and read the new file. vite with its watcher off serves no edit, checked on the Mac.
 - The project holds FastAPI's own repository: the API imports it, all three watch its 3 300 files, and `git checkout` between 0.163.0 and 0.168.1 changes 216 of them at once. A stale file among them breaks the import.
-- The edits: a file written in place at the same size, saved by a temp file renamed over it, truncated and rewritten at another size, a file made and then removed, a file nine folders down, five saves in a row, the checkout, and a save after the servers sat five minutes with no edit and no request. 200 of each but the last, each made 0.1 s after the one before is served.
+- The edits: a file written in place at the same size, saved by a temp file renamed over it, truncated and rewritten at another size, a file made and then removed, a file nine folders down, five saves in a row, the checkout, and five saves, each after the servers sat a minute with no edit and no request. 200 of each but the last, each made 0.1 s after the one before is served.
 - An edit's time runs from its last call returning on the Mac to the first answer with the new code, asked for in a loop. One not served in 10 s (30 s for a checkout) is missed; after each kind's last edit the server must still answer with it a second later.
 - The same script on Linux itself (Ubuntu 26.04 on x86-64, Docker 29.1.3, the edits made on the machine the containers run on) is the control: what it misses there is the dev server's own. With no pause between edits vite missed two saves of five there, as on lodka: chokidar, its watcher, drops a file's change that comes within 50 ms of its last. Hence the 0.1 s.
 - Python writes no bytecode files in the container (`PYTHONDONTWRITEBYTECODE`, as Docker's Python images are often built): Python takes a source saved twice in one second at one size for the first save's bytecode, on any file system. uvicorn on the Mac itself, no VM, missed a third of such saves with bytecode on and none with it off.
@@ -27,7 +27,7 @@ Each link opened and its title read on 2026-12-15.
 
 ## Tasks
 
-- [ ] 1. `scripts/livereload.py`: the project, the servers, the edits; tried against uvicorn and vite on the Mac itself.
+- [x] 1. `scripts/livereload.py`: the project, the servers, the edits; tried against uvicorn and vite on the Mac itself.
 - [ ] 2. `bench.py reload`, `--docker`, its results file and tables.
 - [ ] 3. compat's F19–F23 and L6.
 - [ ] 4. On M2 with main's CI build: 200 edits of each kind for each server; the compat cases.
