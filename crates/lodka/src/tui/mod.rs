@@ -164,7 +164,8 @@ enum What {
   /// A tag, or the id of an image without one.
   RemoveImage(String),
   RemoveVolume(String),
-  Clean(Vec<Prune>),
+  /// What goes, and the bytes the build cache takes by itself.
+  Clean(Vec<Prune>, u64),
   StopVm,
 }
 
@@ -176,7 +177,7 @@ impl Job {
       What::Stop(_) | What::StopVm => "stopping…",
       What::Restart(_) => "restarting…",
       What::Remove(..) | What::RemoveImage(_) | What::RemoveVolume(_) => "deleting…",
-      What::Clean(_) => "cleaning…",
+      What::Clean(..) => "cleaning…",
     }
   }
 
@@ -194,8 +195,10 @@ impl Job {
       }
       What::RemoveImage(x) => d.remove_image(x).map(|()| format!("Deleted {name}")),
       What::RemoveVolume(x) => d.remove_volume(x).map(|()| format!("Deleted {name}")),
-      What::Clean(kinds) => {
-        let freed = kinds.iter().try_fold(0, |sum, &x| d.prune(x).map(|n| sum + n))?;
+      What::Clean(kinds, cache) => {
+        // for the build cache dockerd counts the layers images still hold: `cache` is without
+        let freed = |x| d.prune(x).map(|n| if x == Prune::Build { *cache } else { n });
+        let freed = kinds.iter().try_fold(0, |sum, &x| freed(x).map(|n| sum + n))?;
         Ok(format!("Cleaned {name}, freed {}", fmt_size(freed)))
       }
       What::StopVm => stop_vm(),
@@ -208,7 +211,7 @@ impl Job {
       What::Stop(_) | What::StopVm => "stop",
       What::Restart(_) => "restart",
       What::Remove(..) | What::RemoveImage(_) | What::RemoveVolume(_) => "delete",
-      What::Clean(_) => "clean",
+      What::Clean(..) => "clean",
     };
 
     format!("Cannot {verb} {}: {e}", self.name)
@@ -2181,10 +2184,11 @@ pub mod tests {
       ("Deleted backups", vec!["DELETE /volumes/backups".to_string()])
     );
 
-    // a clean says what Docker freed: containers first, so what they used goes too
+    // a clean says what Docker freed: containers first, so what they used goes too. Of the
+    // build cache's 21M, as dockerd counts, images still hold all but its own 12K
     let all = vec![Prune::Containers, Prune::Images, Prune::Volumes, Prune::Build];
-    let (n, said) = run(job(What::Clean(all), "all of these"));
-    assert_eq!(said, "Cleaned all of these, freed 29M");
+    let (n, said) = run(job(What::Clean(all, 12_288), "all of these"));
+    assert_eq!(said, "Cleaned all of these, freed 8M");
     let asked = since(n);
     let kinds: Vec<&str> = asked.iter().map(|x| x.split('?').next().unwrap()).collect();
     assert_eq!(
@@ -2209,7 +2213,7 @@ pub mod tests {
     for (what, verb) in [
       (What::Start(vec![]), "start"),
       (What::Restart(vec![]), "restart"),
-      (What::Clean(vec![]), "clean"),
+      (What::Clean(vec![], 0), "clean"),
       (What::StopVm, "stop"),
     ] {
       assert_eq!(job(what, "x").failed(&io::Error::other("no")), format!("Cannot {verb} x: no"));

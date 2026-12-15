@@ -153,7 +153,7 @@ impl App {
     }
 
     let n = x.goes.len();
-    let what = match x.label {
+    let goes = match x.label {
       ALL => x.goes.join(", ").replace("record", "cache record"),
       "Build cache" => x.going(),
       _ => format!("{n} {}: {}", plural(n, x.unit), x.goes.join(", ")),
@@ -161,18 +161,18 @@ impl App {
 
     let note = match x.label {
       "Volumes" => "Their data goes with them",
-      ALL if what.contains("volume") => "Volumes go with their data",
+      ALL if goes.contains("volume") => "Volumes go with their data",
       _ => "",
     };
 
-    let job =
-      Job { what: What::Clean(x.kinds.clone()), name: x.name.into(), rows: vec![x.label.into()] };
+    let what = What::Clean(x.kinds.clone(), all[0].frees);
+    let job = Job { what, name: x.name.into(), rows: vec![x.label.into()] };
     let size = format!("frees {}", fmt_size(x.frees));
     Ok(Confirm {
       ask: "Clean",
       name: x.name.into(),
       size,
-      what,
+      what: goes,
       note: note.into(),
       yes: "Clean",
       job,
@@ -305,14 +305,18 @@ mod tests {
     let (what, name, on) = job(&mut a, &[KeyCode::Enter]);
     assert_eq!(
       (what, name.as_str(), on),
-      (What::Clean(vec![Prune::Containers]), "stopped containers", vec!["Containers".to_string()])
+      (
+        What::Clean(vec![Prune::Containers], 12_288),
+        "stopped containers",
+        vec!["Containers".into()]
+      )
     );
 
     press(&mut a, &[KeyCode::Down, KeyCode::Char('в')]);
     let rows = screen(&mut a, 100);
     row(&rows, "╭─ Clean unused images? ─");
     row(&rows, "│  2 images: demo/built:1, busybox:musl ");
-    assert_eq!(job(&mut a, &[KeyCode::Char('y')]).0, What::Clean(vec![Prune::Images]));
+    assert_eq!(job(&mut a, &[KeyCode::Char('y')]).0, What::Clean(vec![Prune::Images], 12_288));
 
     // nothing to clean: said, not asked
     press(&mut a, &[KeyCode::Down, KeyCode::Char('d')]);
@@ -332,7 +336,7 @@ mod tests {
 
     let (what, name, _) = job(&mut a, &[KeyCode::Enter]);
     let all = vec![Prune::Containers, Prune::Images, Prune::Volumes, Prune::Build];
-    assert_eq!((what, name.as_str()), (What::Clean(all), "all of these"));
+    assert_eq!((what, name.as_str()), (What::Clean(all, 12_288), "all of these"));
 
     // a named volume never goes from here
     a.containers.clear();
