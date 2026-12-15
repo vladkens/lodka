@@ -225,10 +225,31 @@ impl Docker {
     match status {
       // one run with `--rm` goes by itself once it stops: gone already, or going
       404 => Ok(()),
-      409 if failed(status, &body).to_string().contains("already in progress") => {
-        self.call("POST", &format!("{path}/wait?condition=removed")).map(drop)
-      }
+      409 if failed(status, &body).to_string().contains("already in progress") => self.gone(id),
       400.. => Err(failed(status, &body)),
+      _ => Ok(()),
+    }
+  }
+
+  /// Waits until container `id`, on its way out, is removed; why it isn't, when dockerd says.
+  fn gone(&self, id: &str) -> io::Result<()> {
+    #[derive(Deserialize)]
+    struct Waited {
+      #[serde(rename = "Error")]
+      error: Option<Why>,
+    }
+
+    #[derive(Deserialize)]
+    struct Why {
+      #[serde(rename = "Message")]
+      message: String,
+    }
+
+    let (status, body) = self.call("POST", &format!("/containers/{id}/wait?condition=removed"))?;
+    match (status, serde_json::from_slice::<Waited>(&body)) {
+      (404, _) => Ok(()),
+      (400.., _) => Err(failed(status, &body)),
+      (_, Ok(Waited { error: Some(x) })) => Err(bad(x.message)),
       _ => Ok(()),
     }
   }
@@ -989,6 +1010,10 @@ pub mod tests {
       ("DELETE /containers/b", json("404 Not Found", r#"{"message":"No such container: b"}"#)),
       ("DELETE /containers/c", json("409 Conflict", going)),
       ("POST /containers/c/wait", json("200 OK", r#"{"StatusCode":137}"#)),
+      ("DELETE /containers/f", json("409 Conflict", going)),
+      ("POST /containers/f/wait", json("200 OK", r#"{"Error":{"Message":"its files are busy"}}"#)),
+      ("DELETE /containers/g", json("409 Conflict", going)),
+      ("POST /containers/g/wait", json("404 Not Found", r#"{"message":"No such container: g"}"#)),
       ("POST /containers/d/stop", json("404 Not Found", r#"{"message":"No such container: d"}"#)),
       ("DELETE /containers/e", json("409 Conflict", r#"{"message":"container e is paused"}"#)),
       ("POST ", empty("204 No Content")),
@@ -996,6 +1021,8 @@ pub mod tests {
     let d = &f.docker;
     assert!(["a", "b", "c", "d"].iter().all(|x| d.remove(x).is_ok()));
     assert_eq!(d.remove("e").unwrap_err().to_string(), "container e is paused");
+    assert_eq!(d.remove("f").unwrap_err().to_string(), "its files are busy");
+    assert!(d.remove("g").is_ok());
     let asked = f.asked();
     assert_eq!(asked[..2], ["POST /containers/a/stop", "DELETE /containers/a"]);
     assert_eq!(
