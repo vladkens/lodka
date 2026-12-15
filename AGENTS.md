@@ -69,3 +69,6 @@ what comes next `docs/roadmap.md`, the work under way `docs/plans/`.
 - Keep docs to `readme.md` (users), the rustdoc, `AGENTS.md`, `docs/benchmarks.md`,
   `docs/how-it-works.md`, the roadmap and the plans. No progress journals, run logs or
   disclaimer paragraphs.
+- `docs/how-it-works.md` is for people: short and plain, its first line naming the version it is
+  written for. It is written only in a release commit: don't edit it in feature work; what a
+  change does inside goes in the rustdoc.
