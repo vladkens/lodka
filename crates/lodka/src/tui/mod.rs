@@ -616,11 +616,14 @@ impl App {
         }
       }
       Msg::Df(Ok(x)) => {
-        (self.df, self.measuring) = (Some(x), false);
-        // a container's dialog, asked before its size was read, says it now
-        if self.tab == Tab::Containers && self.confirm.is_some() {
-          self.confirm = self.ask_container().ok().or(self.confirm.take());
+        // a dialog asked before the size was read says it now, of the containers it names
+        if let Some(Confirm { size, job, .. }) = &mut self.confirm
+          && let What::Remove(waves, _) = &job.what
+        {
+          *size = containers::written(Some(&x), &waves.concat());
         }
+
+        (self.df, self.measuring) = (Some(x), false);
       }
       Msg::Df(Err(e)) => {
         (self.measuring, self.failed) = (false, true);
@@ -2247,8 +2250,15 @@ pub mod tests {
     a.df = None;
     press(&mut a, &[KeyCode::Char('G'), KeyCode::Char('d')]);
     assert!(row(&screen(&mut a, 100), "╭─ Remove sick? ─").contains("────╮"));
+    let asked = a.confirm.as_ref().map(|x| x.job.what.clone());
+
+    // gone meanwhile, with the selection on another row: the dialog stays about `sick`
+    a.containers.retain(|x| x.name() != "sick");
+    screen(&mut a, 100);
+    assert_ne!(at(&mut a), "sick");
     settle(&mut a, t, |a| measured(&f) == 5 && !a.reads());
     assert!(row(&screen(&mut a, 100), "╭─ Remove sick? ─").contains("── 4K ─╮"));
+    assert_eq!(a.confirm.as_ref().map(|x| x.job.what.clone()), asked);
     assert_eq!((a.button, press(&mut a, &[KeyCode::Char('n')])), (0, Action::None));
   }
 

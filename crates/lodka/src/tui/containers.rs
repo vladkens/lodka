@@ -11,7 +11,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row as Cells};
 
-use super::docker::{self, CONFIG, Container, WORKDIR};
+use super::docker::{self, CONFIG, Container, Df, WORKDIR};
 use super::theme::{BORDER, DASH, DIM, dim, faint, heading, text, warn};
 use super::widgets::{
   fmt_age, fmt_size, fmt_time, hints, left, plural, right, shorten, shorten_end, tilde,
@@ -112,9 +112,7 @@ impl App {
   pub fn ask_container(&self) -> Result<Confirm, Span<'static>> {
     let (name, all) = self.picked().ok_or_else(Span::default)?;
     let ids: Vec<String> = all.iter().map(|x| x.id.clone()).collect();
-    let written = |id: &String| self.df.as_ref()?.containers.iter().find(|x| x.id == *id);
-    let size: i64 = ids.iter().filter_map(written).map(|x| x.size_rw.max(0)).sum();
-    let size = if self.df.is_some() { fmt_size(size as u64) } else { String::new() };
+    let size = written(self.df.as_ref(), &ids);
 
     let up = all.iter().any(|x| x.up());
     let (what, note) = match self.project() {
@@ -309,6 +307,14 @@ pub fn panel_height(width: u16) -> u16 {
 }
 
 /// A mount as the panel shows it: the Mac's folder, or the volume, and where it is inside.
+/// What the containers `ids` wrote, as their dialog says it: nothing until Docker's disk usage
+/// is read.
+pub fn written(df: Option<&Df>, ids: &[String]) -> String {
+  let Some(df) = df else { return String::new() };
+  let size = |id: &String| df.containers.iter().find(|x| x.id == *id).map(|x| x.size_rw.max(0));
+  fmt_size(ids.iter().filter_map(size).sum::<i64>() as u64)
+}
+
 fn mount(m: &docker::Mount) -> String {
   let from = match m.kind.as_str() {
     "volume" if m.name.len() == 64 => m.name[..12].to_string(),
