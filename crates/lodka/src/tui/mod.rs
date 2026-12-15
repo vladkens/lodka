@@ -1,0 +1,2211 @@
+// Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
+//! Terminal UI, what `lodka` alone opens: the containers by Compose project, the images, the
+//! volumes, what can be cleaned and the VM, a tab each, with the look and the keys of
+//! vladkens/dudl and vladkens/macmon. Requests to Docker run on threads of their own; this one
+//! draws and reads keys. A connection to Docker keeps the VM awake, so the UI holds one only
+//! while something runs or the person is at it (`App::step`).
+
+mod cleanup;
+mod containers;
+mod docker;
+mod images;
+mod logs;
+mod theme;
+mod vm;
+mod volumes;
+mod widgets;
+
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use docker::{Container, Df, Docker, Image, Prune, Sample, Volume};
+use logs::Logs;
+use ratatui::crossterm::event::{
+  self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+  KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{
+  EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::layout::{Constraint, Flex, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Cell, Clear, Padding, Paragraph, Row, Table};
+use ratatui::{DefaultTerminal, Frame};
+use theme::{DIM, SELECTED, TEXT, dim, faint, heading, key, text, warn};
+use vm::Vm;
+use widgets::{centered, fit, fmt_size, frame, hints, latin, left, right, rule, shorten_end};
+
+use crate::{dirs, exe};
+
+/// How long the UI keeps its connection to Docker after the last key or click with nothing
+/// running: the VM's own sleep time counts from when it lets go.
+const HOLD: Duration = Duration::from_secs(60);
+/// How long past its sleep time a VM awake means someone else uses it: the moments before the
+/// guest says it idles, and its power off.
+const GRACE: Duration = Duration::from_secs(30);
+/// How often the running containers' CPU and memory are read.
+const STATS: Duration = Duration::from_secs(2);
+/// Rows the selection moves for one step of the wheel.
+const WHEEL: usize = 3;
+/// Cells the name keeps on a narrow terminal: the other columns give way first.
+const NAME: u16 = 30;
+/// What a shell in a container runs: bash where the image has it.
+const SHELL: &str = "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi";
+const TABS: [(Tab, &str); 5] = [
+  (Tab::Containers, "Containers"),
+  (Tab::Images, "Images"),
+  (Tab::Volumes, "Volumes"),
+  (Tab::Cleanup, "Cleanup"),
+  (Tab::Vm, "VM"),
+];
+/// The help window: keys and what they do.
+const KEYS: &[(&str, &str)] = &[
+  ("1-5 tab", "a tab, the next one"),
+  ("↑↓ j k", "move; PgUp PgDn a page, g G to the ends"),
+  ("→ l enter", "a container's logs"),
+  ("← h esc", "back, close a panel or a window"),
+  ("space", "start or stop: container, project, VM"),
+  ("r", "restart a container or a project"),
+  ("d", "delete, or clean, after a confirmation"),
+  ("s", "sort by size, name, age"),
+  ("i", "info panel under the containers"),
+  ("e", "show the folder in Finder"),
+  ("o", "open the published port in the browser"),
+  ("c", "copy the name"),
+  ("x", "a shell in the container"),
+  ("? q", "this help, quit"),
+];
+const MOUSE: &[(&str, &str)] = &[
+  ("click", "a tab, a header sorts, a row selects"),
+  ("click again", "opens the selected row"),
+  ("wheel", "moves the selection"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tab {
+  Containers,
+  Images,
+  Volumes,
+  Cleanup,
+  Vm,
+}
+
+/// The order of the Images and the Volumes tabs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sort {
+  Size,
+  Name,
+  Age,
+}
+
+impl Sort {
+  fn next(self) -> Self {
+    match self {
+      Sort::Size => Sort::Name,
+      Sort::Name => Sort::Age,
+      Sort::Age => Sort::Size,
+    }
+  }
+
+  /// A header's text: the sorted column with its order.
+  fn head(self, of: Option<Sort>, name: &str) -> Span<'static> {
+    let (color, name) = match of {
+      Some(Sort::Size) if self == Sort::Size => (TEXT, format!("{name} ↓")),
+      Some(x) if self == x => (TEXT, format!("{name} ↑")),
+      _ => (DIM, name.into()),
+    };
+
+    Span::styled(name, Style::new().fg(color).add_modifier(Modifier::BOLD))
+  }
+}
+
+/// What a key asks for that the app's state alone can't do.
+#[derive(Debug, PartialEq)]
+pub enum Action {
+  None,
+  Quit,
+  Job(Job),
+  Reveal(PathBuf),
+  Copy(String),
+  /// The Mac's port to open in the browser.
+  Browse(u16),
+  /// A shell in the container of this id and name.
+  Shell(String, String),
+  StartVm,
+}
+
+/// What a key asks of Docker, or of the VM, done on a thread of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+  what: What,
+  /// What a message calls it.
+  name: String,
+  /// The rows that say it is being done, by their keys.
+  rows: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum What {
+  /// Containers by id, in the order to start them.
+  Start(Vec<String>),
+  Stop(Vec<String>),
+  Restart(Vec<String>),
+  /// Containers, and the networks of their project.
+  Remove(Vec<String>, Option<String>),
+  /// A tag, or the id of an image without one.
+  RemoveImage(String),
+  RemoveVolume(String),
+  Clean(Vec<Prune>),
+  StopVm,
+}
+
+impl Job {
+  /// What its rows say while it runs.
+  fn doing(&self) -> &'static str {
+    match self.what {
+      What::Start(_) => "starting…",
+      What::Stop(_) | What::StopVm => "stopping…",
+      What::Restart(_) => "restarting…",
+      What::Remove(..) | What::RemoveImage(_) | What::RemoveVolume(_) => "deleting…",
+      What::Clean(_) => "cleaning…",
+    }
+  }
+
+  /// Does it; what to say once done, nothing when the rows say it themselves.
+  fn run(&self, d: &Docker) -> io::Result<String> {
+    let name = &self.name;
+    match &self.what {
+      What::Start(ids) => ids.iter().try_for_each(|x| d.start(x)).map(|()| String::new()),
+      What::Stop(ids) => d.each(ids, Docker::stop).map(|()| String::new()),
+      What::Restart(ids) => ids.iter().try_for_each(|x| d.restart(x)).map(|()| String::new()),
+      What::Remove(ids, project) => {
+        d.each(ids, Docker::remove)?;
+        project.iter().try_for_each(|x| d.remove_networks(x))?;
+        Ok(format!("Deleted {name}"))
+      }
+      What::RemoveImage(x) => d.remove_image(x).map(|()| format!("Deleted {name}")),
+      What::RemoveVolume(x) => d.remove_volume(x).map(|()| format!("Deleted {name}")),
+      What::Clean(kinds) => {
+        let freed = kinds.iter().try_fold(0, |sum, &x| d.prune(x).map(|n| sum + n))?;
+        Ok(format!("Cleaned {name}, freed {}", fmt_size(freed)))
+      }
+      What::StopVm => stop_vm(),
+    }
+  }
+
+  fn failed(&self, e: &io::Error) -> String {
+    let verb = match self.what {
+      What::Start(_) => "start",
+      What::Stop(_) | What::StopVm => "stop",
+      What::Restart(_) => "restart",
+      What::Remove(..) | What::RemoveImage(_) | What::RemoveVolume(_) => "delete",
+      What::Clean(_) => "clean",
+    };
+
+    format!("Cannot {verb} {}: {e}", self.name)
+  }
+}
+
+/// What the threads that talk to Docker send back.
+enum Msg {
+  /// Docker's events come on connection `n`: nothing is missed from now on.
+  Linked(u64),
+  /// An event on connection `n` changed what the lists show.
+  Changed(u64),
+  /// Connection `n` to the events closed.
+  Gone(u64),
+  Lists(io::Result<(Vec<Container>, Vec<Image>, Vec<Volume>)>),
+  Df(io::Result<Df>),
+  Stats(Vec<(String, Sample)>),
+  Done(Job, io::Result<String>),
+}
+
+/// What the UI does next about its connection to Docker.
+#[derive(Debug, PartialEq)]
+enum Step {
+  Stay,
+  Connect,
+  LetGo,
+}
+
+/// The connection to Docker's events, which the UI holds only while it is of use.
+struct Link {
+  /// The open connection, shut to let go.
+  events: Option<UnixStream>,
+  /// The number of the last connection: an older one's messages are dropped.
+  n: u64,
+  /// The last key or click, or when the UI last connected.
+  used: Instant,
+  /// When the UI let go, or lost the connection.
+  left: Option<Instant>,
+  /// A key or a click came with no connection, or the VM woke for someone else.
+  wanted: bool,
+}
+
+/// Where the last frame put what a click hits.
+#[derive(Default)]
+struct Hits {
+  tabs: Vec<(Tab, Rect)>,
+  heads: Vec<(Sort, Rect)>,
+  rows: Rect,
+  /// The dialog's buttons: yes, no.
+  buttons: [Rect; 2],
+  /// The open help window.
+  window: Rect,
+}
+
+/// A tab's rows: the selected one by its key, so it stays as the list changes under it.
+struct List {
+  sel: String,
+  /// The selection stays on the first row, whichever it becomes, until a move.
+  top: bool,
+  /// Where the selection is: the row that takes its place is selected when it goes.
+  pos: usize,
+  offset: usize,
+}
+
+impl List {
+  fn new() -> Self {
+    Self { sel: String::new(), top: true, pos: 0, offset: 0 }
+  }
+
+  /// Keeps the selection in `keys`, the rows now.
+  fn refresh(&mut self, keys: &[String]) {
+    match keys.iter().position(|x| *x == self.sel) {
+      Some(i) if !self.top => self.pos = i,
+      _ => {
+        self.pos = if self.top { 0 } else { self.pos.min(keys.len().saturating_sub(1)) };
+        self.sel = keys.get(self.pos).cloned().unwrap_or_default();
+      }
+    }
+  }
+
+  fn select(&mut self, keys: &[String], pos: usize) {
+    self.top = false;
+    self.pos = pos.min(keys.len().saturating_sub(1));
+    self.sel = keys.get(self.pos).cloned().unwrap_or_default();
+  }
+}
+
+/// The dialog before a delete or a clean.
+pub struct Confirm {
+  /// `Remove` or `Clean`, and what, on the left of the title.
+  ask: &'static str,
+  name: String,
+  /// On its right: the size, or what a clean frees.
+  size: String,
+  /// What goes.
+  what: String,
+  /// What else to know, on a line of its own; none for most.
+  note: String,
+  /// The first button: `Delete` or `Clean`.
+  yes: &'static str,
+  job: Job,
+}
+
+pub struct App {
+  docker: Docker,
+  tx: Sender<Msg>,
+  rx: Receiver<Msg>,
+  tab: Tab,
+  /// The VM as its files say, and the settings and folders its tab shows.
+  vm: Vm,
+  info: vm::Info,
+  /// The time ages count from, in seconds since 1970.
+  at: i64,
+  containers: Vec<Container>,
+  images: Vec<Image>,
+  volumes: Vec<Volume>,
+  /// What takes the disk; dockerd takes a while to measure it, so it comes after the lists.
+  df: Option<Df>,
+  /// The lists were read from the running VM.
+  loaded: bool,
+  /// The last sample of each running container, and its load since the one before.
+  stats: HashMap<String, (Sample, Option<f64>)>,
+  lists: [List; 5],
+  /// Rows of a page, in the last frame.
+  page: usize,
+  sort: Sort,
+  /// The rows a job works on, with what they say meanwhile.
+  busy: HashMap<String, &'static str>,
+  jobs: usize,
+  /// A read of the lists is on its way; another follows it when something changed meanwhile.
+  reading: bool,
+  stale: bool,
+  sampling: bool,
+  sampled: Instant,
+  link: Link,
+  confirm: Option<Confirm>,
+  /// The dialog's selected button: yes, no.
+  button: usize,
+  msg: Span<'static>,
+  hits: Hits,
+  /// The info panel under the containers, while it is open; it follows the selection.
+  panel: bool,
+  help: bool,
+  /// The logs open over the tabs.
+  logs: Option<Logs>,
+}
+
+impl App {
+  fn new(docker: Docker, vm: Vm, info: vm::Info, now: Instant) -> Self {
+    let (tx, rx) = mpsc::channel();
+    // the start is the person at the UI: a sleeping VM wakes for it
+    let link = Link { events: None, n: 0, used: now, left: None, wanted: true };
+    Self {
+      docker,
+      tx,
+      rx,
+      tab: if vm == Vm::Stopped { Tab::Vm } else { Tab::Containers },
+      vm,
+      info,
+      at: wall(),
+      containers: vec![],
+      images: vec![],
+      volumes: vec![],
+      df: None,
+      loaded: false,
+      stats: HashMap::new(),
+      lists: [List::new(), List::new(), List::new(), List::new(), List::new()],
+      page: 10,
+      sort: Sort::Size,
+      busy: HashMap::new(),
+      jobs: 0,
+      reading: false,
+      stale: false,
+      sampling: false,
+      sampled: now,
+      link,
+      confirm: None,
+      button: 0,
+      msg: Span::default(),
+      hits: Hits::default(),
+      panel: false,
+      help: false,
+      logs: None,
+    }
+  }
+
+  // MARK: Docker
+
+  /// Containers whose processes are there: the VM is awake for them anyway.
+  fn running(&self) -> usize {
+    self.containers.iter().filter(|x| x.up()).count()
+  }
+
+  /// What to do about the connection to Docker at `now`. An open one keeps the VM awake, so with
+  /// nothing running the UI holds it for `HOLD` after the last key or click, then asks nothing
+  /// until a key, a click, or the VM awake for someone else. With sleep off it just holds.
+  fn step(&self, now: Instant) -> Step {
+    let held = self.link.events.is_some();
+    let sleep = self.info.conf.sleep;
+    match self.vm {
+      Vm::Stopped if held => Step::LetGo,
+      Vm::Stopped => Step::Stay,
+      _ if held => {
+        let idle = now.saturating_duration_since(self.link.used) >= HOLD;
+        let busy = self.running() > 0 || self.jobs > 0 || self.reading;
+        if idle && !busy && sleep.is_some() { Step::LetGo } else { Step::Stay }
+      }
+      // Docker isn't up yet: the VM's state says when
+      Vm::Starting => Step::Stay,
+      _ if self.link.wanted => Step::Connect,
+      // awake past its sleep time: someone else keeps it up, and may have started containers
+      Vm::Up => match (self.link.left, sleep) {
+        (Some(t), Some(x)) if now.saturating_duration_since(t) >= x + GRACE => Step::Connect,
+        _ => Step::Stay,
+      },
+      Vm::Asleep => Step::Stay,
+    }
+  }
+
+  /// A key or a click: the person is at the UI, which asks Docker again if it had let go.
+  fn touch(&mut self, now: Instant) {
+    self.link.used = now;
+    self.link.wanted = self.link.events.is_none();
+  }
+
+  /// The VM's state as its files say now. One awake again for someone else is read again; a
+  /// stopped one has nothing to show.
+  fn see(&mut self, vm: Vm) {
+    if vm == self.vm {
+      return;
+    }
+
+    if vm == Vm::Up && self.link.events.is_none() {
+      self.link.wanted = true;
+    }
+
+    if vm == Vm::Stopped {
+      (self.containers, self.images, self.volumes) = (vec![], vec![], vec![]);
+      (self.df, self.loaded) = (None, false);
+      self.stats.clear();
+    }
+
+    self.vm = vm;
+  }
+
+  /// Connects to Docker's events, then reads everything once they come: no change is missed
+  /// between the two. The request waits on its thread while a sleeping VM wakes.
+  fn connect(&mut self, now: Instant) {
+    (self.link.wanted, self.link.used) = (false, now);
+    let stream = self.docker.dial().and_then(|s| Ok((s.try_clone()?, s)));
+    let (mine, s) = match stream {
+      Ok(x) => x,
+      Err(e) => {
+        self.link.left = Some(now);
+        self.msg = warn(format!("Docker's socket: {e}"));
+        return;
+      }
+    };
+
+    self.link.n += 1;
+    self.link.events = Some(mine);
+    let (n, tx) = (self.link.n, self.tx.clone());
+    thread::spawn(move || {
+      if let Ok(lines) = docker::events(s) {
+        let _ = tx.send(Msg::Linked(n));
+        for line in lines.map_while(Result::ok) {
+          if docker::matters(&line) && tx.send(Msg::Changed(n)).is_err() {
+            return;
+          }
+        }
+      }
+
+      let _ = tx.send(Msg::Gone(n));
+    });
+  }
+
+  fn let_go(&mut self, now: Instant) {
+    if let Some(s) = self.link.events.take() {
+      let _ = s.shutdown(Shutdown::Both);
+    }
+
+    self.link.left = Some(now);
+  }
+
+  /// Reads the lists, then the disk usage, on a thread; once more after it when asked meanwhile.
+  fn read(&mut self) {
+    if self.reading {
+      self.stale = true;
+      return;
+    }
+
+    (self.reading, self.stale) = (true, false);
+    let (d, tx, at) = (self.docker.clone(), self.tx.clone(), self.at);
+    thread::spawn(move || {
+      let lists = || Ok((d.containers(at)?, d.images()?, d.volumes()?));
+      let lists = lists();
+      let df = lists.is_ok().then(|| d.df());
+      let _ = tx.send(Msg::Lists(lists));
+      if let Some(df) = df {
+        let _ = tx.send(Msg::Df(df));
+      }
+    });
+  }
+
+  /// Reads the CPU time and memory of the running containers on a thread.
+  fn sample(&mut self, now: Instant) {
+    (self.sampling, self.sampled) = (true, now);
+    let ids: Vec<String> =
+      self.containers.iter().filter(|x| x.up()).map(|x| x.id.clone()).collect();
+    let (d, tx) = (self.docker.clone(), self.tx.clone());
+    thread::spawn(move || {
+      let read = |id: String| d.stats(&id).ok().map(|x| (id, x));
+      let _ = tx.send(Msg::Stats(ids.into_iter().filter_map(read).collect()));
+    });
+  }
+
+  /// Runs a job on a thread; its rows say what is being done until it ends.
+  pub fn spawn(&mut self, job: Job) {
+    self.jobs += 1;
+    self.busy.extend(job.rows.iter().map(|x| (x.clone(), job.doing())));
+    let (d, tx) = (self.docker.clone(), self.tx.clone());
+    thread::spawn(move || {
+      let res = job.run(&d);
+      let _ = tx.send(Msg::Done(job, res));
+    });
+  }
+
+  fn take(&mut self, msg: Msg, now: Instant) {
+    match msg {
+      Msg::Linked(n) | Msg::Changed(n) if n == self.link.n => self.read(),
+      Msg::Gone(n) if n == self.link.n && self.link.events.is_some() => self.let_go(now),
+      Msg::Linked(_) | Msg::Changed(_) | Msg::Gone(_) => {}
+      Msg::Lists(Ok((containers, images, volumes))) => {
+        (self.containers, self.images, self.volumes) = (containers, images, volumes);
+        self.loaded = true;
+
+        // the numbers of what stopped go; logs that ended read on when their container runs
+        let up = |id: &String| self.containers.iter().any(|x| x.id == *id && x.up());
+        self.stats = std::mem::take(&mut self.stats).into_iter().filter(|x| up(&x.0)).collect();
+        self.follow_logs();
+      }
+      Msg::Lists(Err(e)) => {
+        self.reading = false;
+        self.msg = warn(format!("Docker: {e}"));
+      }
+      Msg::Df(df) => {
+        self.reading = false;
+        match df {
+          Ok(x) => self.df = Some(x),
+          Err(e) => self.msg = warn(format!("Docker's disk usage: {e}")),
+        }
+
+        if self.stale {
+          self.read();
+        }
+      }
+      Msg::Stats(samples) => {
+        self.sampling = false;
+        for (id, x) in samples {
+          let before = self.stats.get(&id);
+          let load = before.and_then(|b| x.load(&b.0)).or(before.and_then(|b| b.1));
+          self.stats.insert(id, (x, load));
+        }
+      }
+      Msg::Done(job, res) => {
+        self.jobs = self.jobs.saturating_sub(1);
+        job.rows.iter().for_each(|x| _ = self.busy.remove(x));
+
+        // a job that ends is the UI in use: its result is read before the UI lets go
+        self.link.used = now;
+        self.msg = match res {
+          Ok(said) => faint(said),
+          Err(e) => warn(job.failed(&e)),
+        };
+
+        if self.link.events.is_some() {
+          self.read();
+        }
+      }
+    }
+  }
+
+  /// A frame's work off the screen: what the threads sent, the connection, the samples.
+  pub fn tick(&mut self, now: Instant) {
+    while let Ok(msg) = self.rx.try_recv() {
+      self.take(msg, now);
+    }
+
+    if let Some(logs) = &mut self.logs {
+      logs.pump();
+    }
+
+    match self.step(now) {
+      Step::Connect => self.connect(now),
+      Step::LetGo => self.let_go(now),
+      Step::Stay => {}
+    }
+
+    // CPU and memory of what runs, while the Containers tab shows them
+    let shown = self.tab == Tab::Containers && self.logs.is_none();
+    let due = now.saturating_duration_since(self.sampled) >= STATS;
+    if self.link.events.is_some() && shown && self.running() > 0 && !self.sampling && due {
+      self.sample(now);
+    }
+  }
+
+  /// Whether a thread may have something for the next frame soon.
+  fn live(&self) -> bool {
+    self.link.events.is_some() || self.jobs > 0 || self.reading || self.logs.is_some()
+  }
+
+  // MARK: Keys
+
+  /// The keys of the current tab's rows, in their order.
+  fn keys(&self) -> Vec<String> {
+    match self.tab {
+      Tab::Containers => containers::rows(&self.containers).iter().map(|x| x.key()).collect(),
+      Tab::Images => self.image_rows().into_iter().map(|x| x.key).collect(),
+      Tab::Volumes => self.volume_rows().into_iter().map(|x| x.name).collect(),
+      Tab::Cleanup => self.cleans().iter().map(|x| x.label.to_string()).collect(),
+      Tab::Vm => (0..self.info.fields(self.vm).len()).map(|i| i.to_string()).collect(),
+    }
+  }
+
+  fn list(&mut self) -> &mut List {
+    &mut self.lists[self.tab as usize]
+  }
+
+  /// The key of the selected row.
+  fn sel(&self) -> &str {
+    &self.lists[self.tab as usize].sel
+  }
+
+  pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+    let code = match key.code {
+      KeyCode::Char(c) => KeyCode::Char(latin(c)),
+      x => x,
+    };
+
+    // one key does one thing everywhere: q quits from a window too, Esc closes it
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if code == KeyCode::Char('q') || code == KeyCode::Char('c') && ctrl {
+      return Action::Quit;
+    }
+
+    self.touch(now);
+    if let Some(logs) = &mut self.logs {
+      if logs.handle_key(code) {
+        self.logs = None;
+      }
+
+      return Action::None;
+    }
+
+    if self.confirm.is_some() {
+      match code {
+        KeyCode::Char('y') => return self.press(0),
+        KeyCode::Enter => return self.press(self.button),
+        KeyCode::Char('n') | KeyCode::Esc => self.confirm = None,
+        KeyCode::Left | KeyCode::Char('h') => self.button = 0,
+        KeyCode::Right | KeyCode::Char('l') => self.button = 1,
+        _ => {}
+      }
+
+      return Action::None;
+    }
+
+    if self.help {
+      if let KeyCode::Char('?') | KeyCode::Esc = code {
+        self.help = false;
+      }
+
+      return Action::None;
+    }
+
+    self.msg = Span::default();
+    let keys = self.keys();
+    let page = self.page;
+    let list = self.list();
+    list.refresh(&keys);
+    let pos = list.pos;
+    let at = TABS.iter().position(|x| x.0 == self.tab).unwrap_or(0);
+    match code {
+      KeyCode::Up | KeyCode::Char('k') => self.list().select(&keys, pos.saturating_sub(1)),
+      KeyCode::Down | KeyCode::Char('j') => self.list().select(&keys, pos + 1),
+      KeyCode::PageUp => self.list().select(&keys, pos.saturating_sub(page)),
+      KeyCode::PageDown => self.list().select(&keys, pos + page),
+      KeyCode::Char('g') => self.list().select(&keys, 0),
+      KeyCode::Char('G') => self.list().select(&keys, usize::MAX),
+      KeyCode::Char(c @ '1'..='5') => self.tab = TABS[c as usize - '1' as usize].0,
+      KeyCode::Tab => self.tab = TABS[(at + 1) % TABS.len()].0,
+      KeyCode::BackTab => self.tab = TABS[(at + TABS.len() - 1) % TABS.len()].0,
+      KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter => self.open(),
+      KeyCode::Esc => self.panel = false,
+      KeyCode::Char(' ') => return self.toggle(),
+      KeyCode::Char('r') => return self.restart(),
+      KeyCode::Char('d') => self.ask(),
+      KeyCode::Char('s') if self.sorts() => self.sort = self.sort.next(),
+      KeyCode::Char('i') if self.tab == Tab::Containers => self.panel = !self.panel,
+      KeyCode::Char('e') => return self.finder(),
+      KeyCode::Char('o') => return self.browser(),
+      KeyCode::Char('c') => return self.copy(),
+      KeyCode::Char('x') => return self.shell(),
+      KeyCode::Char('?') => self.help = true,
+      _ => {}
+    }
+
+    Action::None
+  }
+
+  /// A click on a tab switches to it, on a header sorts by it, on a row selects it, on the
+  /// selected row opens it; the wheel moves the selection, or scrolls the logs; in the dialog
+  /// a click presses a button, outside the help window it closes it.
+  pub fn handle_mouse(&mut self, m: MouseEvent, now: Instant) -> Action {
+    let at = Position::new(m.column, m.row);
+    let wheel = match m.kind {
+      MouseEventKind::ScrollUp => -(WHEEL as isize),
+      MouseEventKind::ScrollDown => WHEEL as isize,
+      MouseEventKind::Down(MouseButton::Left) => 0,
+      _ => return Action::None,
+    };
+
+    self.touch(now);
+    if let Some(logs) = &mut self.logs {
+      logs.scroll(wheel);
+      return Action::None;
+    }
+
+    if self.confirm.is_some() {
+      return match self.hits.buttons.iter().position(|x| x.contains(at)) {
+        Some(i) if wheel == 0 => self.press(i),
+        _ => Action::None,
+      };
+    }
+
+    if self.help {
+      if wheel == 0 && !self.hits.window.contains(at) {
+        self.help = false;
+      }
+
+      return Action::None;
+    }
+
+    self.msg = Span::default();
+    let keys = self.keys();
+    let rows = self.hits.rows;
+    let tab = self.hits.tabs.iter().find(|x| x.1.contains(at)).map(|x| x.0);
+    let head = self.hits.heads.iter().find(|x| x.1.contains(at)).map(|x| x.0);
+
+    let list = self.list();
+    list.refresh(&keys);
+    if wheel != 0 {
+      let pos = list.pos.saturating_add_signed(wheel);
+      list.select(&keys, pos);
+    } else if let Some(tab) = tab {
+      self.tab = tab;
+    } else if let Some(sort) = head {
+      self.sort = sort;
+    } else if rows.contains(at) {
+      let i = list.offset + usize::from(at.y - rows.y);
+      match keys.get(i) {
+        Some(x) if *x == list.sel => self.open(),
+        Some(_) => list.select(&keys, i),
+        None => {}
+      }
+    }
+
+    Action::None
+  }
+
+  /// Whether the tab's rows have an order to choose.
+  fn sorts(&self) -> bool {
+    matches!(self.tab, Tab::Images | Tab::Volumes)
+  }
+
+  /// Opens the selected row: a container's logs, a clean's confirmation.
+  fn open(&mut self) {
+    match self.tab {
+      Tab::Containers => self.open_logs(),
+      Tab::Cleanup => self.ask(),
+      _ => {}
+    }
+  }
+
+  fn open_logs(&mut self) {
+    let Some(c) = self.containers.iter().find(|x| x.id == self.sel()) else { return };
+    match Logs::open(&self.docker, &c.id, c.name()) {
+      Ok(x) => self.logs = Some(x),
+      Err(e) => self.msg = warn(format!("Cannot read the logs of {}: {e}", c.name())),
+    }
+  }
+
+  /// Logs whose stream ended with their container read on once it runs again.
+  fn follow_logs(&mut self) {
+    let Some(logs) = &self.logs else { return };
+    let runs = self.containers.iter().any(|x| x.id == logs.id && x.state == "running");
+    if logs.ended()
+      && runs
+      && let Ok(x) = Logs::open(&self.docker, &logs.id, &logs.name)
+    {
+      self.logs = Some(x);
+    }
+  }
+
+  /// Space: starts or stops the selected container, project or the VM.
+  fn toggle(&mut self) -> Action {
+    match self.tab {
+      Tab::Containers => {
+        let Some((name, all)) = self.picked() else { return Action::None };
+        let (up, down): (Vec<&Container>, Vec<&Container>) = all.iter().partition(|x| x.up());
+        let what = match up.is_empty() {
+          true => What::Start(docker::ordered(&down)),
+          false => What::Stop(up.iter().map(|x| x.id.clone()).collect()),
+        };
+
+        self.job(what, name)
+      }
+      Tab::Vm => match self.vm {
+        Vm::Stopped => Action::StartVm,
+        // the key woke it
+        Vm::Asleep => Action::None,
+        Vm::Up | Vm::Starting if self.busy.contains_key("0") => Action::None,
+        Vm::Up | Vm::Starting => {
+          let (what, name, rows) = (What::StopVm, "the VM".into(), vec!["0".into()]);
+          Action::Job(Job { what, name, rows })
+        }
+      },
+      _ => Action::None,
+    }
+  }
+
+  fn restart(&mut self) -> Action {
+    let picked = if self.tab == Tab::Containers { self.picked() } else { None };
+    let Some((name, all)) = picked else { return Action::None };
+    self.job(What::Restart(docker::ordered(&all)), name)
+  }
+
+  /// The job on the selected row of the Containers tab, unless one works on it already.
+  fn job(&self, what: What, name: String) -> Action {
+    let Some((_, all)) = self.picked() else { return Action::None };
+    let mut rows: Vec<String> = all.iter().map(|x| x.id.clone()).collect();
+    rows.push(self.sel().to_string());
+    rows.dedup();
+    match rows.iter().any(|x| self.busy.contains_key(x)) {
+      true => Action::None,
+      false => Action::Job(Job { what, name, rows }),
+    }
+  }
+
+  /// `d`, and Enter on a clean: asks before a delete, or says why there is nothing to ask.
+  fn ask(&mut self) {
+    let asked = match self.tab {
+      Tab::Containers => self.ask_container(),
+      Tab::Images => self.ask_image(),
+      Tab::Volumes => self.ask_volume(),
+      Tab::Cleanup => self.ask_clean(),
+      Tab::Vm => return,
+    };
+
+    match asked {
+      Ok(x) if x.job.rows.iter().any(|x| self.busy.contains_key(x)) => {}
+      Ok(x) => (self.confirm, self.button) = (Some(x), 0),
+      Err(why) => self.msg = why,
+    }
+  }
+
+  /// What button `i` of the dialog does: yes or no.
+  fn press(&mut self, i: usize) -> Action {
+    match self.confirm.take() {
+      Some(x) if i == 0 => Action::Job(x.job),
+      _ => Action::None,
+    }
+  }
+
+  fn finder(&mut self) -> Action {
+    let found = match self.tab {
+      Tab::Containers => self.folder(),
+      Tab::Vm => {
+        let at = self.lists[Tab::Vm as usize].pos;
+        match self.info.fields(self.vm).into_iter().nth(at).and_then(|x| x.path) {
+          Some(x) if x.exists() => Ok(x),
+          Some(x) => Err(faint(format!("{} is not there", widgets::tilde(&x)))),
+          None => return Action::None,
+        }
+      }
+      _ => return Action::None,
+    };
+
+    match found {
+      Ok(x) => Action::Reveal(x),
+      Err(why) => {
+        self.msg = why;
+        Action::None
+      }
+    }
+  }
+
+  fn browser(&mut self) -> Action {
+    let c = self.containers.iter().find(|x| x.id == self.sel());
+    let Some(c) = c.filter(|_| self.tab == Tab::Containers) else { return Action::None };
+    match c.web() {
+      Some(port) => Action::Browse(port),
+      None => {
+        self.msg = faint(format!("{} publishes no TCP port", c.name()));
+        Action::None
+      }
+    }
+  }
+
+  fn copy(&mut self) -> Action {
+    let name = match self.tab {
+      Tab::Containers => self.picked().map(|x| x.0),
+      Tab::Images => self.image_rows().into_iter().find(|x| x.key == self.sel()).map(|x| x.target),
+      Tab::Volumes => Some(self.sel().to_string()).filter(|x| !x.is_empty()),
+      _ => None,
+    };
+
+    let Some(name) = name else { return Action::None };
+    self.msg = faint("Copied");
+    Action::Copy(name)
+  }
+
+  fn shell(&mut self) -> Action {
+    let c = self.containers.iter().find(|x| x.id == self.sel());
+    let Some(c) = c.filter(|_| self.tab == Tab::Containers) else { return Action::None };
+    if c.state != "running" {
+      self.msg = faint(format!("{} is not running", c.name()));
+      return Action::None;
+    }
+
+    Action::Shell(c.id.clone(), c.name().to_string())
+  }
+
+  // MARK: Drawing
+
+  /// The tabs for the top line, and where each is from the line's start; without `names`
+  /// only the current tab has its name.
+  fn tabs(&self, names: bool) -> (Vec<Span<'static>>, Vec<(Tab, u16, u16)>) {
+    let (mut spans, mut at, mut places) = (vec![], 0, vec![]);
+    for (i, &(tab, name)) in TABS.iter().enumerate() {
+      let mut cell = vec![key((i + 1).to_string())];
+      match tab == self.tab {
+        true => cell.push(heading(format!(" {name}"))),
+        false if names => cell.push(faint(format!(" {name}"))),
+        false => {}
+      }
+
+      if i > 0 {
+        spans.push(text("  "));
+        at += 2;
+      }
+
+      let w = cell.iter().map(Span::width).sum::<usize>() as u16;
+      places.push((tab, at, w));
+      at += w;
+      spans.extend(cell);
+    }
+
+    (spans, places)
+  }
+
+  /// The hints of the bottom line: help first, then quit and the keys used most on the tab,
+  /// when it has rows for them.
+  fn hints(&self) -> Vec<(&'static str, &'static str)> {
+    let mut out = vec![("?", ""), ("q", "quit")];
+    if self.blank().is_some() {
+      return out;
+    }
+
+    match self.tab {
+      Tab::Containers => {
+        let up = self.picked().is_some_and(|x| x.1.iter().any(|c| c.up()));
+        out.push(("space", if up { "stop" } else { "start" }));
+        out.extend([("r", "restart"), ("d", "delete"), ("→", "logs")]);
+      }
+      Tab::Images | Tab::Volumes => out.extend([("d", "delete"), ("s", "sort")]),
+      Tab::Cleanup => out.push(("d", "clean")),
+      Tab::Vm => {
+        let space = match self.vm {
+          Vm::Stopped => "start",
+          Vm::Asleep => "wake",
+          Vm::Up | Vm::Starting => "stop",
+        };
+
+        out.extend([("space", space), ("e", "Finder")]);
+      }
+    }
+
+    out
+  }
+
+  /// Why the tab has no rows to show, if so.
+  fn blank(&self) -> Option<&'static str> {
+    let empty = match self.tab {
+      Tab::Vm => return None,
+      Tab::Containers => self.containers.is_empty().then_some("no containers"),
+      Tab::Images => self.images.is_empty().then_some("no images"),
+      Tab::Volumes => self.volumes.is_empty().then_some("no volumes"),
+      Tab::Cleanup => None,
+    };
+
+    let asked = self.reading || self.link.events.is_some() || self.link.wanted;
+    match self.vm {
+      Vm::Stopped => Some("the VM is stopped: space on the VM tab starts it"),
+      _ if self.loaded => empty,
+      _ if !asked => Some("Docker does not answer: any key asks again"),
+      Vm::Asleep => Some("the VM is waking…"),
+      Vm::Starting => Some("the VM is starting…"),
+      Vm::Up => Some("reading…"),
+    }
+  }
+
+  pub fn draw(&mut self, f: &mut Frame) {
+    if let Some(logs) = &mut self.logs {
+      let state = match self.containers.iter().find(|x| x.id == logs.id) {
+        Some(c) => containers::state(c, self.at),
+        None => vec![dim("removed")],
+      };
+
+      logs.draw(f, state);
+      return;
+    }
+
+    let area = f.area();
+    let width = usize::from(area.width);
+    let keys = self.keys();
+    self.list().refresh(&keys);
+
+    // top: the tabs left, `lodka vX` right, as dudl and macmon; the version gives way first,
+    // then the names of the other tabs
+    let version = format!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    let wide = self.tabs(true).0.iter().map(Span::width).sum::<usize>();
+    let version = if 8 + wide + version.len() <= width { version } else { String::new() };
+    let room = width.saturating_sub(8 + version.len());
+    let (tabs, places) = self.tabs(wide <= room);
+    let tabs = fit(tabs, room);
+
+    // bottom left the VM with its sizes, or a message; the sizes give way to the hints
+    // the last hints give way on a narrow terminal, and to a message
+    let mut items = self.hints();
+    let said = self.msg.width();
+    let fits = |items: &[(&'static str, &'static str)]| {
+      let hints = hints(items).iter().map(Span::width).sum::<usize>();
+      hints + 5 <= width && (said == 0 || said + 9 + hints <= width)
+    };
+
+    while items.len() > 2 && !fits(&items) {
+      items.pop();
+    }
+
+    let hints = hints(&items);
+    let low = width.saturating_sub(9 + hints.iter().map(Span::width).sum::<usize>());
+    let here = match self.msg.content.is_empty() {
+      true => {
+        let mut spans = self.vm.spans();
+        let sizes = format!(" · {}", self.info.conf.sizes());
+        if spans.iter().map(Span::width).sum::<usize>() + sizes.chars().count() <= low {
+          spans.push(dim(sizes));
+        }
+
+        spans
+      }
+      false => vec![self.msg.clone()],
+    };
+
+    let mut block = rule().title(left(tabs)).title_bottom(right(hints));
+    if low >= 8 {
+      block = block.title_bottom(left(fit(here, low)));
+    }
+
+    if !version.is_empty() {
+      block = block.title(right(vec![text(version)]));
+    }
+
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    // a tab starts after the corner and `─ `
+    let place = |&(tab, x, w): &(Tab, u16, u16)| (tab, Rect::new(area.x + 3 + x, area.y, w, 1));
+    self.hits = Hits { tabs: places.iter().map(place).collect(), ..Hits::default() };
+
+    // the info panel follows the selection under the list, when the list keeps 5 rows
+    let panel = containers::panel_height(area.width);
+    let shown = self.panel && self.tab == Tab::Containers && self.blank().is_none();
+    let panel = if shown && inner.height >= panel + 6 { panel } else { 0 };
+    let inner = Rect { height: inner.height - panel, ..inner };
+    match self.blank() {
+      Some(why) => {
+        let [mid] = Layout::vertical([Constraint::Length(1)]).flex(Flex::Center).areas(inner);
+        f.render_widget(Line::from(dim(why)).centered(), mid);
+      }
+      None => match self.tab {
+        Tab::Containers => self.draw_containers(f, inner),
+        Tab::Images => self.draw_images(f, inner),
+        Tab::Volumes => self.draw_volumes(f, inner),
+        Tab::Cleanup => self.draw_cleanup(f, inner),
+        Tab::Vm => self.draw_vm(f, inner),
+      },
+    }
+
+    if panel > 0 {
+      self.draw_panel(f, Rect { y: inner.bottom(), height: panel, ..area });
+    }
+
+    // windows over the list and the panel
+    if let Some(x) = &self.confirm {
+      self.hits.buttons = draw_confirm(f, x, self.button);
+    }
+
+    if self.help {
+      self.hits.window = draw_help(f);
+    }
+  }
+
+  /// A tab's rows under their header in `inner`, the columns `widths` wide and NAME in the
+  /// rest: the selected row a bar from edge to edge, the thumb when they don't fit. Returns
+  /// where the header's cells are.
+  fn draw_rows(
+    &mut self,
+    f: &mut Frame,
+    inner: Rect,
+    widths: &[u16],
+    header: Vec<Cell<'static>>,
+    rows: Vec<Row<'static>>,
+  ) -> Vec<Rect> {
+    let area = f.area();
+    let h = (inner.height as usize).saturating_sub(1).max(1);
+    self.page = h.saturating_sub(1).max(1);
+    let len = rows.len();
+    let list = self.list();
+    let pos = list.pos;
+    if pos < list.offset {
+      list.offset = pos;
+    } else if pos >= list.offset + h {
+      list.offset = pos + 1 - h;
+    }
+
+    list.offset = list.offset.min(len.saturating_sub(h));
+    let offset = list.offset;
+
+    // the columns between the blank sides, the rows from edge to edge
+    let all = Rect { x: area.x, width: area.width, y: inner.y + 1, height: h as u16 };
+    self.hits.rows = all.intersection(area);
+    let widths: Vec<_> =
+      widths.iter().map(|&w| Constraint::Length(w)).chain([Constraint::Fill(1)]).collect();
+    let rows = rows.into_iter().skip(offset).take(h);
+    f.render_widget(Table::new(rows, &widths).header(Row::new(header)), inner);
+    if let Some(at) = pos.checked_sub(offset).filter(|&x| x < h && x < len) {
+      let row = Rect { y: inner.y + 1 + at as u16, height: 1, ..all };
+      f.buffer_mut().set_style(row.intersection(area), SELECTED);
+    }
+
+    widgets::scrollbar(f, all.intersection(area), len, offset);
+    Layout::horizontal(&widths).spacing(1).split(Rect { height: 1, ..inner }).to_vec()
+  }
+}
+
+/// The help window (`?`): the keys, then the mouse. Returns where it is.
+fn draw_help(f: &mut Frame) -> Rect {
+  let mut lines: Vec<_> =
+    KEYS.iter().map(|&(k, what)| Line::from(vec![key(format!("{k:<12}")), text(what)])).collect();
+  lines.push(Line::default());
+  lines
+    .extend(MOUSE.iter().map(|&(k, what)| Line::from(vec![faint(format!("{k:<12}")), text(what)])));
+
+  let w = 58.min(f.area().width.saturating_sub(4));
+  let block = frame()
+    .title(left(vec![heading("Keys")]))
+    .title_bottom(right(hints(&[("esc", "close")])))
+    .padding(Padding::new(2, 2, 1, 1));
+  let area = centered(f.area(), w, (lines.len() as u16 + 4).min(f.area().height));
+  f.render_widget(Clear, area);
+  f.render_widget(Paragraph::new(lines).block(block), area);
+  area
+}
+
+/// The dialog before a delete or a clean, as dudl's: what it is and its size on the border,
+/// what goes, what else to know, what the selected button does, the buttons. Returns where the
+/// buttons are.
+fn draw_confirm(f: &mut Frame, x: &Confirm, button: usize) -> [Rect; 2] {
+  let w = 60.min(f.area().width.saturating_sub(4));
+  let room = usize::from(w).saturating_sub(6);
+  let does = ["This cannot be undone", "Nothing changes"][button];
+  let mut lines = vec![Line::from(text(shorten_end(&x.what, room)))];
+  if !x.note.is_empty() {
+    lines.push(Line::from(text(shorten_end(&x.note, room))));
+  }
+
+  lines.push(Line::from(dim(does)));
+
+  // `─ Remove ` and `? ` on the left, ` size ─` on the right, a dash between, the corners
+  let taken = x.ask.len() + 10 + x.size.chars().count();
+  let name = shorten_end(&x.name, usize::from(w).saturating_sub(taken));
+  let block = frame()
+    .title(left(vec![heading(format!("{} {name}?", x.ask))]))
+    .title(right(vec![text(x.size.clone())]))
+    .padding(Padding::new(2, 2, 1, 1));
+  let rows = lines.len() as u16;
+  let area = centered(f.area(), w, (rows + 6).min(f.area().height));
+  let inner = block.inner(area);
+  f.render_widget(Clear, area);
+  f.render_widget(block, area);
+  f.render_widget(Paragraph::new(lines), inner);
+
+  // centred below a blank row, 3 apart; the selected button a gray bar, the other with dim
+  // brackets, No's letter a key
+  let buttons = [x.yes, "No"];
+  let y = inner.y + rows + 1;
+  let wide = buttons.iter().map(|x| x.len() as u16 + 7).sum::<u16>() - 3;
+  let mut at = inner.x + inner.width.saturating_sub(wide) / 2;
+  let mut rects = [Rect::default(); 2];
+  for (i, label) in buttons.into_iter().enumerate() {
+    let line = match i {
+      _ if i == button => Line::from(Span::styled(format!("[ {label} ]"), SELECTED)),
+      1 => Line::from(vec![dim("[ "), key(&label[..1]), faint(&label[1..]), dim(" ]")]),
+      _ => Line::from(vec![dim("[ "), faint(label), dim(" ]")]),
+    };
+
+    rects[i] = Rect::new(at, y, label.len() as u16 + 4, 1).intersection(inner);
+    f.render_widget(line, rects[i]);
+    at += label.len() as u16 + 7;
+  }
+
+  rects
+}
+
+// MARK: The loop
+
+/// Runs the UI on the terminal until `q`.
+pub fn run() -> io::Result<()> {
+  let now = Instant::now();
+  let vm = Vm::read();
+  let mut app = App::new(Docker::new(dirs::docker_sock()), vm, vm::Info::read(vm), now);
+  ratatui::run(|term| {
+    let _mouse = Mouse::capture()?;
+    let mut read = now;
+    loop {
+      let now = Instant::now();
+      app.see(Vm::read());
+      if now.duration_since(read) >= Duration::from_secs(1) {
+        (app.info, read) = (vm::Info::read(app.vm), now);
+      }
+
+      app.at = wall();
+      app.tick(now);
+      term.draw(|f| app.draw(f))?;
+
+      // a thread's message waits for the next frame: short while one may come
+      let wait = if app.live() { 50 } else { 1000 };
+      if !event::poll(Duration::from_millis(wait))? {
+        continue;
+      }
+
+      let now = Instant::now();
+      let action = match event::read()? {
+        Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key, now),
+        Event::Mouse(m) => app.handle_mouse(m, now),
+        _ => continue,
+      };
+
+      match action {
+        Action::None => {}
+        Action::Quit => return Ok(()),
+        Action::Job(job) => app.spawn(job),
+        Action::Reveal(path) => reveal(&path),
+        Action::Copy(text) => copy(&text),
+        Action::Browse(port) => browse(port),
+        Action::Shell(id, name) => {
+          let sock = dirs::docker_sock();
+          app.msg = match aside(term, || shell(&sock, &id)) {
+            Ok(Some(126 | 127)) => warn(format!("No shell in {name}")),
+            Ok(_) => Span::default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+              warn("A shell needs the Docker CLI: brew install docker")
+            }
+            Err(e) => warn(format!("Cannot open a shell in {name}: {e}")),
+          };
+        }
+        Action::StartVm => {
+          app.msg = match aside(term, start_vm) {
+            Ok(None) => Span::default(),
+            Ok(Some(why)) => warn(why),
+            Err(e) => warn(format!("Cannot start the VM: {e}")),
+          };
+        }
+      }
+    }
+  })
+}
+
+/// Runs `f` on the terminal as it was before the UI, which steps aside and comes back after.
+fn aside<T>(term: &mut DefaultTerminal, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+  execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen)?;
+  disable_raw_mode()?;
+  let res = f();
+  enable_raw_mode()?;
+  execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+  term.clear()?;
+  res
+}
+
+/// A shell in container `id` through the Docker CLI, on the terminal; its exit code.
+fn shell(sock: &Path, id: &str) -> io::Result<Option<i32>> {
+  let mut docker = Command::new("docker");
+  docker.arg("-H").arg(format!("unix://{}", sock.display()));
+  Ok(docker.args(["exec", "-it", id, "sh", "-c", SHELL]).status()?.code())
+}
+
+/// `lodka start` on the terminal, where it prints its lines; why it failed, if it did: the last
+/// line it wrote to stderr, which the UI is about to cover.
+fn start_vm() -> io::Result<Option<String>> {
+  let mut child = Command::new(exe::path()?).arg("start").stderr(Stdio::piped()).spawn()?;
+  let mut last = String::new();
+  if let Some(err) = child.stderr.take() {
+    for line in BufReader::new(err).lines().map_while(Result::ok) {
+      eprintln!("{line}");
+      last = line;
+    }
+  }
+
+  let failed = !child.wait()?.success();
+  Ok(failed.then(|| last.trim_start_matches("error: ").to_string()))
+}
+
+/// `lodka stop`, quietly: what it says once the VM stopped.
+fn stop_vm() -> io::Result<String> {
+  let out = Command::new(exe::path()?).arg("stop").stdin(Stdio::null()).output()?;
+  let last = |x: &[u8]| String::from_utf8_lossy(x).lines().last().unwrap_or_default().to_string();
+  match out.status.success() {
+    true => Ok(last(&out.stdout).trim_start_matches(['✓', '•', ' ']).to_string()),
+    false => Err(io::Error::other(last(&out.stderr).trim_start_matches("error: ").to_string())),
+  }
+}
+
+/// Shows `path` selected in Finder. Spawned without stdio and reaped on a thread, so the UI never
+/// waits and no zombie stays.
+fn reveal(path: &Path) {
+  let mut open = Command::new("/usr/bin/open");
+  open.arg("-R").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+  if let Ok(mut child) = open.spawn() {
+    thread::spawn(move || child.wait());
+  }
+}
+
+/// Opens the Mac's `port` in the browser, as `reveal` shows a folder.
+fn browse(port: u16) {
+  let mut open = Command::new("/usr/bin/open");
+  open.arg(format!("http://localhost:{port}"));
+  open.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+  if let Ok(mut child) = open.spawn() {
+    thread::spawn(move || child.wait());
+  }
+}
+
+/// Puts `text` on the clipboard with pbcopy, written and reaped on a thread as in `reveal`.
+/// pbcopy reads its input in the locale's encoding, so the UTF-8 text gets a UTF-8 locale.
+fn copy(text: &str) {
+  let mut pbcopy = Command::new("/usr/bin/pbcopy");
+  pbcopy.env("LC_ALL", "en_US.UTF-8").stdin(Stdio::piped());
+  pbcopy.stdout(Stdio::null()).stderr(Stdio::null());
+  if let Ok(mut child) = pbcopy.spawn() {
+    let (stdin, text) = (child.stdin.take(), text.to_string());
+    thread::spawn(move || {
+      // closing stdin ends pbcopy's input
+      stdin.map(|mut x| x.write_all(text.as_bytes()));
+      child.wait()
+    });
+  }
+}
+
+/// Clicks and the wheel go to lodka while it lives, instead of selecting text in the terminal.
+struct Mouse;
+
+impl Mouse {
+  fn capture() -> io::Result<Self> {
+    execute!(io::stdout(), EnableMouseCapture)?;
+    Ok(Self)
+  }
+}
+
+impl Drop for Mouse {
+  fn drop(&mut self) {
+    _ = execute!(io::stdout(), DisableMouseCapture);
+  }
+}
+
+/// Seconds since 1970 now.
+fn wall() -> i64 {
+  SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |x| x.as_secs() as i64)
+}
+
+/// A load in percent of one core: tenths under ten.
+fn fmt_load(x: f64) -> String {
+  if x < 9.95 { format!("{x:.1}") } else { format!("{x:.0}") }
+}
+
+/// The color of a load in percent of one core on a VM of `cpus` cores.
+fn load_color(x: f64, cpus: u32) -> Color {
+  theme::gradient(x / 100.0 / f64::from(cpus.max(1)))
+}
+
+#[cfg(test)]
+pub mod tests {
+  use std::sync::atomic::Ordering;
+
+  use ratatui::Terminal;
+  use ratatui::backend::TestBackend;
+  use ratatui::buffer::Cell as Shown;
+
+  use super::docker::tests::{Fake, NOW, fake, json, lists, recorded};
+  use super::*;
+
+  /// A container that has stopped, as Docker lists it.
+  const STOPPED: &str = r#"[{"Id":"c41a653019b2","Names":["/old"],"Image":"alpine","ImageID":"sha256:69",
+    "Command":"true","Created":1797312539,"State":"exited","Status":"Exited (0) 9 seconds ago"}]"#;
+
+  /// An app with the recorded lists, as after its first read of a running VM; no Docker behind.
+  pub fn app() -> App {
+    let now = Instant::now();
+    let docker = Docker::new("/nonexistent/docker.sock".into());
+    let mut a = App::new(docker, Vm::Up, vm::Info::sample(), now);
+    let (containers, images, volumes, df) = lists();
+    a.at = NOW;
+    a.take(Msg::Lists(Ok((containers, images, volumes))), now);
+    a.take(Msg::Df(Ok(df)), now);
+    a
+  }
+
+  /// An app on a Docker for tests that answers `routes` and keeps its streams, with no events
+  /// of its own, after its first read at `now`.
+  pub fn linked(routes: Vec<(&'static str, Vec<u8>)>, now: Instant) -> (App, Fake) {
+    let quiet = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    let f = fake([vec![("GET /events", quiet.to_vec())], routes].concat());
+    f.hold.store(true, Ordering::SeqCst);
+    let mut a = App::new(f.docker.clone(), Vm::Up, vm::Info::sample(), now);
+    a.at = NOW;
+    settle(&mut a, now, |a| a.loaded && a.df.is_some() && !a.reading);
+    (a, f)
+  }
+
+  /// The recorded Docker with nothing running: one stopped container.
+  fn idle() -> Vec<(&'static str, Vec<u8>)> {
+    [vec![("GET /containers/json", json("200 OK", STOPPED))], recorded()].concat()
+  }
+
+  /// Runs the app's frames at `now`, as its threads' messages come, until `done`.
+  pub fn settle(a: &mut App, now: Instant, done: impl Fn(&App) -> bool) {
+    for _ in 0..500 {
+      a.tick(now);
+      if done(a) {
+        return;
+      }
+
+      thread::sleep(Duration::from_millis(10));
+    }
+
+    panic!("the app did not get there");
+  }
+
+  pub fn press(app: &mut App, keys: &[KeyCode]) -> Action {
+    let mut last = Action::None;
+    for &k in keys {
+      last = app.handle_key(KeyEvent::new(k, KeyModifiers::NONE), Instant::now());
+    }
+
+    last
+  }
+
+  pub fn click(app: &mut App, kind: MouseEventKind, at: Position) -> Action {
+    let modifiers = KeyModifiers::NONE;
+    app.handle_mouse(MouseEvent { kind, column: at.x, row: at.y, modifiers }, Instant::now())
+  }
+
+  const LEFT: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+
+  fn cells(app: &mut App, width: u16, height: u16) -> Vec<Shown> {
+    let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    term.backend().buffer().content.clone()
+  }
+
+  /// The screen's rows, 24 of `width` cells.
+  pub fn screen(app: &mut App, width: u16) -> Vec<String> {
+    screen_of(app, width, 24)
+  }
+
+  pub fn screen_of(app: &mut App, width: u16, height: u16) -> Vec<String> {
+    let cells = cells(app, width, height);
+    let row = |x: &[Shown]| x.iter().map(|x| x.symbol()).collect::<String>();
+    cells.chunks(usize::from(width)).map(row).collect()
+  }
+
+  /// The row of a screen that has `text`.
+  pub fn row<'a>(screen: &'a [String], text: &str) -> &'a str {
+    screen.iter().find(|x| x.contains(text)).unwrap_or_else(|| panic!("no {text}: {screen:#?}"))
+  }
+
+  /// The cell at the start of `text` in the first row that has `mark`, on a screen 120 wide.
+  pub fn cell_of(app: &mut App, mark: &str, text: &str) -> Shown {
+    let (cells, rows) = (cells(app, 120, 24), screen(app, 120));
+    let y = rows.iter().position(|x| x.contains(mark)).unwrap_or_else(|| panic!("no {mark}"));
+    let at = rows[y].find(text).unwrap_or_else(|| panic!("no {text} in {}", rows[y]));
+    cells[y * 120 + rows[y][..at].chars().count()].clone()
+  }
+
+  pub fn color_of(app: &mut App, mark: &str, text: &str) -> Color {
+    cell_of(app, mark, text).fg
+  }
+
+  /// The name of the selected row.
+  fn at(a: &mut App) -> String {
+    let keys = a.keys();
+    a.list().refresh(&keys);
+    a.picked().map(|x| x.0).unwrap_or_else(|| a.sel().to_string())
+  }
+
+  fn asked(f: &Fake, start: &str) -> usize {
+    f.asked().iter().filter(|x| x.starts_with(start)).count()
+  }
+
+  /// Runs the app's frames at `now` until it has read everything `n` times.
+  fn read(a: &mut App, f: &Fake, now: Instant, n: usize) {
+    settle(a, now, |a| asked(f, "GET /system/df") == n && !a.reading && a.link.events.is_some());
+  }
+
+  #[test]
+  fn moves_with_arrows_and_letters() {
+    let mut a = app();
+    assert_eq!(at(&mut a), "shop");
+    for (keys, want) in [
+      (&[KeyCode::Down][..], "shop-api-1"),
+      (&[KeyCode::Char('j'), KeyCode::Char('о')], "shop-web-1"),
+      (&[KeyCode::Up, KeyCode::Char('k'), KeyCode::Char('л')], "shop"),
+      (&[KeyCode::Up], "shop"),
+      (&[KeyCode::Char('G')], "sick"),
+      (&[KeyCode::Down], "sick"),
+      (&[KeyCode::Char('g')], "shop"),
+      (&[KeyCode::Char('П')], "sick"),
+      (&[KeyCode::Char('п')], "shop"),
+      // keys that move nothing
+      (&[KeyCode::Home, KeyCode::Backspace, KeyCode::Char('z')], "shop"),
+    ] {
+      press(&mut a, keys);
+      assert_eq!(at(&mut a), want, "{keys:?}");
+    }
+
+    // a page is the rows on screen but one: 6 of them here
+    screen_of(&mut a, 80, 9);
+    press(&mut a, &[KeyCode::PageDown]);
+    assert_eq!(at(&mut a), "frozen");
+    press(&mut a, &[KeyCode::PageDown, KeyCode::PageDown]);
+    assert_eq!(at(&mut a), "sick");
+    assert!(screen_of(&mut a, 80, 9)[7].contains("sick"));
+    press(&mut a, &[KeyCode::PageUp]);
+    assert_eq!(at(&mut a), "healthy");
+
+    // the list scrolls with the selection, the thumb over the right edge
+    let rows = screen_of(&mut a, 80, 9);
+    assert!(rows[2].contains("healthy") && !rows.concat().contains("shop-api-1"), "{rows:#?}");
+    assert!(rows.concat().contains('┃'));
+    assert!(!screen(&mut a, 80).concat().contains('┃'));
+  }
+
+  #[test]
+  fn the_selection_stays_with_its_row() {
+    let mut a = app();
+    press(&mut a, &[KeyCode::Char('G')]);
+    assert_eq!(at(&mut a), "sick");
+
+    // the list changes under it: the row stays selected; gone, the next takes its place
+    a.containers.retain(|x| x.name() != "old");
+    assert_eq!(at(&mut a), "sick");
+    a.containers.retain(|x| x.name() != "sick");
+    assert_eq!(at(&mut a), "notes");
+    a.containers.clear();
+    assert_eq!(at(&mut a), "");
+    assert_eq!(
+      press(&mut a, &[KeyCode::Down, KeyCode::Char(' '), KeyCode::Char('d')]),
+      Action::None
+    );
+
+    // each tab keeps its own
+    let mut a = app();
+    press(&mut a, &[KeyCode::Down, KeyCode::Char('2'), KeyCode::Down, KeyCode::Char('1')]);
+    assert_eq!(at(&mut a), "shop-api-1");
+    press(&mut a, &[KeyCode::Char('2')]);
+    assert_eq!(at(&mut a), "nginx:alpine");
+  }
+
+  #[test]
+  fn switches_tabs() {
+    let mut a = app();
+    assert_eq!(a.tab, Tab::Containers);
+    for (key, want) in [
+      (KeyCode::Char('3'), Tab::Volumes),
+      (KeyCode::Char('5'), Tab::Vm),
+      (KeyCode::Tab, Tab::Containers),
+      (KeyCode::Tab, Tab::Images),
+      (KeyCode::BackTab, Tab::Containers),
+      (KeyCode::BackTab, Tab::Vm),
+      (KeyCode::Char('4'), Tab::Cleanup),
+      (KeyCode::Char('6'), Tab::Cleanup),
+      (KeyCode::Char('1'), Tab::Containers),
+    ] {
+      press(&mut a, &[key]);
+      assert_eq!(a.tab, want, "{key:?}");
+    }
+
+    // a click on a tab's number or name
+    let top = screen(&mut a, 100).remove(0);
+    let x = |text: &str| top[..top.find(text).unwrap()].chars().count() as u16;
+    click(&mut a, LEFT, Position::new(x("Volumes") + 3, 0));
+    assert_eq!(a.tab, Tab::Volumes);
+    click(&mut a, LEFT, Position::new(x("5 VM"), 0));
+    assert_eq!(a.tab, Tab::Vm);
+    click(&mut a, LEFT, Position::new(x("5 VM") - 1, 0));
+    click(&mut a, LEFT, Position::new(x("lodka v"), 0));
+    assert_eq!(a.tab, Tab::Vm);
+  }
+
+  #[test]
+  fn the_frame_at_three_widths() {
+    let mut a = app();
+    let version = format!(" lodka v{} ──", env!("CARGO_PKG_VERSION"));
+    let rows = screen(&mut a, 120);
+    let (top, low) = (&rows[0], &rows[23]);
+    assert!(top.starts_with("── 1 Containers  2 Images  3 Volumes  4 Cleanup  5 VM ──"), "{top}");
+    assert!(top.ends_with(&version), "{top}");
+    assert!(low.starts_with("── ● running · 2 CPUs, 4 GiB memory, 64 GiB disk ──"), "{low}");
+    assert!(low.ends_with("── ? | quit | space stop | restart | delete | → logs ──"), "{low}");
+
+    // narrower, the sizes give way to the hints
+    let rows = screen(&mut a, 80);
+    assert!(rows[0].ends_with(&version) && rows[0].contains("5 VM ──"), "{}", rows[0]);
+    assert!(
+      rows[23].starts_with("── ● running ──") && rows[23].contains("? | quit"),
+      "{}",
+      rows[23]
+    );
+
+    // then the version, the names of the other tabs, the last hints
+    let rows = screen(&mut a, 62);
+    assert!(rows[0].starts_with("── 1 Containers  2 Images  3 Volumes  4 Cleanup  5 VM ──"));
+    assert!(!rows[0].contains("lodka"), "{}", rows[0]);
+    let rows = screen(&mut a, 44);
+    assert!(rows[0].starts_with("── 1 Containers  2  3  4  5 ──"), "{}", rows[0]);
+    assert!(rows[23].ends_with("──── ? | quit | space stop | restart ──"), "{}", rows[23]);
+    press(&mut a, &[KeyCode::Char('3')]);
+    assert!(screen(&mut a, 30)[0].starts_with("── 1  2  3 Volumes  4  5 ──"));
+
+    // tiny, nothing breaks
+    for (w, h) in [(1, 1), (5, 2), (12, 3), (20, 4)] {
+      press(&mut a, &[KeyCode::Tab, KeyCode::Char('i'), KeyCode::Char('?')]);
+      screen_of(&mut a, w, h);
+      press(&mut a, &[KeyCode::Esc, KeyCode::Char('d')]);
+      screen_of(&mut a, w, h);
+      press(&mut a, &[KeyCode::Esc]);
+    }
+  }
+
+  #[test]
+  fn colors_of_the_frame() {
+    let mut a = app();
+    let bold = |x: Shown| x.modifier.contains(Modifier::BOLD);
+    assert_eq!(color_of(&mut a, "1 Containers", "1 Containers"), theme::KEY);
+    assert!(bold(cell_of(&mut a, "1 Containers", "Containers")));
+    let other = cell_of(&mut a, "1 Containers", "Images");
+    assert!(!bold(other.clone()) && other.modifier.contains(Modifier::DIM));
+    assert_eq!(color_of(&mut a, "1 Containers", "──"), theme::BORDER);
+
+    // a hint's key is lit, alone or inside its word
+    assert_eq!(color_of(&mut a, "| quit", "?"), theme::KEY);
+    assert_eq!(color_of(&mut a, "| quit", "quit"), theme::KEY);
+    assert_eq!(color_of(&mut a, "| quit", "uit"), TEXT);
+    assert_eq!(color_of(&mut a, "| quit", "space"), theme::KEY);
+    assert_eq!(color_of(&mut a, "| quit", "stop"), TEXT);
+    assert_eq!(color_of(&mut a, "| quit", "● running"), Color::Green);
+
+    // the selected row is one gray bar from edge to edge
+    press(&mut a, &[KeyCode::Down]);
+    let cells = cells(&mut a, 120, 24);
+    let bar = |y: usize| cells[y * 120..(y + 1) * 120].iter().all(|x| x.bg == Color::DarkGray);
+    assert!(bar(3) && !bar(2) && !bar(4));
+    assert_eq!(cell_of(&mut a, "shop-api-1", "alpine").fg, TEXT);
+    assert_eq!(cell_of(&mut a, "shop-db-1", "redis:alpine").fg, DIM);
+  }
+
+  #[test]
+  fn help_opens_over_the_list() {
+    let mut a = app();
+    assert!(!screen(&mut a, 80).concat().contains("a shell in the container"));
+    press(&mut a, &[KeyCode::Char('?')]);
+    let rows = screen(&mut a, 80);
+    for x in ["╭─ Keys ─", "space       start or stop: container, project, VM", "esc close ─╯"]
+    {
+      row(&rows, x);
+    }
+
+    assert_eq!(color_of(&mut a, "start or stop", "space"), theme::KEY);
+
+    // every key but its own stays in it, on a terminal of 24 rows it fits whole
+    assert_eq!(
+      press(&mut a, &[KeyCode::Down, KeyCode::Char('d'), KeyCode::Char(' ')]),
+      Action::None
+    );
+    assert!(a.help && a.confirm.is_none() && at(&mut a) == "shop");
+    row(&screen(&mut a, 80), "wheel       moves the selection");
+    row(&screen(&mut a, 80), "↑↓ j k      move; PgUp PgDn a page, g G to the ends");
+    press(&mut a, &[KeyCode::Esc]);
+    assert!(!a.help);
+    press(&mut a, &[KeyCode::Char(',')]);
+    assert!(!a.help);
+    press(&mut a, &[KeyCode::Char('?'), KeyCode::Char('?')]);
+    assert!(!a.help);
+
+    // a click outside closes it, one inside doesn't
+    press(&mut a, &[KeyCode::Char('?')]);
+    screen(&mut a, 80);
+    let mid = a.hits.window.as_position();
+    click(&mut a, LEFT, Position::new(mid.x + 3, mid.y + 3));
+    click(&mut a, MouseEventKind::ScrollDown, Position::new(0, 0));
+    assert!(a.help && at(&mut a) == "shop");
+    click(&mut a, LEFT, Position::new(0, 5));
+    assert!(!a.help && at(&mut a) == "shop");
+  }
+
+  #[test]
+  fn quits_from_anywhere() {
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let ctrl_c_ru = KeyEvent::new(KeyCode::Char('с'), KeyModifiers::CONTROL);
+    for open in [KeyCode::Char('1'), KeyCode::Char('?'), KeyCode::Char('d'), KeyCode::Char('i')] {
+      let mut a = app();
+      press(&mut a, &[open]);
+      assert_eq!(press(&mut a, &[KeyCode::Char('q')]), Action::Quit, "{open:?}");
+      assert_eq!(press(&mut a, &[KeyCode::Char('й')]), Action::Quit, "{open:?}");
+      assert_eq!(a.handle_key(ctrl_c, Instant::now()), Action::Quit, "{open:?}");
+      assert_eq!(a.handle_key(ctrl_c_ru, Instant::now()), Action::Quit, "{open:?}");
+    }
+  }
+
+  #[test]
+  fn a_message_stays_until_the_next_key() {
+    let mut a = app();
+    assert_eq!(press(&mut a, &[KeyCode::Char('c')]), Action::Copy("shop".into()));
+    let low = screen(&mut a, 120).remove(23);
+    assert!(low.starts_with("── Copied ──") && !low.contains("running"), "{low}");
+    press(&mut a, &[KeyCode::Down]);
+    assert!(screen(&mut a, 120)[23].starts_with("── ● running ·"));
+
+    // an error is red; the last hints give way to it, then it is cut
+    a.msg = warn("Cannot stop shop-web-1: no such container: 02c8706b9079 is not there now");
+    let low = screen(&mut a, 100).remove(23);
+    assert!(low.starts_with(
+      "── Cannot stop shop-web-1: no such container: 02c8706b9079 is not there now ──"
+    ));
+    assert!(low.ends_with("── ? | quit ──"), "{low}");
+    assert_eq!(color_of(&mut a, "| quit", "Cannot"), Color::Red);
+    let low = screen(&mut a, 60).remove(23);
+    assert_eq!(low, "── Cannot stop shop-web-1: no such container:… ─ ? | quit ──");
+  }
+
+  #[test]
+  fn says_why_a_list_is_empty() {
+    let now = Instant::now();
+    let nowhere = || Docker::new("/nonexistent/docker.sock".into());
+    let mid = |a: &mut App| screen(a, 80)[1..23].concat().trim().to_string();
+
+    // a stopped VM opens on its tab, the others say so
+    let mut a = App::new(nowhere(), Vm::Stopped, vm::Info::sample(), now);
+    assert_eq!(a.tab, Tab::Vm);
+    assert!(screen(&mut a, 80)[23].starts_with("── ○ stopped ──"));
+    assert!(
+      screen(&mut a, 120)[23].starts_with("── ○ stopped · 2 CPUs, 4 GiB memory, 64 GiB disk ──")
+    );
+    for tab in ['1', '2', '3', '4'] {
+      press(&mut a, &[KeyCode::Char(tab)]);
+      assert_eq!(mid(&mut a), "the VM is stopped: space on the VM tab starts it");
+      assert!(screen(&mut a, 80)[23].ends_with("──── ? | quit ──"));
+      assert_eq!(
+        press(&mut a, &[KeyCode::Char(' '), KeyCode::Char('d'), KeyCode::Enter]),
+        Action::None
+      );
+    }
+
+    assert_eq!(color_of(&mut a, "the VM is stopped", "the VM"), DIM);
+
+    // one that isn't read yet
+    for (vm, want) in [
+      (Vm::Starting, "the VM is starting…"),
+      (Vm::Asleep, "the VM is waking…"),
+      (Vm::Up, "reading…"),
+    ] {
+      let mut a = App::new(nowhere(), vm, vm::Info::sample(), now);
+      assert_eq!((a.tab, mid(&mut a).as_str()), (Tab::Containers, want));
+    }
+
+    // Docker that doesn't answer: the socket is not there
+    let mut a = App::new(nowhere(), Vm::Up, vm::Info::sample(), now);
+    a.tick(now);
+    assert_eq!(mid(&mut a), "Docker does not answer: any key asks again");
+    assert!(screen(&mut a, 100)[23].starts_with("── Docker's socket: No such file or directory"));
+    assert_eq!(color_of(&mut a, "| quit", "Docker's socket"), Color::Red);
+
+    // and lists with nothing in them
+    let mut a = app();
+    (a.containers, a.images, a.volumes) = (vec![], vec![], vec![]);
+    for (tab, want) in [('1', "no containers"), ('2', "no images"), ('3', "no volumes")] {
+      press(&mut a, &[KeyCode::Char(tab)]);
+      assert_eq!(mid(&mut a), want);
+      assert_eq!(
+        press(&mut a, &[KeyCode::Char('d'), KeyCode::Char('c'), KeyCode::Right]),
+        Action::None
+      );
+    }
+  }
+
+  #[test]
+  fn the_mouse_selects_and_opens() {
+    let now = Instant::now();
+    let (mut a, _f) = linked(recorded(), now);
+    let rows = screen(&mut a, 100);
+    let y = |text: &str| rows.iter().position(|x| x.contains(text)).unwrap() as u16;
+
+    // a click selects, the wheel moves by 3, a click on the selected container opens its logs
+    click(&mut a, LEFT, Position::new(40, y("shop-web-1")));
+    assert_eq!(at(&mut a), "shop-web-1");
+    click(&mut a, MouseEventKind::ScrollDown, Position::new(0, 0));
+    assert_eq!(at(&mut a), "healthy");
+    click(&mut a, MouseEventKind::ScrollUp, Position::new(0, 0));
+    click(&mut a, MouseEventKind::ScrollUp, Position::new(0, 0));
+    assert_eq!(at(&mut a), "shop");
+
+    // a project has no logs; a container's open on the second click
+    click(&mut a, LEFT, Position::new(0, y("shop  3 of 3 up")));
+    assert!(a.logs.is_none());
+    click(&mut a, LEFT, Position::new(99, y("notes")));
+    assert!(a.logs.is_none());
+    click(&mut a, LEFT, Position::new(5, y("notes")));
+    assert!(a.logs.is_some());
+    press(&mut a, &[KeyCode::Esc]);
+
+    // not the header, the lines, an empty row or a move
+    for (x, y) in [(5, 1), (5, 0), (5, 23), (5, 20)] {
+      click(&mut a, LEFT, Position::new(x, y));
+    }
+
+    click(&mut a, MouseEventKind::Moved, Position::new(5, y("old")));
+    click(&mut a, MouseEventKind::Down(MouseButton::Right), Position::new(5, y("old")));
+    assert!(at(&mut a) == "notes" && a.logs.is_none());
+  }
+
+  // MARK: Sleep
+
+  #[test]
+  fn decides_when_to_hold_docker() {
+    let t = Instant::now();
+    let after = |s: u64| t + Duration::from_secs(s);
+    let held = |a: &mut App, on: bool| a.link.events = on.then(|| UnixStream::pair().unwrap().0);
+    let mut a = app();
+    a.link.used = t;
+
+    // the start is the person at the UI: it connects, and wakes a sleeping VM; one that boots
+    // has no Docker yet, a stopped one none at all
+    for (vm, want) in [
+      (Vm::Up, Step::Connect),
+      (Vm::Asleep, Step::Connect),
+      (Vm::Starting, Step::Stay),
+      (Vm::Stopped, Step::Stay),
+    ] {
+      a.vm = vm;
+      assert_eq!(a.step(t), want, "{vm:?}");
+    }
+
+    // while a container runs the VM is awake anyway: the connection stays
+    (a.vm, a.link.wanted) = (Vm::Up, false);
+    held(&mut a, true);
+    assert!(a.running() > 0);
+    assert_eq!(a.step(after(36_000)), Step::Stay);
+
+    // with nothing running, for a minute after the last key or click
+    a.containers.retain(|x| !x.up());
+    assert_eq!((a.step(after(59)), a.step(after(60))), (Step::Stay, Step::LetGo));
+    a.touch(after(100));
+    assert_eq!((a.step(after(159)), a.step(after(160))), (Step::Stay, Step::LetGo));
+
+    // not under a job or a read, nor when the VM never sleeps
+    a.jobs = 1;
+    assert_eq!(a.step(after(600)), Step::Stay);
+    (a.jobs, a.reading) = (0, true);
+    assert_eq!(a.step(after(600)), Step::Stay);
+    (a.reading, a.info.conf.sleep) = (false, None);
+    assert_eq!(a.step(after(600)), Step::Stay);
+    a.info.conf.sleep = Some(Duration::from_secs(60));
+    assert_eq!(a.step(after(600)), Step::LetGo);
+
+    // a stopped VM has nothing to hold
+    a.vm = Vm::Stopped;
+    assert_eq!(a.step(t), Step::LetGo);
+
+    // let go, the UI asks nothing: the VM sleeps, and stays asleep
+    held(&mut a, false);
+    (a.vm, a.link.left) = (Vm::Up, Some(after(160)));
+    assert_eq!(a.step(after(200)), Step::Stay);
+    a.vm = Vm::Asleep;
+    assert_eq!(a.step(after(360_000)), Step::Stay);
+
+    // until a key or a click, or the VM awake for someone else
+    a.touch(after(400));
+    assert_eq!(a.step(after(400)), Step::Connect);
+    a.link.wanted = false;
+    a.see(Vm::Up);
+    assert_eq!(a.step(after(400)), Step::Connect);
+
+    // awake past its sleep time and a while, someone else keeps it up: their containers show
+    a.link.wanted = false;
+    assert_eq!((a.step(after(249)), a.step(after(250))), (Step::Stay, Step::Connect));
+    a.info.conf.sleep = Some(Duration::from_secs(300));
+    assert_eq!((a.step(after(489)), a.step(after(490))), (Step::Stay, Step::Connect));
+  }
+
+  #[test]
+  fn lets_go_of_docker_after_a_minute_idle() {
+    let t = Instant::now();
+    let after = |s: u64| t + Duration::from_secs(s);
+    let (mut a, f) = linked(idle(), t);
+    let open = |f: &Fake| f.open.load(Ordering::SeqCst);
+
+    // one connection, to the events; the lists were read once and are not polled
+    f.wait_open(1);
+    let once = [
+      "GET /events",
+      "GET /containers/json?all=1",
+      "GET /images/json",
+      "GET /volumes",
+      "GET /system/df",
+    ];
+    assert_eq!(f.asked(), once);
+    a.tick(after(59));
+    assert!(a.link.events.is_some() && open(&f) == 1);
+
+    // a minute after the start it lets go: no connection, no request, whatever the time
+    a.tick(after(60));
+    f.wait_open(0);
+    for s in [61, 100, 125] {
+      a.tick(after(s));
+    }
+
+    a.see(Vm::Asleep);
+    for s in [126, 600, 360_000] {
+      a.tick(after(s));
+    }
+
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!((f.asked().len(), open(&f), a.link.events.is_none()), (5, 0, true));
+
+    // the bottom line says it sleeps, the lists stay as they were
+    let rows = screen(&mut a, 120);
+    assert!(rows[23].starts_with("── ● asleep ·"), "{}", rows[23]);
+    row(&rows, "○ exited now");
+
+    // a move of the mouse and `q` are not the person at it
+    click(&mut a, MouseEventKind::Moved, Position::new(3, 3));
+    a.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), after(360_001));
+    a.tick(after(360_001));
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!((f.asked().len(), open(&f)), (5, 0));
+
+    // a key connects again and reads everything
+    a.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), after(360_002));
+    read(&mut a, &f, after(360_002), 2);
+    f.wait_open(1);
+    assert_eq!(f.asked()[5..], once);
+    a.see(Vm::Up);
+    a.tick(after(360_003));
+    assert_eq!(f.asked().len(), 10);
+
+    // and a minute after that key it lets go again; so after a click
+    a.tick(after(360_062));
+    f.wait_open(0);
+    let m = MouseEvent { kind: LEFT, column: 3, row: 3, modifiers: KeyModifiers::NONE };
+    a.handle_mouse(m, after(360_100));
+    read(&mut a, &f, after(360_100), 3);
+    f.wait_open(1);
+    assert_eq!(f.asked().len(), 15);
+  }
+
+  #[test]
+  fn connects_when_the_vm_wakes_for_someone_else() {
+    let t = Instant::now();
+    let after = |s: u64| t + Duration::from_secs(s);
+    let (mut a, f) = linked(idle(), t);
+    a.tick(after(60));
+    f.wait_open(0);
+    a.see(Vm::Asleep);
+    a.tick(after(1000));
+
+    // `docker run` in another terminal woke it: its container shows without a key
+    a.see(Vm::Up);
+    read(&mut a, &f, after(1001), 2);
+    f.wait_open(1);
+    assert_eq!(asked(&f, "GET /containers/json"), 2);
+
+    // with nothing running it lets go a minute later, and the VM sleeps again
+    a.tick(after(1060));
+    assert!(a.link.events.is_some());
+    a.tick(after(1061));
+    f.wait_open(0);
+
+    // a VM still awake long after: someone uses it, so the UI looks again
+    a.tick(after(1150));
+    assert_eq!(asked(&f, "GET /events"), 2);
+    read(&mut a, &f, after(1151), 3);
+    assert_eq!(asked(&f, "GET /events"), 3);
+  }
+
+  #[test]
+  fn stays_with_docker_while_containers_run() {
+    let t = Instant::now();
+    let after = |s: u64| t + Duration::from_secs(s);
+    let (mut a, f) = linked(recorded(), t);
+    assert!(a.running() > 0);
+
+    // hours without a key: the events stay, CPU and memory are read on the Containers tab
+    a.tick(after(36_000));
+    assert!(a.link.events.is_some());
+    settle(&mut a, after(36_000), |a| !a.sampling && a.stats.len() == a.running());
+    assert_eq!(asked(&f, "GET /containers/") - 1, a.running());
+    a.tick(after(36_001));
+    assert!(!a.sampling);
+    settle(&mut a, after(36_002), |a| !a.sampling);
+    assert_eq!(asked(&f, "GET /containers/") - 1, 2 * a.running());
+
+    // not on another tab, nor under the logs
+    press(&mut a, &[KeyCode::Char('2')]);
+    a.tick(after(36_010));
+    assert!(!a.sampling);
+    press(&mut a, &[KeyCode::Char('1'), KeyCode::Down, KeyCode::Right]);
+    assert!(a.logs.is_some());
+    a.tick(after(36_020));
+    assert!(!a.sampling);
+
+    // the lists were read once: nothing polls them
+    assert_eq!(asked(&f, "GET /containers/json"), 1);
+
+    // an event reads them again, at once
+    a.take(Msg::Changed(a.link.n), after(36_021));
+    settle(&mut a, after(36_021), |a| !a.reading);
+    assert_eq!(asked(&f, "GET /containers/json"), 2);
+    // one of an older connection doesn't
+    a.take(Msg::Changed(a.link.n - 1), after(36_022));
+    assert!(!a.reading);
+
+    // a stopped VM has no lists and no connection
+    drop(a.logs.take());
+    a.see(Vm::Stopped);
+    a.tick(after(36_030));
+    f.wait_open(0);
+    assert!(a.containers.is_empty() && !a.loaded && a.df.is_none());
+  }
+
+  #[test]
+  fn a_lost_stream_is_not_asked_for_again() {
+    let t = Instant::now();
+    let f = fake(recorded());
+    let mut a = App::new(f.docker.clone(), Vm::Up, vm::Info::sample(), t);
+
+    // its events read the lists once more; then Docker closed them: the lists stay, the UI lets
+    // go until a key
+    settle(&mut a, t, |a| a.df.is_some() && !a.reading && a.link.events.is_none());
+    for _ in 0..5 {
+      a.tick(t + Duration::from_secs(5));
+      thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!((asked(&f, "GET /events"), asked(&f, "GET /containers/json")), (1, 2));
+    assert!(a.msg.content.is_empty() && !a.containers.is_empty());
+  }
+
+  // MARK: Jobs
+
+  #[test]
+  fn does_what_a_key_asks_of_docker() {
+    let f = fake(recorded());
+    let ids = |x: &[&str]| x.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let job = |what: What, name: &str| Job { what, name: name.into(), rows: vec![] };
+    let since = |n: usize| f.asked().split_off(n);
+    let run = |x: Job| (f.asked().len(), x.run(&f.docker).unwrap());
+
+    // a project starts in its order and restarts one by one, stops all at once
+    let (n, said) = run(job(What::Start(ids(&["db", "api", "web"])), "shop"));
+    let start =
+      ["POST /containers/db/start", "POST /containers/api/start", "POST /containers/web/start"];
+    assert_eq!((said.as_str(), since(n)), ("", start.map(String::from).to_vec()));
+    let (n, _) = run(job(What::Restart(ids(&["db", "web"])), "shop"));
+    assert_eq!(since(n), ["POST /containers/db/restart", "POST /containers/web/restart"]);
+    let (n, said) = run(job(What::Stop(ids(&["a", "b", "c"])), "shop"));
+    let mut stops = since(n);
+    stops.sort();
+    assert_eq!(
+      stops,
+      ["POST /containers/a/stop", "POST /containers/b/stop", "POST /containers/c/stop"]
+    );
+    assert_eq!(said, "");
+
+    // a delete says what went; a project's networks go after its containers
+    let (n, said) = run(job(What::Remove(ids(&["a"]), None), "old"));
+    assert_eq!(
+      (said.as_str(), since(n)),
+      ("Deleted old", vec!["DELETE /containers/a?force=1".to_string()])
+    );
+    let (n, said) = run(job(What::Remove(ids(&["a"]), Some("shop".into())), "shop"));
+    let asked = since(n);
+    assert_eq!((said.as_str(), asked.len()), ("Deleted shop", 3));
+    assert!(
+      asked[1].starts_with("GET /networks?filters=") && asked[2] == "DELETE /networks/41856c8725be"
+    );
+    let (n, said) = run(job(What::RemoveImage("demo/built:1".into()), "demo/built:1"));
+    assert_eq!(
+      (said.as_str(), since(n)),
+      ("Deleted demo/built:1", vec!["DELETE /images/demo/built:1".to_string()])
+    );
+    let (n, said) = run(job(What::RemoveVolume("backups".into()), "backups"));
+    assert_eq!(
+      (said.as_str(), since(n)),
+      ("Deleted backups", vec!["DELETE /volumes/backups".to_string()])
+    );
+
+    // a clean says what Docker freed: containers first, so what they used goes too
+    let all = vec![Prune::Containers, Prune::Images, Prune::Volumes, Prune::Build];
+    let (n, said) = run(job(What::Clean(all), "all of these"));
+    assert_eq!(said, "Cleaned all of these, freed 29M");
+    let asked = since(n);
+    let kinds: Vec<&str> = asked.iter().map(|x| x.split('?').next().unwrap()).collect();
+    assert_eq!(
+      kinds,
+      ["POST /containers/prune", "POST /images/prune", "POST /volumes/prune", "POST /build/prune"]
+    );
+    assert_eq!(asked[3], "POST /build/prune?all=1");
+
+    // a failure in Docker's words
+    let no = json("409 Conflict", r#"{"message":"cannot remove container: it is paused"}"#);
+    let f =
+      fake(vec![("DELETE /containers/", no), ("POST ", b"HTTP/1.1 500 Oops\r\n\r\n".to_vec())]);
+    let x = job(What::Remove(ids(&["a", "b"]), Some("shop".into())), "shop");
+    let e = x.run(&f.docker).unwrap_err();
+    assert_eq!(x.failed(&e), "Cannot delete shop: cannot remove container: it is paused");
+    assert!(!f.asked().iter().any(|x| x.contains("networks")));
+    let x = job(What::Stop(ids(&["a"])), "web");
+    assert_eq!(x.failed(&x.run(&f.docker).unwrap_err()), "Cannot stop web: Docker answered 500");
+    for (what, verb) in [
+      (What::Start(vec![]), "start"),
+      (What::Restart(vec![]), "restart"),
+      (What::Clean(vec![]), "clean"),
+      (What::StopVm, "stop"),
+    ] {
+      assert_eq!(job(what, "x").failed(&io::Error::other("no")), format!("Cannot {verb} x: no"));
+    }
+  }
+
+  #[test]
+  fn a_job_runs_beside_the_keys() {
+    let t = Instant::now();
+    let (mut a, f) = linked(recorded(), t);
+    let Action::Job(job) = press(&mut a, &[KeyCode::Char(' ')]) else { panic!("no job") };
+    a.spawn(job);
+
+    // its rows say what is being done, and take no other job meanwhile
+    let rows = screen(&mut a, 100);
+    assert_eq!(rows.iter().filter(|x| x.contains("stopping…")).count(), 4, "{rows:#?}");
+    assert_eq!(press(&mut a, &[KeyCode::Char(' '), KeyCode::Char('r')]), Action::None);
+    press(&mut a, &[KeyCode::Char('d'), KeyCode::Down, KeyCode::Char('d')]);
+    assert!(a.confirm.is_none());
+    press(&mut a, &[KeyCode::Char('G')]);
+    assert!(matches!(press(&mut a, &[KeyCode::Char(' ')]), Action::Job(_)));
+
+    // done, the rows are as Docker has them: the lists are read again
+    settle(&mut a, t, |a| a.jobs == 0 && !a.reading);
+    assert!(a.busy.is_empty() && a.msg.content.is_empty());
+    assert_eq!((asked(&f, "POST /containers/"), asked(&f, "GET /containers/json")), (3, 2));
+    assert!(!screen(&mut a, 100).concat().contains("stopping…"));
+
+    // what a delete or a clean did is said; a failure is red
+    press(&mut a, &[KeyCode::Char('4'), KeyCode::Char('g'), KeyCode::Down]);
+    let Action::Job(job) = press(&mut a, &[KeyCode::Char('d'), KeyCode::Char('y')]) else {
+      panic!()
+    };
+    a.spawn(job);
+    row(&screen(&mut a, 100), "Containers  cleaning…");
+    settle(&mut a, t, |a| a.jobs == 0 && !a.reading);
+    assert!(screen(&mut a, 100)[23].starts_with("── Cleaned stopped containers, freed 16K ──"));
+    a.take(
+      Msg::Done(
+        Job { what: What::StopVm, name: "the VM".into(), rows: vec![] },
+        Err(io::Error::other("no")),
+      ),
+      t,
+    );
+    assert_eq!(a.msg, warn("Cannot stop the VM: no"));
+  }
+}

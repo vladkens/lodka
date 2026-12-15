@@ -11,5 +11,6 @@ repository.workspace = true
 libc = "0.2.191"
 lodka-proto = { version = "0.4.0", path = "../lodka-proto" }
 lodka-vmm = { version = "0.4.0", path = "../lodka-vmm" }
-serde = "1.0.230"
+ratatui = "0.30.2"
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

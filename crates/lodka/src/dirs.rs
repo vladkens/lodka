@@ -358,7 +358,7 @@ fn sleep(value: &str) -> Option<Option<Duration>> {
   Some(Some(Duration::from_secs(n.checked_mul(unit)?)))
 }
 
-fn conf_file() -> PathBuf {
+pub fn conf_file() -> PathBuf {
   config_dir().join("lodka.conf")
 }
 

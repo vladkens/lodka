@@ -1,0 +1,2 @@
+# recorded HTTP answers: their CRLFs are part of them
+*.raw -text
