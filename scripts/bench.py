@@ -48,9 +48,9 @@ prints the results as Markdown.
 their code in `$BENCH` (FastAPI under `uvicorn --reload`, vite, and `inotifywait`), one at a
 time, through `--edits` edits of each kind made on the Mac (scripts/livereload.py says which),
 from each edit to the first answer with the new code, then `--pauses` edits, each after the three
-sat `--idle` seconds. It takes about 40 minutes a VM, and skips the VMs it has measured. `--docker`
-measures the Docker that already runs under a context instead, any VM's, neither started nor
-stopped.
+sat `--idle` seconds. It takes about 40 minutes a VM, and skips the VMs it has measured through as
+many edits. `--docker` measures the Docker that already runs under a context instead, any VM's,
+neither started nor stopped, and keeps it as `docker:CONTEXT`.
 
 Times inside the container come from a small node timer. What the bench makes in a VM (its
 container, the app's image, build cache) goes when its work there ends, or at the VM's next start
@@ -1084,14 +1084,28 @@ def mac(args):
     print(line(found))
 
 
+def measured(saved: dict | None, version: str, edits: int, pauses: int) -> bool:
+    """Whether a VM's saved live reload is of this version and of as many edits as asked."""
+    if not saved or saved["version"] != version:
+        return False
+
+    runs = saved["servers"].values()
+    return all(len(x["write"]) == edits and len(x["idle"]) == pauses for x in runs)
+
+
 def reload(args):
     need_setup()
     res = load("reload")
     for name in [args.docker] if args.docker else chosen(args.vms):
         vm = None if args.docker else Vm(name)
+        # A context is kept apart from the VM of its name, and measured each time it is asked for.
+        key = name if vm else f"docker:{name}"
         version = vm.version() if vm else ""
-        saved = res["vms"].get(name)
-        if saved and saved["version"] == version and not args.clean:
+        if (
+            vm
+            and not args.clean
+            and measured(res["vms"].get(key), version, args.edits, args.pauses)
+        ):
             continue
 
         print(f"reload {name}", flush=True)
@@ -1106,7 +1120,7 @@ def reload(args):
             os.environ["DOCKER_CONTEXT"] = name
             found = live(args.edits, args.idle, args.pauses)
 
-        res["vms"][name] = {"version": version} | found
+        res["vms"][key] = {"version": version} | found
         save(res, "reload")
 
     reload_table(res)
