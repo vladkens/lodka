@@ -260,6 +260,13 @@ pub fn is_ext4(dev: &str) -> io::Result<bool> {
   Ok(buf[1080..1082] == [0x53, 0xef])
 }
 
+/// The UUID of the ext4 file system on `dev`, in hex: the superblock's `s_uuid`.
+pub fn ext4_uuid(dev: &str) -> io::Result<String> {
+  let mut buf = [0u8; 1144];
+  fs::File::open(dev)?.read_exact(&mut buf)?;
+  Ok(buf[1128..].iter().map(|x| format!("{x:02x}")).collect())
+}
+
 /// Grows the ext4 file system mounted at `dir` to fill its device `dev`, online, as resize2fs
 /// does: a no-op when it already fills it.
 pub fn grow_ext4(dir: &str, dev: &str) -> io::Result<()> {

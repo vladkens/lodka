@@ -223,6 +223,13 @@ fn var() -> io::Result<()> {
     log!("{e}");
   }
 
+  // NFS 4's client name is the host name, the same on every lodka, without this: a server takes
+  // two Macs for one client restarting and drops the first's opens and locks.
+  let id = sys::ext4_uuid(DATA_DEV);
+  if let Err(e) = id.and_then(|x| fs::write("/sys/fs/nfs/net/nfs_client/identifier", x)) {
+    log!("NFS client id: {e}");
+  }
+
   // root's home keeps what a person leaves there.
   fs::create_dir_all("/var/lib/lodka/root")?;
   mount("/var/lib/lodka/root", "/root", "", libc::MS_BIND, "")
