@@ -252,6 +252,8 @@ struct Link {
   left: Option<Instant>,
   /// A key or a click came with no connection, or the VM woke for someone else.
   wanted: bool,
+  /// It looked again by itself since the last key and found nothing running: not twice.
+  looked: bool,
 }
 
 /// Where the last frame put what a click hits.
@@ -366,7 +368,7 @@ impl App {
   fn new(docker: Docker, vm: Vm, info: vm::Info, now: Instant) -> Self {
     let (tx, rx) = mpsc::channel();
     // the start is the person at the UI: a sleeping VM wakes for it
-    let link = Link { events: None, n: 0, used: now, left: None, wanted: true };
+    let link = Link { events: None, n: 0, used: now, left: None, wanted: true, looked: false };
     Self {
       docker,
       tx,
@@ -427,9 +429,13 @@ impl App {
       // Docker isn't up yet: the VM's state says when
       Vm::Starting => Step::Stay,
       _ if self.link.wanted => Step::Connect,
-      // awake past its sleep time: someone else keeps it up, and may have started containers
+      // awake past its sleep time: someone else keeps it up, and may have started containers.
+      // One look: a look keeps the VM awake too, and two UIs would take each other's for a use
       Vm::Up => match (self.link.left, sleep) {
-        (Some(t), Some(x)) if now.saturating_duration_since(t) >= x + GRACE => Step::Connect,
+        (Some(t), Some(x)) if !self.link.looked => match now.saturating_duration_since(t) {
+          past if past >= x + GRACE => Step::Connect,
+          _ => Step::Stay,
+        },
         _ => Step::Stay,
       },
       Vm::Asleep => Step::Stay,
@@ -438,7 +444,7 @@ impl App {
 
   /// A key or a click: the person is at the UI, which asks Docker again if it had let go.
   fn touch(&mut self, now: Instant) {
-    self.link.used = now;
+    (self.link.used, self.link.looked) = (now, false);
     self.link.wanted = self.link.events.is_none();
   }
 
@@ -449,6 +455,7 @@ impl App {
       return;
     }
 
+    self.link.looked = false;
     if vm == Vm::Up && self.link.events.is_none() {
       self.link.wanted = true;
     }
@@ -465,6 +472,8 @@ impl App {
   /// Connects to Docker's events, then reads everything once they come: no change is missed
   /// between the two. The request waits on its thread while a sleeping VM wakes.
   fn connect(&mut self, now: Instant) {
+    // nobody asked for it: the UI's own look
+    self.link.looked = !self.link.wanted;
     (self.link.wanted, self.link.used) = (false, now);
     let stream = self.docker.dial().and_then(|s| Ok((s.try_clone()?, s)));
     let (mine, s) = match stream {
@@ -564,6 +573,7 @@ impl App {
       Msg::Lists(Ok((containers, images, volumes))) => {
         (self.containers, self.images, self.volumes) = (containers, images, volumes);
         (self.loaded, self.reading) = (true, false);
+        self.link.looked &= self.running() == 0;
 
         // the numbers of what stopped go; logs that ended read on when their container runs
         let up = |id: &String| self.containers.iter().any(|x| x.id == *id && x.up());
@@ -2050,6 +2060,24 @@ pub mod tests {
     assert_eq!(asked(&f, "GET /events"), 2);
     read(&mut a, &f, after(1151), 3);
     assert_eq!(asked(&f, "GET /events"), 3);
+
+    // once: nothing ran, and a look keeps the VM awake as a use does. A second UI's look
+    // must not pass for that someone, nor this one's for the other
+    a.tick(after(1211));
+    f.wait_open(0);
+    a.tick(after(1301));
+    a.tick(after(9000));
+    assert_eq!((asked(&f, "GET /events"), a.link.events.is_none()), (3, true));
+
+    // a key is the person back: it connects, and a look is due again after it
+    press(&mut a, &[KeyCode::Down]);
+    read(&mut a, &f, after(9001), 4);
+    a.tick(after(9061));
+    f.wait_open(0);
+    a.tick(after(9150));
+    assert_eq!(asked(&f, "GET /events"), 4);
+    read(&mut a, &f, after(9151), 5);
+    assert_eq!(asked(&f, "GET /events"), 5);
   }
 
   #[test]
