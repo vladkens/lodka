@@ -729,11 +729,13 @@ def idle_of(vm: Vm, box: bool) -> dict:
     are what each took since the first read, or since it started if it came later. With `box`
     a container that only sleeps runs meanwhile."""
     vm.start()
-    with inside(vm):
+    try:
         if box:
             if not quiet("docker", "image", "inspect", IMAGE):
                 sh("docker", "load", "-q", "-i", str(BENCH / "image.tar"))
 
+            # The mark: a stopped run's container goes at the VM's next start.
+            mark(vm).write_text(sh("docker", "info", "--format", "{{json .SystemTime}}"))
             sh("docker", "run", "-d", "--name", BOX, IMAGE, "sleep", "infinity")
 
         time.sleep(10)
@@ -747,6 +749,11 @@ def idle_of(vm: Vm, box: bool) -> dict:
             time.sleep(min(5, left))
             last = usage(vm.pids())
             seen |= last
+
+        tidy(vm)
+    except BaseException:
+        vm.halt()
+        raise
 
     vm.stop()
     zero = Usage(0, 0.0, 0)
