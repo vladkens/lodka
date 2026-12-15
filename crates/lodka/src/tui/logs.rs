@@ -57,7 +57,8 @@ pub struct Logs {
   pub name: String,
   /// The stream's text from its thread, or why Docker gave none.
   rx: Receiver<Result<Vec<u8>, String>>,
-  /// The connection, shut when the view closes: an open one keeps the VM awake.
+  /// The connection, shut when the stream ends or the view closes: an open one keeps the VM
+  /// awake.
   stream: UnixStream,
   ended: bool,
   failed: Option<String>,
@@ -143,6 +144,8 @@ impl Logs {
         Ok(Err(e)) => self.failed = Some(e),
         Err(TryRecvError::Empty) => break,
         Err(TryRecvError::Disconnected) => {
+          // Docker keeps a connection after its answer ended, and the view may stay for long
+          let _ = self.stream.shutdown(Shutdown::Both);
           self.ended = true;
           break;
         }
@@ -770,6 +773,23 @@ mod tests {
     pump(&mut gone, 0);
     let low = shown(&mut gone, 80, 6).remove(5);
     assert!(low.starts_with("── Cannot read the logs: No such container: gone ──"), "{low}");
+  }
+
+  #[test]
+  fn shuts_its_connection_when_the_stream_ends() {
+    let (ours, mut theirs) = UnixStream::pair().unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let mut x = Logs::new("0a1b", "web", rx, ours);
+    theirs.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    x.pump();
+    assert!(!x.ended() && theirs.read(&mut [0; 1]).is_err());
+
+    // the container stopped and the view stays open: nothing of it holds Docker, or the VM
+    // would never sleep under it
+    drop(tx);
+    x.pump();
+    assert!(x.ended());
+    assert_eq!(theirs.read(&mut [0; 1]).unwrap(), 0);
   }
 
   #[test]
