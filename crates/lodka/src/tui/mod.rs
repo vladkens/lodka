@@ -18,6 +18,7 @@ mod widgets;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1447,6 +1448,15 @@ pub fn run() -> io::Result<()> {
   })
 }
 
+/// Drops what was typed into the terminal `fd` and not read.
+fn drop_typed(fd: RawFd) -> io::Result<()> {
+  // SAFETY: the call takes a descriptor and a constant, no memory
+  match unsafe { libc::tcflush(fd, libc::TCIFLUSH) } {
+    0 => Ok(()),
+    _ => Err(io::Error::last_os_error()),
+  }
+}
+
 /// Runs `f` on the terminal as it was before the UI, which steps aside and comes back after.
 fn aside<T>(term: &mut DefaultTerminal, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
   // the cursor too, which every frame hides: a shell is typed in, and Ctrl+C there ends lodka
@@ -1454,8 +1464,10 @@ fn aside<T>(term: &mut DefaultTerminal, f: impl FnOnce() -> io::Result<T>) -> io
   disable_raw_mode()?;
   let res = f();
   enable_raw_mode()?;
+  // what was typed meanwhile and nobody read: a second Space while the VM started would stop
+  // it. In the terminal first: a key left there comes only with the next one, so no poll sees it
+  drop_typed(io::stdin().as_raw_fd())?;
   execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
-  // what was typed meanwhile and nobody read: a second Space while the VM started would stop it
   while event::poll(Duration::ZERO)? {
     event::read()?;
   }
@@ -2122,6 +2134,40 @@ pub mod tests {
     assert_eq!((a.step(after(189)), a.step(after(190))), (Step::Stay, Step::Connect));
     (a.info.conf.sleep, a.containers) = (Some(Duration::from_secs(300)), app().containers);
     assert_eq!((a.step(after(189)), a.step(after(190))), (Step::Stay, Step::Connect));
+  }
+
+  #[test]
+  fn drops_what_was_typed_while_aside() {
+    use std::fs::File;
+    use std::os::fd::FromRawFd;
+
+    // a terminal of our own in line mode, as while `lodka start` runs, a Space typed into it:
+    // the bytes to read once it is back in raw mode
+    let typed = |drop: bool| {
+      let (mut master, mut slave, mut n) = (0, 0, 0);
+      let (name, mode, size) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+      // SAFETY: the two descriptors are written to, the rest may be null
+      assert_eq!(unsafe { libc::openpty(&mut master, &mut slave, name, mode, size) }, 0);
+      // SAFETY: openpty opened both, owned from here on
+      let (mut master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+      master.write_all(b" ").unwrap();
+      if drop {
+        drop_typed(slave.as_raw_fd()).unwrap();
+      }
+
+      // SAFETY: termios is plain data that tcgetattr fills, FIONREAD writes one int
+      unsafe {
+        let mut mode: libc::termios = std::mem::zeroed();
+        libc::tcgetattr(slave.as_raw_fd(), &mut mode);
+        libc::cfmakeraw(&mut mode);
+        libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &mode);
+        libc::ioctl(slave.as_raw_fd(), libc::FIONREAD, &mut n);
+      }
+
+      n
+    };
+
+    assert_eq!((typed(false), typed(true)), (1, 0));
   }
 
   #[test]
