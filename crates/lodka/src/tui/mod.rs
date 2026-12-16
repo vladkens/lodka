@@ -77,6 +77,7 @@ const KEYS: &[(&str, &str)] = &[
   ("r", "restart"),
   ("d", "delete, or clean"),
   ("→ enter", "a container's logs"),
+  ("drag", "in the logs: select text and copy it"),
   ("x", "a shell in the container or volume"),
   ("o", "the published port in the browser"),
   ("e", "the folder in Finder"),
@@ -816,6 +817,7 @@ impl App {
     }
 
     if let Some(logs) = &mut self.logs {
+      self.msg = Span::default();
       if logs.handle_key(code) {
         self.logs = None;
       }
@@ -869,14 +871,16 @@ impl App {
   }
 
   /// A click on a tab switches to it, on a header sorts by it, on a row selects it, on the
-  /// selected row opens it; the wheel moves the selection, or scrolls the logs; a click on a
-  /// key of a window's border presses it, one outside a window closes it.
+  /// selected row opens it, on a key of a window's border presses it, outside a window closes
+  /// it. The wheel moves the selection or scrolls the logs, where the pointer picks text.
   pub fn handle_mouse(&mut self, m: MouseEvent, now: Instant) -> Action {
     let at = Position::new(m.column, m.row);
+    let picks = self.logs.is_some() && self.window.is_none();
     let wheel = match m.kind {
       MouseEventKind::ScrollUp => -(WHEEL as isize),
       MouseEventKind::ScrollDown => WHEEL as isize,
       MouseEventKind::Down(MouseButton::Left) => 0,
+      MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) if picks => 0,
       _ => return Action::None,
     };
 
@@ -898,8 +902,18 @@ impl App {
     }
 
     if let Some(logs) = &mut self.logs {
-      logs.scroll(wheel);
-      return Action::None;
+      if wheel != 0 {
+        logs.scroll(wheel);
+        return Action::None;
+      }
+
+      let Some(text) = logs.point(m.kind, at) else { return Action::None };
+      self.msg = faint(match text.lines().count() {
+        0 | 1 => "Copied".to_string(),
+        n => format!("Copied {n} lines"),
+      });
+
+      return Action::Copy(text);
     }
 
     if self.help {
@@ -968,13 +982,11 @@ impl App {
 
   /// Logs whose stream ended with their container read on once it runs again.
   fn follow_logs(&mut self) {
-    let Some(logs) = &self.logs else { return };
+    let Some(logs) = &mut self.logs else { return };
     let runs = self.containers.iter().any(|x| x.id == logs.id && x.state == "running");
-    if logs.waits()
-      && runs
-      && let Ok(x) = Logs::open(&self.docker, &logs.id, &logs.name)
-    {
-      self.logs = Some(x);
+    if logs.waits() && runs {
+      // a Docker that is gone is said by the lists
+      let _ = logs.resume();
     }
   }
 
@@ -1274,7 +1286,7 @@ impl App {
           None => vec![dim("removed")],
         };
 
-        logs.draw(f, state);
+        logs.draw(f, state, &self.msg);
       }
       None => self.draw_tab(f),
     }

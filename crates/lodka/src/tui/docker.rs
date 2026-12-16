@@ -369,10 +369,12 @@ fn failed(status: u16, body: &[u8]) -> io::Error {
   })
 }
 
-/// The last `tail` lines of a container's logs on `s`, then the new ones as they come: the
-/// stream, and whether it is in frames (not a TTY's).
-pub fn logs(s: UnixStream, id: &str, tail: usize) -> io::Result<(Body, bool)> {
-  let path = format!("/containers/{id}/logs?stdout=1&stderr=1&follow=1&tail={tail}");
+/// The last `tail` lines of a container's logs on `s`, each after the time Docker took it; with
+/// `follow`, then the new ones as they come. The stream, and whether it is in frames (not a
+/// TTY's).
+pub fn logs(s: UnixStream, id: &str, tail: usize, follow: bool) -> io::Result<(Body, bool)> {
+  let more = if follow { "&follow=1" } else { "" };
+  let path = format!("/containers/{id}/logs?stdout=1&stderr=1&timestamps=1&tail={tail}{more}");
   let mut rep = ask(s, "GET", &path)?;
   if rep.status != 200 {
     let mut body = Vec::new();
@@ -392,15 +394,93 @@ pub struct Frames {
 }
 
 impl Frames {
-  /// The text of the whole frames in what came so far; the rest waits for more.
-  pub fn push(&mut self, data: &[u8]) -> Vec<u8> {
+  /// The texts of the whole frames in what came so far; the rest waits for more.
+  pub fn push(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
     self.buf.extend_from_slice(data);
     let (mut out, mut at) = (Vec::new(), 0);
     while let Some(head) = self.buf.get(at..at + 8) {
       let len = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
       let Some(text) = self.buf.get(at + 8..at + 8 + len) else { break };
-      out.extend_from_slice(text);
+      out.push(text.to_vec());
       at += 8 + len;
+    }
+
+    self.buf.drain(..at);
+    out
+  }
+}
+
+/// When Docker took a line of the logs: seconds since 1970, and nanoseconds. Lines are in the
+/// order of their times.
+pub type Stamp = (i64, u32);
+
+/// A piece of the logs as Docker took it: a line, or 16K of a line that goes on; with its time
+/// when the piece starts with one.
+pub type Entry = (Option<Stamp>, Vec<u8>);
+
+/// Bytes a time takes at most, with the space after it.
+const STAMP: usize = 40;
+/// Docker's buffer for a line: a longer one comes in pieces of it, each with a time.
+const PIECE: usize = 16 << 10;
+
+/// The time `data` starts with in logs asked with timestamps, and the bytes it takes with the
+/// space after it: `2026-12-16T22:29:06.611038024Z `.
+fn stamp(data: &[u8]) -> Option<(Stamp, usize)> {
+  let n = data.iter().take(STAMP).position(|x| *x == b' ')?;
+  let text = std::str::from_utf8(&data[..n]).ok()?;
+  let part = text.get(19..)?.strip_prefix('.').unwrap_or_default();
+  let digits = part.bytes().take_while(u8::is_ascii_digit).take(9).enumerate();
+  let nanos = digits.map(|(i, x)| u32::from(x - b'0') * 10u32.pow(8 - i as u32)).sum();
+  Some(((epoch(text)?, nanos), n + 1))
+}
+
+/// The entries of a logs stream asked with timestamps: one a frame; in a TTY's raw stream, which
+/// is the text alone, one up to its `\n` or to the end of Docker's buffer.
+pub struct Entries {
+  frames: Option<Frames>,
+  buf: Vec<u8>,
+  /// Bytes taken of the raw entry being read; 0 between two.
+  taken: usize,
+}
+
+impl Entries {
+  pub fn new(framed: bool) -> Entries {
+    Entries { frames: framed.then(Frames::default), buf: vec![], taken: 0 }
+  }
+
+  /// The entries in what came so far. A raw one comes as far as it is, its time with its start.
+  pub fn push(&mut self, data: &[u8]) -> Vec<Entry> {
+    if let Some(frames) = &mut self.frames {
+      let entry = |x: Vec<u8>| match stamp(&x) {
+        Some((at, n)) => (Some(at), x[n..].to_vec()),
+        None => (None, x),
+      };
+
+      return frames.push(data).into_iter().map(entry).collect();
+    }
+
+    self.buf.extend_from_slice(data);
+    let (mut out, mut at) = (vec![], 0);
+    loop {
+      let rest = &self.buf[at..];
+      let (time, skip) = match self.taken {
+        // a read may cut the time: it waits for its end, and for a byte of its text
+        0 if rest.len() < STAMP && !rest.iter().any(|x| *x == b' ' || *x == b'\n') => break,
+        0 => stamp(rest).map_or((None, 0), |x| (Some(x.0), x.1)),
+        _ => (None, 0),
+      };
+
+      let text = &rest[skip..];
+      if text.is_empty() {
+        break;
+      }
+
+      let line = text.iter().position(|x| *x == b'\n').map_or(text.len(), |i| i + 1);
+      let n = line.min(PIECE - self.taken);
+      out.push((time, text[..n].to_vec()));
+      at += skip + n;
+      let whole = text[n - 1] == b'\n' || self.taken + n == PIECE;
+      self.taken = if whole { 0 } else { self.taken + n };
     }
 
     self.buf.drain(..at);
@@ -911,6 +991,21 @@ pub mod tests {
     }
   }
 
+  /// Docker's answer with lines `line N` of a container's logs in frames, the line's number in
+  /// its time.
+  pub fn logged(lines: std::ops::RangeInclusive<usize>) -> Vec<u8> {
+    let kind = "Content-Type: application/vnd.docker.multiplexed-stream";
+    let mut out = format!("HTTP/1.1 200 OK\r\n{kind}\r\nTransfer-Encoding: chunked\r\n\r\n");
+    for i in lines {
+      let text = format!("2026-12-15T05:{:02}:{:02}.000000000Z line {i}\n", i / 60, i % 60);
+      let size = String::from_utf8((text.len() as u32).to_be_bytes().to_vec()).unwrap();
+      out.push_str(&format!("{:x}\r\n\x01\0\0\0{size}{text}\r\n", 8 + text.len()));
+    }
+
+    out.push_str("0\r\n\r\n");
+    out.into_bytes()
+  }
+
   /// The recorded lists, read as of the moment they were recorded.
   pub fn lists() -> (Vec<Container>, Vec<Image>, Vec<Volume>, Df) {
     let f = fake(recorded());
@@ -1098,31 +1193,75 @@ pub mod tests {
   #[test]
   fn reads_both_kinds_of_logs() {
     let f = fake(recorded());
-    let read = |id: &str| {
-      let (mut body, framed) = logs(f.docker.dial().unwrap(), id, 1000).unwrap();
+    let read = |id: &str, follow: bool| {
+      let (mut body, framed) = logs(f.docker.dial().unwrap(), id, 1000, follow).unwrap();
       let mut data = Vec::new();
       // the fake ends a stream by closing, where Docker keeps it for more
       let _ = body.read_to_end(&mut data);
       (data, framed)
     };
 
-    let (data, framed) = read("tty");
-    assert!(!framed && data.starts_with(b"\x1b[32mnote\x1b[0m "), "{data:?}");
+    // a TTY's raw stream: each line after its time
+    let (data, framed) = read("tty", true);
+    assert!(!framed && data.starts_with(b"2026-12-15T05:29:00.611038024Z \x1b[32mnote\x1b[0m "));
+    let text = |x: &[Entry]| String::from_utf8(x.iter().flat_map(|x| x.1.clone()).collect());
+    let times = |x: &[Entry]| x.iter().filter_map(|x| x.0).collect::<Vec<_>>();
+    let all = Entries::new(false).push(&data);
+    assert!(text(&all).unwrap().starts_with("\x1b[32mnote\x1b[0m 1\r\r\n\x1b[32mnote\x1b[0m 2\r"));
+    assert_eq!(
+      (all.len(), times(&all).len(), times(&all)[0]),
+      (11, 11, (1_797_312_540, 611_038_024))
+    );
+    assert!(times(&all).is_sorted());
 
     // frames, whole or cut anywhere
-    let (data, framed) = read("api");
+    let (data, framed) = read("api", false);
     assert!(framed);
-    let whole = String::from_utf8(Frames::default().push(&data)).unwrap();
+    let all = Entries::new(true).push(&data);
+    let whole = text(&all).unwrap();
     assert!(whole.starts_with("GET /orders/") && whole.contains("\nwarn slow query "), "{whole}");
-    assert!(!whole.contains('\0') && whole.ends_with('\n'));
+    assert!(!whole.contains('\0') && !whole.contains("2026-") && whole.ends_with('\n'));
+    assert_eq!((all.len(), times(&all).len()), (12, 12));
     for cut in [1, 7, 8, 9, 30] {
-      let mut frames = Frames::default();
-      let parts: Vec<u8> = data.chunks(cut).flat_map(|x| frames.push(x)).collect();
-      assert_eq!(String::from_utf8(parts).unwrap(), whole, "{cut}");
+      let mut entries = Entries::new(true);
+      let parts: Vec<Entry> = data.chunks(cut).flat_map(|x| entries.push(x)).collect();
+      assert_eq!(parts, all, "{cut}");
     }
 
     let asked = f.asked();
-    assert!(asked[0].ends_with("/logs?stdout=1&stderr=1&follow=1&tail=1000"), "{asked:?}");
+    assert!(asked[0].ends_with("/logs?stdout=1&stderr=1&timestamps=1&tail=1000&follow=1"));
+    assert!(asked[1].ends_with("/logs?stdout=1&stderr=1&timestamps=1&tail=1000"), "{asked:?}");
+  }
+
+  #[test]
+  fn takes_the_time_off_each_piece_of_a_raw_stream() {
+    let at = |sec: i64| (1_797_460_146 + sec, 611_038_024);
+    assert_eq!(stamp(b"2026-12-16T22:29:06.611038024Z text"), Some((at(0), 31)));
+    assert_eq!(stamp(b"2026-12-17T00:29:07.5+02:00 text"), Some(((at(1).0, 500_000_000), 28)));
+    assert_eq!(stamp(b"2026-12-16T22:29:06Z "), Some(((at(0).0, 0), 21)));
+    for none in
+      [&b"GET /orders/1 200"[..], b"2026-12-16T22:29:06.611038024Z", b"2026-12-16 text", b""]
+    {
+      assert_eq!(stamp(none), None, "{}", String::from_utf8_lossy(none));
+    }
+
+    // a line longer than Docker's buffer comes in pieces of it, each with a time
+    let long = "x".repeat(40_000);
+    let end = format!("{}\n", &long[2 * PIECE..]);
+    let mut data = Vec::new();
+    for (i, text) in ["one\r\n", &long[..PIECE], &long[..PIECE], &end, "la st\n"].iter().enumerate()
+    {
+      data.extend(format!("2026-12-16T22:29:{:02}.611038024Z {text}", 6 + i).bytes());
+    }
+
+    for cut in [1, 7, 31, 4096, PIECE, data.len()] {
+      let mut entries = Entries::new(false);
+      let got: Vec<Entry> = data.chunks(cut).flat_map(|x| entries.push(x)).collect();
+      let text: Vec<u8> = got.iter().flat_map(|x| x.1.clone()).collect();
+      assert!(text == format!("one\r\n{long}\nla st\n").into_bytes(), "{cut}");
+      let times: Vec<Stamp> = got.iter().filter_map(|x| x.0).collect();
+      assert_eq!(times, [at(0), at(1), at(2), at(3), at(4)], "{cut}");
+    }
   }
 
   #[test]
