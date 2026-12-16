@@ -82,20 +82,32 @@ enum Older {
   None,
 }
 
+/// The time of the last entry taken, and how many entries came with it: Docker gives the
+/// pieces of a line longer than its buffer the time of the first.
+type Seen = (Stamp, usize);
+
+/// What was seen, after the entries of `new`.
+fn after(was: Option<Seen>, new: &[Entry]) -> Option<Seen> {
+  new.iter().filter_map(|x| x.0).fold(was, |was, at| match was {
+    Some((t, n)) if t == at => Some((t, n + 1)),
+    _ => Some((at, 1)),
+  })
+}
+
 /// Where a stream goes on from what the view has. Docker starts one with the last lines again,
-/// `TAIL` at most: the view has those up to the entry taken at its last time.
+/// `TAIL` at most: the view has those up to the entries taken at its last time.
 enum Join {
-  /// That time, the entries so far, and how many of them have a time.
-  Looking(Stamp, Vec<Entry>, usize),
-  /// Its entry came: what is left of it comes without a time, or with the same one, as the
-  /// pieces of a line longer than Docker's buffer do.
-  Found(Stamp),
+  /// What the view saw last, the entries so far, and how many of them have a time.
+  Looking(Seen, Vec<Entry>, usize),
+  /// The first of its entries came: so many more with that time the view has, and what comes
+  /// of them without a time.
+  Found(Stamp, usize),
   /// Every entry is new.
   Live,
 }
 
 impl Join {
-  fn new(seen: Option<Stamp>) -> Join {
+  fn new(seen: Option<Seen>) -> Join {
     seen.map_or(Join::Live, |x| Join::Looking(x, vec![], 0))
   }
 
@@ -105,8 +117,16 @@ impl Join {
   fn take(&mut self, new: Vec<Entry>) -> (bool, Vec<Entry>) {
     let (mut anew, mut out) = (false, vec![]);
     for x in new {
-      let Join::Looking(seen, kept, n) = &mut *self else {
-        let rest = matches!(self, Join::Found(seen) if x.0.is_none_or(|at| at == *seen));
+      let Join::Looking((seen, had), kept, n) = &mut *self else {
+        let rest = match self {
+          Join::Found(..) if x.0.is_none() => true,
+          Join::Found(seen, left) if *left > 0 && x.0 == Some(*seen) => {
+            *left -= 1;
+            true
+          }
+          _ => false,
+        };
+
         if !rest {
           *self = Join::Live;
           out.push(x);
@@ -116,7 +136,7 @@ impl Join {
       };
 
       if x.0 == Some(*seen) {
-        *self = Join::Found(*seen);
+        *self = Join::Found(*seen, *had - 1);
         continue;
       }
 
@@ -192,8 +212,8 @@ pub struct Logs {
   /// The last lines came: before them there is nothing to show yet.
   read: bool,
   text: Text,
-  /// The time of the last entry taken: a stream goes on after it.
-  seen: Option<Stamp>,
+  /// What a stream goes on after.
+  seen: Option<Seen>,
   older: Older,
   /// The width the lines' rows are counted at.
   wide: usize,
@@ -233,7 +253,7 @@ fn all(got: &[Entry], tail: usize) -> bool {
 /// Reads the logs of container `id` on a thread, so a VM that wakes for them keeps the keys
 /// live: the last lines Docker has, at once, unless the view has the lines up to `seen`; then
 /// the new ones on `s` as they come.
-fn read(d: Docker, s: UnixStream, id: String, mut seen: Option<Stamp>) -> Receiver<Got> {
+fn read(d: Docker, s: UnixStream, id: String, mut seen: Option<Seen>) -> Receiver<Got> {
   let (tx, rx) = mpsc::sync_channel(AHEAD);
   thread::spawn(move || {
     if seen.is_none() {
@@ -242,7 +262,7 @@ fn read(d: Docker, s: UnixStream, id: String, mut seen: Option<Stamp>) -> Receiv
         Err(e) => return drop(tx.send(Got::Failed(e.to_string()))),
       };
 
-      seen = tail.iter().rev().find_map(|x| x.0);
+      seen = after(None, &tail);
       let whole = all(&tail, TAIL);
       if tx.send(Got::Tail(tail, whole)).is_err() {
         return;
@@ -394,7 +414,7 @@ impl Logs {
   /// follows the end, where nobody reads them.
   fn take(&mut self, new: &[Entry]) {
     new.iter().for_each(|x| self.text.feed(x));
-    self.seen = new.iter().rev().find_map(|x| x.0).or(self.seen);
+    self.seen = after(self.seen, new);
     let most = if self.follow && self.held.is_none() { KEEP } else { MOST };
     let n = self.text.rows.len().saturating_sub(most);
     if n > 0 {
@@ -1109,9 +1129,9 @@ mod tests {
     let texts = |x: &[Entry]| x.iter().map(|x| String::from_utf8_lossy(&x.1)).collect::<String>();
 
     // the last lines again, then the new ones: the view has those up to its last, all of it
-    let mut join = Join::new(Some((3, 0)));
+    let mut join = Join::new(Some(((3, 0), 1)));
     assert_eq!(join.take(vec![e(1, "a"), e(2, "b")]), (false, vec![]));
-    let (anew, new) = join.take(vec![e(3, "c"), piece("C"), e(3, "c"), e(4, "d"), piece("D")]);
+    let (anew, new) = join.take(vec![e(3, "c"), piece("C"), e(4, "d"), piece("D")]);
     assert_eq!((anew, texts(&new).as_str()), (false, "dD"));
 
     // after it every entry is new, whatever its time
@@ -1120,19 +1140,28 @@ mod tests {
     // a view with nothing takes all
     assert_eq!(Join::new(None).take(vec![e(1, "a"), piece("A")]).1.len(), 2);
 
+    // the pieces of a long line have one time: the view has two of them, the third is new,
+    // though it comes much later, as the rest of a line that is still written
+    let long = [e(1, "a"), e(3, "c"), piece("C"), e(3, "d")];
+    let mut join = Join::new(after(None, &long));
+    assert_eq!(join.take(long.to_vec()), (false, vec![]));
+    assert_eq!(join.take(vec![piece("D")]), (false, vec![]));
+    let (anew, new) = join.take(vec![e(3, "e"), piece("E"), e(3, "f\n"), e(4, "g")]);
+    assert_eq!((anew, texts(&new).as_str()), (false, "eEf\ng"));
+
     // the stream starts after the view's last line: lines are missing in between
-    let mut join = Join::new(Some((3, 0)));
+    let mut join = Join::new(Some(((3, 0), 1)));
     let (anew, new) = join.take(vec![e(7, "x"), e(8, "y")]);
     assert_eq!((anew, texts(&new).as_str()), (true, "xy"));
     assert!(!join.take(vec![e(9, "z")]).0);
 
     // a clock set back, the times out of order: the view starts anew with all, none twice
-    let mut join = Join::new(Some((5, 0)));
+    let mut join = Join::new(Some(((5, 0), 1)));
     let (anew, new) = join.take(vec![e(3, "a"), e(9, "b"), e(4, "c"), e(5, "d"), e(6, "e")]);
     assert_eq!((anew, texts(&new).as_str()), (true, "abcde"));
 
     // the view's last time is nowhere in the lines a stream starts with, `TAIL` at most
-    let mut join = Join::new(Some((5_000, 0)));
+    let mut join = Join::new(Some(((5_000, 0), 1)));
     assert_eq!(join.take((1..TAIL as i64).map(|i| e(i, "x")).collect()), (false, vec![]));
     let (anew, new) = join.take(vec![e(1_000, "y"), e(1_001, "z")]);
     assert_eq!((anew, new.len()), (true, TAIL + 1));
@@ -1147,7 +1176,7 @@ mod tests {
     x.pump();
     assert_eq!(
       (text(&x), x.seen, x.follow, x.picked),
-      (vec!["new".into()], Some((9, 0)), true, None)
+      (vec!["new".into()], Some(((9, 0), 1)), true, None)
     );
 
     // older lines that can't be read are no failure of the logs: asked for again on a move
