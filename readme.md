@@ -23,7 +23,7 @@ docker run --rm hello-world   # then the docker commands you know
 ## 🌟 Features
 
 - ⚡ **Up in about a second**; `git status` in your folders 5× faster than in OrbStack
-- 🔁 **Live reload, no polling**: vite in a container serves a save on the Mac in 22 ms
+- 🔁 **Live reload just works**: dev servers in containers see your saves on the Mac at once
 - 📂 **Your home in the VM** at the same path: `docker run -v "$PWD:/app"` just works
 - 🔒 **No `~/Library` or `~/.*` in the VM**; read-only folders even its root can't change
 - 🧠 **Light when idle**: about 1% of one core and 0.5 GB; freed memory goes back to the Mac
@@ -187,11 +187,10 @@ builds a small TypeScript app with no cache, offline. *`docker run`* is a warm `
 after 5 min with no containers. The numbers are medians of 3 rounds, on a MacBook Pro with an
 Apple M2 and 24 GB, macOS 27.
 
-Live reload, with FastAPI under `uvicorn --reload`, vite and `inotifywait` in containers and their
-code edited on the Mac: lodka's servers missed none of 1605 saves each, and vite served a save in
-22 ms, as in OrbStack, Docker Desktop and [Kiri](https://github.com/libracoder/kiri) (20–24 ms).
-A `git checkout` of 216 files reached vite in 47 ms, against 107 ms in OrbStack. Colima's servers
-reloaded on no save.
+Live reload was measured too: dev servers in containers (FastAPI under uvicorn, vite), their code
+edited on the Mac. In lodka they missed no save and reloaded as fast as in OrbStack, Docker Desktop
+and [Kiri](https://github.com/libracoder/kiri), and after a `git checkout` about twice as fast as
+in OrbStack. In Colima they reloaded on no save.
 
 The first `git status` after a start, `find`, Mac edits seen through inotify, every kind of save
 under live reload, `npm ci` and 1 GiB written inside a container, the stop, idle CPU, the versions
