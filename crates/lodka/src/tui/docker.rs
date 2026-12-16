@@ -420,7 +420,7 @@ pub type Entry = (Option<Stamp>, Vec<u8>);
 
 /// Bytes a time takes at most, with the space after it.
 const STAMP: usize = 40;
-/// Docker's buffer for a line: a longer one comes in pieces of it, each with a time.
+/// Docker's buffer for a line: a longer one comes in pieces of it, each after a time.
 const PIECE: usize = 16 << 10;
 
 /// The time `data` starts with in logs asked with timestamps, and the bytes it takes with the
@@ -1245,7 +1245,7 @@ pub mod tests {
       assert_eq!(stamp(none), None, "{}", String::from_utf8_lossy(none));
     }
 
-    // a line longer than Docker's buffer comes in pieces of it, each with a time
+    // a line longer than Docker's buffer comes in pieces of it, each after a time
     let long = "x".repeat(40_000);
     let end = format!("{}\n", &long[2 * PIECE..]);
     let mut data = Vec::new();

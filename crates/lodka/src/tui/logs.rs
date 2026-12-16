@@ -87,8 +87,9 @@ enum Older {
 enum Join {
   /// That time, the entries so far, and how many of them have a time.
   Looking(Stamp, Vec<Entry>, usize),
-  /// Its entry came: what is left of it comes without a time.
-  Found,
+  /// Its entry came: what is left of it comes without a time, or with the same one, as the
+  /// pieces of a line longer than Docker's buffer do.
+  Found(Stamp),
   /// Every entry is new.
   Live,
 }
@@ -105,7 +106,7 @@ impl Join {
     let (mut anew, mut out) = (false, vec![]);
     for x in new {
       let Join::Looking(seen, kept, n) = &mut *self else {
-        let rest = matches!(self, Join::Found) && x.0.is_none();
+        let rest = matches!(self, Join::Found(seen) if x.0.is_none_or(|at| at == *seen));
         if !rest {
           *self = Join::Live;
           out.push(x);
@@ -115,7 +116,7 @@ impl Join {
       };
 
       if x.0 == Some(*seen) {
-        *self = Join::Found;
+        *self = Join::Found(*seen);
         continue;
       }
 
@@ -1110,7 +1111,7 @@ mod tests {
     // the last lines again, then the new ones: the view has those up to its last, all of it
     let mut join = Join::new(Some((3, 0)));
     assert_eq!(join.take(vec![e(1, "a"), e(2, "b")]), (false, vec![]));
-    let (anew, new) = join.take(vec![e(3, "c"), piece("C"), e(4, "d"), piece("D")]);
+    let (anew, new) = join.take(vec![e(3, "c"), piece("C"), e(3, "c"), e(4, "d"), piece("D")]);
     assert_eq!((anew, texts(&new).as_str()), (false, "dD"));
 
     // after it every entry is new, whatever its time
