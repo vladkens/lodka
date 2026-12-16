@@ -831,7 +831,7 @@ mod tests {
       ),
       Action::None
     );
-    assert!(a.logs.is_some() && a.confirm.is_none() && !a.help);
+    assert!(a.logs.is_some() && a.window.is_none() && !a.help);
     assert_eq!(press(&mut a, &[KeyCode::Char('q')]), Action::Quit);
 
     // closed, its connection is: only the events hold Docker

@@ -1,17 +1,26 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
-//! The Volumes tab: each volume with its size, age and the containers that use it.
+//! The Volumes tab: each volume with its size, age, the containers that use it and where it is
+//! mounted in them.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 use ratatui::widgets::{Cell, Row};
 
+use super::containers::UNDONE;
+use super::docker::{Container, Volume};
+use super::images::{AGE, LONG, SIZE, USED, in_use};
 use super::theme::{DASH, dim, faint, text};
-use super::widgets::{fmt_age, fmt_size};
-use super::{App, Confirm, Job, NAME, Sort, What};
+use super::widgets::{fmt_age, fmt_size, several, shorten, shorten_end};
+use super::{App, GAP, Job, Sort, What, Window};
 
-/// Cells of AGE and SIZE, each with room for the mark of its order.
-const WIDTHS: [u16; 2] = [5, 6];
+/// The cells MOUNTED AT needs to show; last, it takes what is left.
+const AT: u16 = 12;
+/// What a window says of a volume asked to be shown in Finder, and of a shell in one that no
+/// running container has.
+pub const NOT_ON_MAC: &str =
+  "A volume is on the VM's disk, not in a folder of the Mac. x opens a shell in it";
+pub const NOT_RUNNING: &str = "No running container has it mounted";
 
 /// A row of the tab.
 pub struct Row0 {
@@ -23,11 +32,15 @@ pub struct Row0 {
   created: Option<i64>,
   /// The containers that mount it, by name.
   used: Vec<String>,
+  /// Where the first of them has it.
+  at: String,
+  /// A running container that has it, by id, and where: a shell opens there.
+  pub open: Option<(String, String)>,
 }
 
 impl Row0 {
   /// The name as the list shows it: the start of an anonymous one's id.
-  fn label(&self) -> &str {
+  pub fn label(&self) -> &str {
     if self.anonymous { &self.name[..self.name.len().min(12)] } else { &self.name }
   }
 }
@@ -36,18 +49,25 @@ impl App {
   /// The rows in the chosen order: by size the biggest first, by age the newest.
   pub fn volume_rows(&self) -> Vec<Row0> {
     let sized = |name: &str| self.df.as_ref()?.volumes.iter().find(|x| x.name == name);
-    let row = |x: &super::docker::Volume| {
-      let mounts = |c: &&super::docker::Container| {
-        c.mounts.iter().any(|m| m.kind == "volume" && m.name == x.name)
+    let row = |x: &Volume| {
+      // each container that mounts it, and where
+      let at = |c: &Container| {
+        let mount = c.mounts.iter().find(|m| m.kind == "volume" && m.name == x.name)?;
+        Some(mount.destination.clone())
       };
 
+      let users: Vec<(&Container, String)> =
+        self.containers.iter().filter_map(|c| Some((c, at(c)?))).collect();
+      let running = users.iter().find(|x| x.0.state == "running");
       Row0 {
         name: x.name.clone(),
         anonymous: x.anonymous()
           || x.name.len() == 64 && x.name.bytes().all(|b| b.is_ascii_hexdigit()),
         size: sized(&x.name).map(|v| v.usage_data.size).filter(|n| *n >= 0).map(|n| n as u64),
         created: x.created(),
-        used: self.containers.iter().filter(mounts).map(|c| c.name().to_string()).collect(),
+        used: users.iter().map(|x| x.0.name().to_string()).collect(),
+        at: users.first().map(|x| x.1.clone()).unwrap_or_default(),
+        open: running.map(|x| (x.0.id.clone(), x.1.clone())),
       }
     };
 
@@ -59,23 +79,19 @@ impl App {
       Sort::Age => {
         out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| name(a).cmp(&name(b))))
       }
+      Sort::Used => out.sort_by_cached_key(|x| (x.used.is_empty(), x.used.join(" "), name(x))),
     }
 
     out
   }
 
-  /// The dialog before a volume goes with its data; one a container uses says which instead.
-  pub fn ask_volume(&self) -> Result<Confirm, Span<'static>> {
+  /// The window before a volume goes with its data; one a container uses says which instead.
+  pub fn ask_volume(&self) -> Option<Window> {
     let all = self.volume_rows();
-    let x = all.iter().find(|x| x.name == self.sel()).ok_or_else(Span::default)?;
+    let x = all.iter().find(|x| x.name == self.sel())?;
     let name = x.label().to_string();
-    if let Some(first) = x.used.first() {
-      let more = match x.used.len() - 1 {
-        0 => String::new(),
-        n => format!(" and {n} more"),
-      };
-
-      return Err(faint(format!("{name} is used by {first}{more}: delete the container first")));
+    if !x.used.is_empty() {
+      return Some(Window::notice("Cannot delete", &name, in_use(&x.used)));
     }
 
     let size = x.size.map(fmt_size).unwrap_or_default();
@@ -86,25 +102,43 @@ impl App {
       name: name.clone(),
       rows: vec![x.name.clone()],
     };
-    let note = "Its data goes with it".into();
-    Ok(Confirm { ask: "Remove", name, size, what, note, yes: "Delete", job })
+    let lines = vec![what, "Its data goes with it".into(), UNDONE.into()];
+    Some(Window::ask("Remove", &name, size, lines, "delete", job))
   }
 
   pub fn draw_volumes(&mut self, f: &mut Frame, inner: Rect) {
     let now = self.at;
-    let age = WIDTHS.iter().map(|w| w + 1).sum::<u16>() + NAME <= inner.width;
-    let only = |cells: [Cell<'static>; 3]| -> Vec<Cell<'static>> {
-      cells.into_iter().enumerate().filter(|x| age || x.0 != 0).map(|x| x.1).collect()
+    let all = self.volume_rows();
+    let widest = |of: &dyn Fn(&Row0) -> usize| all.iter().map(of).max().unwrap_or(0) as u16;
+    let w_name = widest(&|x| x.label().chars().count()).clamp(4, LONG);
+    let w_used = widest(&|x| x.used.join(", ").chars().count()).clamp(USED, LONG);
+
+    // narrow, where it is mounted gives way first, then the age, then what uses the volume; the
+    // name always shows
+    let used = SIZE + w_name + USED + 2 * GAP <= inner.width;
+    let age = used && AGE + SIZE + w_name + USED + 3 * GAP <= inner.width;
+    let at = age && AGE + SIZE + w_name + w_used + AT + 4 * GAP <= inner.width;
+    let shown = [age, true, true, used, at];
+    let only = |cells: [Cell<'static>; 5]| -> Vec<Cell<'static>> {
+      cells.into_iter().zip(shown).filter(|x| x.1).map(|x| x.0).collect()
     };
+
+    let widths = [AGE, SIZE, w_name, w_used, AT];
+    let mut widths: Vec<u16> = widths.into_iter().zip(shown).filter(|x| x.1).map(|x| x.0).collect();
+    widths.pop();
+    let room = usize::from(inner.width.saturating_sub(widths.iter().map(|w| w + GAP).sum()));
+    let by = if at { usize::from(w_used) } else { room };
 
     let sort = self.sort;
     let header = only([
       Cell::from(Line::from(sort.head(Some(Sort::Age), "AGE")).right_aligned()),
       Cell::from(Line::from(sort.head(Some(Sort::Size), "SIZE")).right_aligned()),
       Cell::from(sort.head(Some(Sort::Name), "NAME")),
+      Cell::from(sort.head(Some(Sort::Used), "USED BY")),
+      Cell::from(sort.head(None, "MOUNTED AT")),
     ]);
 
-    let rows = self.volume_rows().into_iter().map(|x| {
+    let rows = all.into_iter().map(|x| {
       let size = match x.size {
         Some(n) => text(fmt_size(n)),
         None => dim(DASH),
@@ -115,28 +149,28 @@ impl App {
         None => dim(DASH),
       };
 
-      let label = x.label().to_string();
-      let mut name = vec![if x.anonymous { dim(label) } else { text(label) }];
-      match self.busy.get(&x.name) {
-        Some(doing) => name.push(faint(format!("  {doing}"))),
-        None if !x.used.is_empty() => name.push(dim(format!("  {}", x.used.join(", ")))),
-        None => {}
-      }
+      let name = shorten_end(x.label(), usize::from(w_name));
+      let used = match (self.busy.get(&x.name), x.used.is_empty()) {
+        (Some(doing), _) => faint(*doing),
+        (None, true) => dim(DASH),
+        (None, false) => text(several(&x.used, ", ", by)),
+      };
 
+      let path = if x.at.is_empty() { dim(DASH) } else { dim(shorten(&x.at, room)) };
       Row::new(only([
         Cell::from(Line::from(created).right_aligned()),
         Cell::from(Line::from(size).right_aligned()),
-        Cell::from(Line::from(name)),
+        Cell::from(if x.anonymous { dim(name) } else { text(name) }),
+        Cell::from(used),
+        Cell::from(path),
       ]))
     });
 
     let rows: Vec<Row> = rows.collect();
-    let widths: Vec<u16> =
-      WIDTHS.into_iter().enumerate().filter(|x| age || x.0 != 0).map(|x| x.1).collect();
     let cols = self.draw_rows(f, inner, &widths, header, rows);
-    let sorts = [Sort::Age, Sort::Size, Sort::Name];
-    let sorts = sorts.into_iter().enumerate().filter(|x| age || x.0 != 0).map(|x| x.1);
-    self.hits.heads = sorts.zip(cols).collect();
+    let sorts = [Some(Sort::Age), Some(Sort::Size), Some(Sort::Name), Some(Sort::Used), None];
+    let sorts = sorts.into_iter().zip(shown).filter(|x| x.1).map(|x| x.0);
+    self.hits.heads = sorts.zip(cols).filter_map(|(x, r)| Some((x?, r))).collect();
   }
 }
 
@@ -145,7 +179,7 @@ mod tests {
   use ratatui::crossterm::event::KeyCode;
 
   use super::super::Action;
-  use super::super::tests::{app, color_of, press, row, screen};
+  use super::super::tests::{app, color_of, press, row, said, screen};
   use super::super::theme::{DIM, TEXT};
   use super::*;
 
@@ -154,19 +188,22 @@ mod tests {
     let mut a = app();
     press(&mut a, &[KeyCode::Char('3')]);
     let rows = screen(&mut a, 100);
-    assert_eq!(rows[1].trim_end(), "   AGE SIZE ↓ NAME");
-    assert_eq!(rows[2].trim_end(), "   now    89B shop_dbdata  shop-db-1");
-    assert_eq!(rows[3].trim_end(), "   now     0B backups");
-    assert_eq!(rows[4].trim_end(), "   now     0B fbffef0b363d  old");
+    assert_eq!(rows[1].trim_end(), "   AGE  SIZE ↓  NAME          USED BY    MOUNTED AT");
+    assert_eq!(rows[2].trim_end(), "   now     89B  shop_dbdata   shop-db-1  /data");
+    assert_eq!(rows[3].trim_end(), "   now      0B  backups       –          –");
+    assert_eq!(rows[4].trim_end(), "   now      0B  fbffef0b363d  old        /cache");
 
-    // an anonymous one is short and dim, as who uses it
+    // an anonymous one is short and dim, as where a volume is mounted
     press(&mut a, &[KeyCode::Char('g')]);
     for (mark, text, want) in [
       ("fbffef0b363d", "fbffef0b363d", DIM),
-      ("fbffef0b363d", "old", DIM),
+      ("fbffef0b363d", "old", TEXT),
+      ("fbffef0b363d", "/cache", DIM),
       ("backups", "backups", TEXT),
       ("backups", "0B", TEXT),
       ("backups", "now", DIM),
+      ("backups", "–", DIM),
+      ("MOUNTED AT", "MOUNTED AT", DIM),
     ] {
       assert_eq!(color_of(&mut a, mark, text), want, "{mark} {text}");
     }
@@ -175,20 +212,68 @@ mod tests {
     a.df = None;
     press(&mut a, &[KeyCode::Char('s')]);
     let rows = screen(&mut a, 100);
-    assert_eq!(rows[2].trim_end(), "   now      – backups");
-    assert_eq!(rows[3].trim_end(), "   now      – shop_dbdata  shop-db-1");
-    assert_eq!(rows[4].trim_end(), "   now      – fbffef0b363d  old");
-    assert_eq!(screen(&mut a, 45)[1].trim_end(), "   AGE   SIZE NAME ↑");
-    assert_eq!(screen(&mut a, 44)[1].trim_end(), "   SIZE NAME ↑");
+    assert_eq!(rows[2].trim_end(), "   now       –  backups       –          –");
+    assert_eq!(rows[3].trim_end(), "   now       –  shop_dbdata   shop-db-1  /data");
+    assert_eq!(rows[4].trim_end(), "   now       –  fbffef0b363d  old        /cache");
+
+    // by who uses it: those in use first
+    press(&mut a, &[KeyCode::Char('s'), KeyCode::Char('s')]);
+    let names: Vec<String> = a.volume_rows().iter().map(|x| x.label().to_string()).collect();
+    assert_eq!(
+      (a.sort, names),
+      (Sort::Used, ["fbffef0b363d", "shop_dbdata", "backups"].map(String::from).to_vec())
+    );
+
+    // narrow, where it is mounted gives way first, then the age, then who uses it
+    let head =
+      |a: &mut App, w: u16| screen(a, w)[1].split_whitespace().collect::<Vec<_>>().join(" ");
+    for (w, want) in [
+      (54, "AGE SIZE NAME USED BY ↑ MOUNTED AT"),
+      (53, "AGE SIZE NAME USED BY ↑"),
+      (40, "AGE SIZE NAME USED BY ↑"),
+      (39, "SIZE NAME USED BY ↑"),
+      (33, "SIZE NAME USED BY ↑"),
+      (32, "SIZE NAME"),
+    ] {
+      assert_eq!(head(&mut a, w), want, "{w}");
+    }
+  }
+
+  #[test]
+  fn opens_a_shell_where_a_container_has_the_volume() {
+    let mut a = app();
+    press(&mut a, &[KeyCode::Char('3')]);
+    let db = a.containers.iter().find(|x| x.name() == "shop-db-1").unwrap().id.clone();
+    assert!(screen(&mut a, 100)[23].ends_with("── ? | delete | x shell | sort | copy ──"));
+    assert_eq!(
+      press(&mut a, &[KeyCode::Char('x')]),
+      Action::Shell(db, Some("/data".into()), "shop_dbdata".into())
+    );
+
+    // no running container has it: a window says so, and the hints don't offer it
+    press(&mut a, &[KeyCode::Down]);
+    assert!(screen(&mut a, 100)[23].ends_with("── ? | delete | sort | copy ──"));
+    assert_eq!(press(&mut a, &[KeyCode::Char('x')]), Action::None);
+    assert_eq!(said(&a), "No shell in backups: No running container has it mounted");
+    press(&mut a, &[KeyCode::Esc, KeyCode::Down, KeyCode::Char('x')]);
+    assert_eq!(said(&a), "No shell in fbffef0b363d: No running container has it mounted");
+
+    // a volume is not in a folder of the Mac
+    assert_eq!(press(&mut a, &[KeyCode::Esc, KeyCode::Char('e')]), Action::None);
+    assert!(said(&a).starts_with("Cannot show fbffef0b363d: A volume is on the VM's disk"));
+    row(&screen(&mut a, 100), "│  A volume is on the VM's disk, not in a folder of the    │");
   }
 
   #[test]
   fn deletes_a_volume_no_container_uses() {
     let mut a = app();
     press(&mut a, &[KeyCode::Char('3'), KeyCode::Char('d')]);
-    assert!(a.confirm.is_none());
-    assert_eq!(a.msg, faint("shop_dbdata is used by shop-db-1: delete the container first"));
-    assert_eq!(press(&mut a, &[KeyCode::Char('c')]), Action::Copy("shop_dbdata".into()));
+    assert_eq!(
+      said(&a),
+      "Cannot delete shop_dbdata: Container shop-db-1 uses it | Delete it first"
+    );
+    let keys = [KeyCode::Esc, KeyCode::Char('c')];
+    assert_eq!(press(&mut a, &keys), Action::Copy("shop_dbdata".into()));
 
     // its data goes with it, which the dialog says
     press(&mut a, &[KeyCode::Down, KeyCode::Char('d')]);
@@ -203,10 +288,8 @@ mod tests {
       row(&rows, x);
     }
 
-    assert_eq!(press(&mut a, &[KeyCode::Char('n')]), Action::None);
-    let Action::Job(job) = press(&mut a, &[KeyCode::Char('d'), KeyCode::Char('y')]) else {
-      panic!()
-    };
+    assert_eq!(press(&mut a, &[KeyCode::Esc]), Action::None);
+    let Action::Job(job) = press(&mut a, &[KeyCode::Char('d'), KeyCode::Enter]) else { panic!() };
     assert_eq!(
       (job.what, job.name.as_str(), job.rows.len()),
       (What::RemoveVolume("backups".into()), "backups", 1)

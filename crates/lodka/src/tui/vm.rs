@@ -19,7 +19,7 @@ use crate::dirs::{self, GIB, NO_ROSETTA, Settings};
 use crate::{dockerd, proxy, share, ui};
 
 /// Cells of a row's label: with the gap after it, the column of the info panel's values.
-const LABEL: u16 = 9;
+const LABEL: u16 = 8;
 
 /// The VM, as its lock and its state file say.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -239,7 +239,7 @@ mod tests {
   use ratatui::crossterm::event::KeyCode;
   use ratatui::style::Modifier;
 
-  use super::super::tests::{app, cell_of, color_of, press, row, screen};
+  use super::super::tests::{app, cell_of, color_of, press, row, said, screen};
   use super::super::theme::{DIM, TEXT};
   use super::super::{Action, Job, What};
   use super::*;
@@ -286,7 +286,7 @@ mod tests {
       assert_eq!(rows[2 + i].trim_end(), *x);
     }
 
-    assert!(rows[23].ends_with("── ? | quit | space stop | Finder ──"), "{}", rows[23]);
+    assert!(rows[23].ends_with("── ? | space stop ──"), "{}", rows[23]);
 
     // one hand with the info panel: its labels' case and faint, the column of its values
     press(&mut a, &[KeyCode::Char('1'), KeyCode::Down, KeyCode::Char('i')]);
@@ -338,12 +338,27 @@ mod tests {
     let mut a = app();
     press(&mut a, &[KeyCode::Char('5')]);
     let stop = Job { what: What::StopVm, name: "the VM".into(), rows: vec!["0".into()] };
-    assert_eq!(press(&mut a, &[KeyCode::Char(' ')]), Action::Job(stop.clone()));
+
+    // it stops once asked, with what runs in it
+    assert_eq!(press(&mut a, &[KeyCode::Char(' ')]), Action::None);
+    assert_eq!(said(&a), "Stop the VM?: 8 running containers stop with it");
+    row(&screen(&mut a, 100), "── enter stop | esc cancel ─╯");
+    assert_eq!(
+      press(&mut a, &[KeyCode::Esc, KeyCode::Char(' '), KeyCode::Enter]),
+      Action::Job(stop.clone())
+    );
+    a.containers.clear();
+    press(&mut a, &[KeyCode::Char(' ')]);
+    assert_eq!(said(&a), "Stop the VM?: No container runs in it");
+    press(&mut a, &[KeyCode::Esc]);
+
     // from any row; while it stops the state says so and takes no other
-    assert_eq!(press(&mut a, &[KeyCode::Char('G'), KeyCode::Char(' ')]), Action::Job(stop.clone()));
+    let keys = [KeyCode::Char('G'), KeyCode::Char(' '), KeyCode::Enter];
+    assert_eq!(press(&mut a, &keys), Action::Job(stop.clone()));
     a.busy.insert("0".into(), stop.doing());
     assert_eq!(screen(&mut a, 100)[2].trim_end(), " State     stopping…");
     assert_eq!(press(&mut a, &[KeyCode::Char(' ')]), Action::None);
+    assert!(a.window.is_none());
     a.busy.clear();
 
     for (vm, hint, want) in [
@@ -354,7 +369,9 @@ mod tests {
     ] {
       a.vm = vm;
       assert!(screen(&mut a, 100)[23].contains(hint), "{hint}");
-      assert_eq!(press(&mut a, &[KeyCode::Char(' ')]), want, "{vm:?}");
+      let got = press(&mut a, &[KeyCode::Char(' ')]);
+      let got = if a.window.is_some() { press(&mut a, &[KeyCode::Enter]) } else { got };
+      assert_eq!(got, want, "{vm:?}");
     }
 
     assert!(a.link.wanted);
@@ -362,7 +379,7 @@ mod tests {
     // the keys of the lists do nothing here
     for key in ['r', 'd', 's', 'i', 'o', 'x', 'c', 'l'] {
       assert_eq!(press(&mut a, &[KeyCode::Char(key)]), Action::None, "{key}");
-      assert!(a.confirm.is_none() && a.msg.content.is_empty());
+      assert!(a.window.is_none() && a.msg.content.is_empty());
     }
   }
 
@@ -387,14 +404,17 @@ mod tests {
         _ => Action::None,
       };
 
+      // the hint is there for a row with a folder or a file
+      let hint = screen(&mut a, 100)[23].contains("Finder");
+      assert_eq!(hint, [3, 6, 8, 9].contains(&i), "{label}");
       assert_eq!(press(&mut a, &[KeyCode::Char('e')]), want, "{label}");
-      let said = a.msg.content.to_string();
+      let why = said(&a);
       assert_eq!(
-        said.ends_with("is not there"),
+        why.starts_with("Cannot show ") && why.ends_with(": It is not there"),
         ["Disk", "Settings"].contains(label),
-        "{label}: {said}"
+        "{label}: {why}"
       );
-      press(&mut a, &[KeyCode::Down]);
+      press(&mut a, &[KeyCode::Esc, KeyCode::Down]);
     }
 
     std::fs::remove_dir_all(&dir).unwrap();

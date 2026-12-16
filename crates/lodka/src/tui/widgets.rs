@@ -155,6 +155,43 @@ pub fn shorten_end(text: &str, room: usize) -> String {
   format!("{}…", head.trim_end())
 }
 
+/// `text` in rows of at most `room` chars, broken at its spaces, `most` rows at most: the last
+/// one ends in `…` when there is more.
+pub fn wrapped(text: &str, room: usize, most: usize) -> Vec<String> {
+  let mut rows = vec![String::new()];
+  for word in text.split_whitespace() {
+    let row = rows.last_mut().expect("a row");
+    match row.chars().count() {
+      0 => row.push_str(word),
+      n if n + 1 + word.chars().count() > room => rows.push(word.into()),
+      _ => {
+        row.push(' ');
+        row.push_str(word);
+      }
+    }
+  }
+
+  if rows.len() > most {
+    rows.truncate(most.max(1));
+    rows.last_mut().expect("a row").push_str(" …");
+  }
+
+  rows.iter().map(|x| shorten_end(x, room)).collect()
+}
+
+/// `items` joined by `sep` in at most `room` cells: as many as fit, then how many more there
+/// are (`8080→80 +2`).
+pub fn several(items: &[String], sep: &str, room: usize) -> String {
+  let fits = |x: &String| x.chars().count() <= room;
+  let cut = |n: usize| format!("{} +{}", items[..n].join(sep), items.len() - n);
+  let all = items.join(sep);
+  match (1..items.len()).rev().map(cut).find(fits) {
+    _ if fits(&all) => all,
+    Some(x) => x,
+    None => shorten_end(&all, room),
+  }
+}
+
 pub fn tilde(path: &Path) -> String {
   let home = std::env::var_os("HOME").map(PathBuf::from);
   match home.as_deref().and_then(|x| path.strip_prefix(x).ok()) {
