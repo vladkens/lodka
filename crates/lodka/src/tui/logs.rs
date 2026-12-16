@@ -1,8 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! A container's logs over the screen: the last lines at once, new ones following while the view
-//! is at the end, older ones read as the view nears the first one it has; text picked with the
-//! pointer is copied; the colors a program wrote are kept in the terminal's own palette. The
-//! view, its keys and its wrapping are those of the file viewer of vladkens/dudl (MIT License),
+//! is at the end, older ones read as the view nears the first one it has; the colors a program
+//! wrote are kept in the terminal's own palette. The text starts at the screen's edge, so what
+//! the terminal selects over rows there has no blank before each. The view, its keys and its
+//! wrapping are those of the file viewer of vladkens/dudl (MIT License),
 //! https://github.com/vladkens/dudl/blob/main/src/view.rs.
 
 use std::collections::VecDeque;
@@ -15,14 +16,14 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, MouseEventKind};
-use ratatui::layout::{Constraint, Flex, Layout, Position, Rect};
+use ratatui::crossterm::event::KeyCode;
+use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, StyledGrapheme};
 use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 
 use super::docker::{self, Docker, Entries, Entry, Stamp};
-use super::theme::{BORDER, SELECTED, TEXT, dim, faint, text, warn};
+use super::theme::{BORDER, dim, faint, text, warn};
 use super::widgets::{fit, hints, left, right, rule, shorten_end};
 
 /// Lines asked of Docker when the logs open.
@@ -54,9 +55,6 @@ const ANSI: [Color; 16] = [
   Color::LightCyan,
   Color::White,
 ];
-
-/// A place in the text: the line, and the character in it.
-type Pos = (usize, usize);
 
 /// What the stream's thread sends.
 enum Got {
@@ -220,19 +218,13 @@ pub struct Logs {
   /// The first line on screen, from its row `sub` when it wraps.
   top: usize,
   sub: usize,
-  /// Rows on screen and columns for a line, in the last frame, and where they are.
+  /// Rows on screen and columns for a line, in the last frame.
   page: usize,
   room: usize,
-  area: Rect,
   /// The view stays at the end as lines come.
   follow: bool,
   /// `g` was the last move: the view goes on to the first line as the older ones come.
   home: bool,
-  /// Where the pointer's button went down, while it is held, and where the pointer is.
-  held: Option<Pos>,
-  pointer: Position,
-  /// The text picked with the pointer: from one place to another, both in it.
-  picked: Option<(Pos, Pos)>,
 }
 
 /// The last `tail` entries Docker has of the logs of container `id`.
@@ -349,12 +341,8 @@ impl Logs {
       sub: 0,
       page: 1,
       room: 80,
-      area: Rect::default(),
       follow: true,
       home: false,
-      held: None,
-      pointer: Position::default(),
-      picked: None,
     }
   }
 
@@ -397,17 +385,12 @@ impl Logs {
     }
 
     self.reach();
-    // held past the top or the bottom, the pointer keeps the rows moving
-    if self.pointer.y < self.area.y || self.pointer.y >= self.area.bottom() {
-      self.pull();
-    }
   }
 
   /// Starts anew from what the stream brings next: no line held, the view at the end.
   fn anew(&mut self) {
     (self.text, self.seen, self.older) = (Text::default(), None, Older::Maybe);
     (self.top, self.sub, self.follow) = (0, 0, true);
-    (self.held, self.picked) = (None, None);
   }
 
   /// Adds what the stream brought. The oldest lines go past the most kept: fewer while the view
@@ -415,7 +398,7 @@ impl Logs {
   fn take(&mut self, new: &[Entry]) {
     new.iter().for_each(|x| self.text.feed(x));
     self.seen = after(self.seen, new);
-    let most = if self.follow && self.held.is_none() { KEEP } else { MOST };
+    let most = if self.follow { KEEP } else { MOST };
     let n = self.text.rows.len().saturating_sub(most);
     if n > 0 {
       self.text.rows.drain(..n);
@@ -458,13 +441,9 @@ impl Logs {
   }
 
   /// The lines are `by` further in the list: older ones came before them, or the oldest went.
-  /// The view and what is picked stay on their lines.
+  /// The view stays on its line, or goes to the first when that one went.
   fn shift(&mut self, by: isize) {
-    let gone = |x: Pos| (x.0 as isize) < -by;
-    let moved = |x: Pos| if gone(x) { (0, 0) } else { (x.0.saturating_add_signed(by), x.1) };
-    (self.top, self.sub) = if gone((self.top, 0)) { (0, 0) } else { moved((self.top, self.sub)) };
-    self.held = self.held.map(moved);
-    self.picked = self.picked.filter(|x| !gone(x.0.max(x.1))).map(|x| (moved(x.0), moved(x.1)));
+    (self.top, self.sub) = self.top.checked_add_signed(by).map_or((0, 0), |x| (x, self.sub));
   }
 
   /// The view moves: it is not on its way to the first line any more, and a read of older
@@ -476,19 +455,11 @@ impl Logs {
     }
   }
 
-  /// The pointer's button is up, or its release went elsewhere: to a window over the logs.
-  pub fn let_go(&mut self) {
-    self.held = None;
-  }
-
   /// Moves through the logs on a key; `true` when the key goes back to the list.
   pub fn handle_key(&mut self, code: KeyCode) -> bool {
     let page = self.page.max(1) as isize;
     self.moved();
-    self.let_go();
     match code {
-      // what is picked goes first
-      KeyCode::Esc if self.picked.take().is_some() => {}
       KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => return true,
       KeyCode::Up | KeyCode::Char('k') => self.scroll(-1),
       KeyCode::Down | KeyCode::Char('j') => self.scroll(1),
@@ -503,76 +474,6 @@ impl Logs {
     }
 
     false
-  }
-
-  /// The pointer picks text: from where its button goes down to where it moves held. When the
-  /// button is let go, the text picked, to copy.
-  pub fn point(&mut self, kind: MouseEventKind, at: Position) -> Option<String> {
-    self.pointer = at;
-    match kind {
-      MouseEventKind::Down(_) => (self.held, self.picked) = (Some(self.place(at)), None),
-      MouseEventKind::Drag(_) => self.pull(),
-      // only after a press here: a release may be the end of a click on a window
-      MouseEventKind::Up(_) => {
-        return self.held.take().map(|_| self.chosen()).filter(|x| !x.is_empty());
-      }
-      _ => {}
-    }
-
-    None
-  }
-
-  /// Takes what is picked up to the pointer; one past the top or the bottom scrolls a row.
-  fn pull(&mut self) {
-    let Some(from) = self.held else { return };
-    if self.pointer.y < self.area.y {
-      self.scroll(-1);
-    } else if self.pointer.y >= self.area.bottom() {
-      self.scroll(1);
-    }
-
-    self.picked = Some((from, self.place(self.pointer)));
-  }
-
-  /// The place in the text under the pointer at `at`: past the end of a row its end, above the
-  /// rows the start of the first one, under them the end of the last.
-  fn place(&self, at: Position) -> Pos {
-    let rows = self.screen().0;
-    let y = usize::from(at.y.saturating_sub(self.area.y));
-    let Some(((line, from), row)) = rows.get(y).or(rows.last()) else { return (0, 0) };
-    let x = match () {
-      _ if at.y < self.area.y => 0,
-      _ if y >= rows.len() => usize::MAX,
-      _ => usize::from(at.x.saturating_sub(self.area.x)),
-    };
-
-    // the characters that end before the pointer's column
-    let mut used = 0;
-    let passed = |g: &StyledGrapheme| {
-      used += width(g.symbol);
-      used <= x
-    };
-
-    // past the end of a row its line goes on from, the row's last character: the place after
-    // it is the first of the next row
-    let n = graphemes(row).take_while(passed).count();
-    let whole = graphemes(&self.text.rows[*line].line.spans).count();
-    let over = n > 0 && n == graphemes(row).count() && from + n < whole;
-    (*line, from + n - usize::from(over))
-  }
-
-  /// The text picked, in the lines the program wrote, not the rows they wrap to.
-  fn chosen(&self) -> String {
-    let Some((a, b)) = self.picked else { return String::new() };
-    let (from, to) = (a.min(b), a.max(b));
-    let lines = (from.0..=to.0).filter_map(|i| {
-      let skip = if i == from.0 { from.1 } else { 0 };
-      let most = if i == to.0 { (to.1 + 1).saturating_sub(skip) } else { usize::MAX };
-      let line = &self.text.rows.get(i)?.line;
-      Some(graphemes(&line.spans).skip(skip).take(most).map(|g| g.symbol).collect::<String>())
-    });
-
-    lines.collect::<Vec<_>>().join("\n")
   }
 
   /// Moves by `by` rows on screen: into a wrapped line, then on to the next. A move up stops
@@ -646,48 +547,36 @@ impl Logs {
     (self.top, self.sub) = (self.top, self.sub).min(self.last());
   }
 
-  /// Puts the view where it is to be: at the end while it follows, but not under a pointer
-  /// that picks text.
+  /// Puts the view where it is to be: at the end while it follows.
   fn settle(&mut self) {
-    match self.follow && self.held.is_none() {
+    match self.follow {
       true => (self.top, self.sub) = self.last(),
       false => self.clamp(),
     }
   }
 
-  /// The rows from row `sub` of line `top` on, a page at most, each with where it starts in
-  /// the text; and the line after the last.
-  fn screen(&self) -> (Vec<(Pos, Vec<Span<'static>>)>, usize) {
+  /// The rows from row `sub` of line `top` on, a page at most, and the line after the last.
+  fn screen(&self) -> (Vec<Line<'static>>, usize) {
     let (mut out, mut i) = (vec![], self.top);
     while out.len() < self.page && i < self.text.rows.len() {
       let skip = if i == self.top { self.sub } else { 0 };
       let rows = wrap(&self.text.rows[i].line, self.room, skip + self.page - out.len());
-      let mut from = 0;
-      for (n, row) in rows.into_iter().enumerate() {
-        let chars = graphemes(&row).count();
-        if n >= skip {
-          out.push(((i, from), row));
-        }
-
-        from += chars;
-      }
-
+      out.extend(rows.into_iter().skip(skip).map(Line::from));
       i += 1;
     }
 
     (out, i)
   }
 
-  /// Draws the logs with the container's `state` after its name; `said` takes the place of
-  /// where the view is.
-  pub fn draw(&mut self, f: &mut Frame, state: Vec<Span<'static>>, said: &Span<'static>) {
+  /// Draws the logs with the container's `state` after its name.
+  pub fn draw(&mut self, f: &mut Frame, state: Vec<Span<'static>>) {
     let area = f.area();
     let full = usize::from(area.width);
     let block = rule();
-    let inner = block.inner(area);
+    // the text from the screen's edge, the last column the thumb's
+    let inner = Rect { x: area.x, width: area.width.saturating_sub(1), ..block.inner(area) };
     self.page = usize::from(inner.height).max(1);
     self.room = usize::from(inner.width);
-    self.area = inner;
     self.settle();
     let (rows, end) = self.screen();
 
@@ -704,17 +593,15 @@ impl Logs {
     let more = if matches!(self.older, Older::None) { "" } else { "+" };
     let at = match (&self.failed, self.text.rows.len()) {
       (Some(e), _) => warn(format!("Cannot read the logs: {e}")),
-      _ if !said.content.is_empty() => said.clone(),
       (None, 0) if !self.read => Span::default(),
       (None, 0) => faint("no lines"),
       (None, n) => faint(format!("lines {}–{end} of {n}{more}", self.top + 1)),
     };
 
     // narrow, the keys but the last give way to where the view is, then that to the last key
-    let mut keys = match (self.picked, self.follow) {
-      (Some(_), _) => vec![("esc", "unselect")],
-      (None, true) => vec![("drag", "select"), ("esc", "close")],
-      (None, false) => vec![("drag", "select"), ("G", "end"), ("esc", "close")],
+    let mut keys = match self.follow {
+      true => vec![("esc", "close")],
+      false => vec![("G", "end"), ("esc", "close")],
     };
 
     let room = |keys: &[(&'static str, &'static str)]| {
@@ -736,8 +623,7 @@ impl Logs {
     }
 
     f.render_widget(block, area);
-    let lines: Vec<Line> = rows.iter().map(|x| Line::from(x.1.clone())).collect();
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(Paragraph::new(rows), inner);
     if self.text.rows.is_empty() && self.failed.is_none() {
       let why = match (self.read, self.ended) {
         (false, _) => "reading…",
@@ -749,27 +635,8 @@ impl Logs {
       f.render_widget(Line::from(dim(why)).centered(), mid);
     }
 
-    // what is picked: the columns of its characters in each row
-    let picked = self.picked.map(|(a, b)| a.min(b)..=a.max(b));
-    for (y, ((line, start), row)) in rows.iter().enumerate() {
-      let Some(picked) = &picked else { break };
-      let (mut x, mut cols) = (0, None::<(usize, usize)>);
-      for (i, g) in graphemes(row).enumerate() {
-        let w = width(g.symbol);
-        if picked.contains(&(*line, start + i)) {
-          cols = Some((cols.map_or(x, |c| c.0), x + w));
-        }
-
-        x += w;
-      }
-
-      if let Some((a, b)) = cols {
-        let at = Rect::new(inner.x + a as u16, inner.y + y as u16, (b - a) as u16, 1);
-        f.buffer_mut().set_style(at.intersection(inner), SELECTED);
-      }
-    }
-
-    // over the right border: the thumb alone, in the lines held
+    // the thumb alone, in the lines held: a blank in a color, which adds no character to the
+    // text the terminal selects over it
     let (last, _) = self.last();
     if last > 0 && self.page >= 3 {
       let mut state = ScrollbarState::new(last + 1).position(self.top);
@@ -777,9 +644,8 @@ impl Logs {
         .begin_symbol(None)
         .end_symbol(None)
         .track_symbol(None)
-        .thumb_symbol("┃")
-        .style(BORDER)
-        .thumb_style(TEXT);
+        .thumb_symbol(" ")
+        .thumb_style(Style::new().bg(BORDER));
       let rows = Rect { y: inner.y, height: inner.height, ..area };
       f.render_stateful_widget(bar, rows, &mut state);
     }
@@ -790,11 +656,6 @@ impl Drop for Logs {
   fn drop(&mut self) {
     let _ = self.stream.shutdown(Shutdown::Both);
   }
-}
-
-/// The characters of `spans`, as ratatui draws them.
-fn graphemes<'a>(spans: &'a [Span<'static>]) -> impl Iterator<Item = StyledGrapheme<'a>> {
-  spans.iter().flat_map(|x| x.styled_graphemes(x.style))
 }
 
 /// A line of the stream for the screen in the colors it sets, from `style` on, and the style
@@ -938,16 +799,13 @@ mod tests {
   use ratatui::Terminal;
   use ratatui::backend::TestBackend;
   use ratatui::buffer::Buffer;
-  use ratatui::crossterm::event::MouseButton;
+  use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+  use ratatui::layout::Position;
 
   use super::super::docker::tests::{Fake, fake, json, logged, recorded};
-  use super::super::tests::{cell_of, click, color_of, linked, press, screen, settle};
+  use super::super::tests::{click, color_of, linked, press, screen, settle};
   use super::super::{Action, App, Msg};
   use super::*;
-
-  const DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
-  const DRAG: MouseEventKind = MouseEventKind::Drag(MouseButton::Left);
-  const UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
 
   /// A view on `rx` with no Docker behind, its last lines read.
   fn view(rx: Receiver<Got>) -> Logs {
@@ -972,14 +830,14 @@ mod tests {
     x.text.rows.iter().map(|x| x.line.to_string()).collect()
   }
 
-  fn drawn(x: &mut Logs, width: u16, height: u16, said: &Span<'static>) -> Buffer {
+  fn drawn(x: &mut Logs, width: u16, height: u16) -> Buffer {
     let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
-    term.draw(|f| x.draw(f, vec![dim("○ exited 3d")], said)).unwrap();
+    term.draw(|f| x.draw(f, vec![dim("○ exited 3d")])).unwrap();
     term.backend().buffer().clone()
   }
 
   fn shown(x: &mut Logs, width: u16, height: u16) -> Vec<String> {
-    let buf = drawn(x, width, height, &Span::default());
+    let buf = drawn(x, width, height);
     let row = |x: &[ratatui::buffer::Cell]| x.iter().map(|x| x.symbol()).collect::<String>();
     buf.content.chunks(usize::from(width)).map(row).collect()
   }
@@ -1094,16 +952,15 @@ mod tests {
     assert_eq!((x.text.rows.len(), text(&x)[0].as_str()), (KEEP, "line 50"));
     assert!(matches!(x.older, Older::Maybe));
 
-    // one who reads above keeps them, and the place; what is picked stays on its text
-    (x.top, x.follow, x.picked) = (500, false, Some(((2, 1), (600, 3))));
+    // one who reads above keeps them, and the place
+    (x.top, x.follow) = (500, false);
     feed(&mut x, b"more\nand more\n");
     assert_eq!((x.text.rows.len(), x.top, text(&x)[500].as_str()), (KEEP + 2, 500, "line 550"));
     x.follow = true;
     feed(&mut x, b"the last\n");
     assert_eq!((x.text.rows.len(), x.top, text(&x)[497].as_str()), (KEEP, 497, "line 550"));
-    assert_eq!(x.picked, Some(((0, 0), (597, 3))));
     x.shift(-600);
-    assert_eq!((x.top, x.sub, x.picked), (0, 0, None));
+    assert_eq!((x.top, x.sub), (0, 0));
 
     // a frame takes what a channel holds and no more, so a fast stream leaves the keys their turn
     let (tx, rx) = mpsc::channel();
@@ -1166,18 +1023,15 @@ mod tests {
     let (anew, new) = join.take(vec![e(1_000, "y"), e(1_001, "z")]);
     assert_eq!((anew, new.len()), (true, TAIL + 1));
 
-    // the view starts anew: at the end, with nothing picked, older lines to ask for again
+    // the view starts anew: at the end, older lines to ask for again
     let (tx, rx) = mpsc::channel();
     let mut x = view(rx);
     feed(&mut x, b"old 1\nold 2\n");
-    (x.top, x.follow, x.picked) = (1, false, Some(((0, 0), (1, 2))));
+    (x.top, x.follow) = (1, false);
     tx.send(Got::Anew).unwrap();
     tx.send(Got::New(vec![e(9, "new\n")])).unwrap();
     x.pump();
-    assert_eq!(
-      (text(&x), x.seen, x.follow, x.picked),
-      (vec!["new".into()], Some(((9, 0), 1)), true, None)
-    );
+    assert_eq!((text(&x), x.seen, x.follow), (vec!["new".into()], Some(((9, 0), 1)), true));
 
     // older lines that can't be read are no failure of the logs: asked for again on a move
     assert!(matches!(x.older, Older::Asked(_)));
@@ -1215,21 +1069,23 @@ mod tests {
       rows[0].starts_with("── web · ○ exited 3d ──")
         && rows[0].ends_with(&format!("v{} ──", env!("CARGO_PKG_VERSION")))
     );
-    assert!(rows[1].starts_with(" line 91 ") && rows[10].starts_with(" line 100 "), "{rows:#?}");
+    assert!(rows[1].starts_with("line 91 ") && rows[10].starts_with("line 100 "), "{rows:#?}");
     assert!(rows[11].starts_with("── lines 91–100 of 100 ──"), "{}", rows[11]);
-    assert!(rows[11].ends_with("── drag select | esc close ──"), "{}", rows[11]);
-    assert!(rows.concat().contains('┃'));
+    assert!(rows[11].ends_with("── esc close ──"), "{}", rows[11]);
+    // the thumb in the last column: a color, no character for a selection to take
+    let buf = drawn(&mut x, 60, 12);
+    assert!((1..11).any(|y| buf[(59, y)].bg == BORDER) && buf[(59, 10)].symbol() == " ");
 
     // new lines move the view while it is at the end
     feed(&mut x, b"line 101\n");
-    assert!(shown(&mut x, 60, 12)[10].starts_with(" line 101 "));
+    assert!(shown(&mut x, 60, 12)[10].starts_with("line 101 "));
 
     // a move up stops it; the lines that come wait below, `G` is the way back to them
     assert!(!x.handle_key(KeyCode::Up) && !x.follow);
     feed(&mut x, b"line 102\nline 103\n");
     let rows = shown(&mut x, 60, 12);
-    assert!(rows[1].starts_with(" line 91 ") && rows[11].starts_with("── lines 91–100 of 103 ──"));
-    assert!(rows[11].ends_with("── drag select | G end | esc close ──"), "{}", rows[11]);
+    assert!(rows[1].starts_with("line 91 ") && rows[11].starts_with("── lines 91–100 of 103 ──"));
+    assert!(rows[11].ends_with("── G end | esc close ──"), "{}", rows[11]);
     for (key, top) in [
       (KeyCode::Char('k'), 90),
       (KeyCode::PageUp, 80),
@@ -1241,7 +1097,7 @@ mod tests {
     ] {
       assert!(!x.handle_key(key));
       assert!(
-        shown(&mut x, 60, 12)[1].starts_with(&format!(" line {top} ")) && !x.follow,
+        shown(&mut x, 60, 12)[1].starts_with(&format!("line {top} ")) && !x.follow,
         "{key:?}"
       );
     }
@@ -1249,12 +1105,12 @@ mod tests {
     // `G`, or a move down to the end, follows again
     x.handle_key(KeyCode::Char('G'));
     feed(&mut x, b"line 104\n");
-    assert!(shown(&mut x, 60, 12)[10].starts_with(" line 104 ") && x.follow);
+    assert!(shown(&mut x, 60, 12)[10].starts_with("line 104 ") && x.follow);
     x.scroll(-3);
-    assert!(shown(&mut x, 60, 12)[10].starts_with(" line 101 ") && !x.follow);
+    assert!(shown(&mut x, 60, 12)[10].starts_with("line 101 ") && !x.follow);
     x.scroll(3);
     feed(&mut x, b"line 105\n");
-    assert!(shown(&mut x, 60, 12)[10].starts_with(" line 105 ") && x.follow);
+    assert!(shown(&mut x, 60, 12)[10].starts_with("line 105 ") && x.follow);
     x.handle_key(KeyCode::PageDown);
     assert!(x.follow);
 
@@ -1274,41 +1130,36 @@ mod tests {
   fn wraps_a_line_wider_than_the_screen() {
     let mut x =
       logs(b"short\n\x1b[31mGET /orders/1 200 took a long while to answer\x1b[0m\nlast\n");
-    let rows = shown(&mut x, 24, 8);
-    let want = [" short", " GET /orders/1 200", " took a long while to", " answer", " last"];
+    let rows = shown(&mut x, 23, 8);
+    let want = ["short", "GET /orders/1 200", "took a long while to", "answer", "last"];
     for (i, line) in want.iter().enumerate() {
       assert_eq!(rows[1 + i].trim_end(), *line);
     }
 
     // narrow, the keys but the last give way to where the view is, then that does
-    assert_eq!(rows[7], "─────────── esc close ──");
+    assert_eq!(rows[7], "────────── esc close ──");
     let low = shown(&mut x, 34, 8).remove(7);
     assert_eq!(low, "── lines 1–3 of 3 ─── esc close ──");
     let low = shown(&mut x, 48, 8).remove(7);
-    assert!(
-      low.starts_with("── lines 1–3 of 3 ──") && low.ends_with("─ drag select | esc close ──")
-    );
+    assert!(low.starts_with("── lines 1–3 of 3 ──") && low.ends_with("─ esc close ──"));
     assert_eq!(x.text.rows[1].line.spans[0].style.fg, Some(Color::Red));
 
     // rows scroll one by one into a wrapped line; the end stays at the bottom
-    let rows = shown(&mut x, 24, 4);
-    assert!(rows[1].starts_with(" answer ") && rows[2].starts_with(" last "), "{rows:#?}");
+    let rows = shown(&mut x, 23, 4);
+    assert!(rows[1].starts_with("answer ") && rows[2].starts_with("last "), "{rows:#?}");
     x.handle_key(KeyCode::Up);
-    let rows = shown(&mut x, 24, 4);
+    let rows = shown(&mut x, 23, 4);
     assert!(
-      rows[1].starts_with(" took a long while to") && rows[2].starts_with(" answer "),
+      rows[1].starts_with("took a long while to") && rows[2].starts_with("answer "),
       "{rows:#?}"
     );
     x.handle_key(KeyCode::Char('g'));
-    assert!(shown(&mut x, 24, 4)[1].starts_with(" short "));
+    assert!(shown(&mut x, 23, 4)[1].starts_with("short "));
 
     // tiny and empty, nothing breaks
     for (w, h) in [(1, 1), (3, 2), (8, 3)] {
       shown(&mut x, w, h);
       x.scroll(-1);
-      x.point(DOWN, Position::new(w, h));
-      x.point(DRAG, Position::new(0, 0));
-      x.point(UP, Position::new(0, 0));
     }
 
     let mut none = logs(b"");
@@ -1317,106 +1168,11 @@ mod tests {
     none.ended = true;
     none.scroll(5);
     assert_eq!(shown(&mut none, 40, 7)[3].trim(), "no logs");
-    assert_eq!(none.point(DOWN, Position::new(3, 3)).or(none.point(UP, Position::new(9, 4))), None);
 
     // before the last lines came
     none.read = false;
     let rows = shown(&mut none, 40, 7);
     assert!(rows[3].trim() == "reading…" && rows[6].starts_with("─────────"), "{rows:#?}");
-  }
-
-  #[test]
-  fn picks_text_with_the_pointer() {
-    let mut x =
-      logs(b"one two\n\x1b[31mGET /orders/1 200 took a long while to answer\x1b[0m\n\nlast\n");
-    let rows = shown(&mut x, 24, 9);
-    assert!(rows[1].starts_with(" one two ") && rows[3].starts_with(" took a long while to"));
-    let at = |x: u16, y: u16| Position::new(x, y);
-
-    // from where the button goes down to where it is let go, both in it; the lines as the
-    // program wrote them, not as the screen wraps them
-    assert_eq!(x.point(DOWN, at(5, 1)).or(x.point(DRAG, at(9, 2))), None);
-    assert_eq!(x.picked, Some(((0, 4), (1, 8))));
-    x.point(DRAG, at(4, 3));
-    let picked = |x: &mut Logs| {
-      let buf = drawn(x, 24, 9, &Span::default());
-      let cells = buf.content.iter().enumerate().filter(|x| x.1.bg == Color::DarkGray);
-      cells.map(|(i, _)| (i % 24, i / 24)).collect::<Vec<_>>()
-    };
-
-    let cells = picked(&mut x);
-    assert_eq!(
-      (cells[0], cells[2], cells[3], cells[cells.len() - 1]),
-      ((5, 1), (7, 1), (1, 2), (4, 3))
-    );
-    assert_eq!(cells.len(), 3 + 18 + 4);
-    assert_eq!(x.point(UP, at(4, 3)).as_deref(), Some("two\nGET /orders/1 200 took"));
-
-    // a release with no press here copies nothing: it ends a click on a window over the logs
-    assert_eq!((x.point(UP, at(4, 3)), x.picked.is_some()), (None, true));
-
-    // right of a wrapped row's end is the row's end, not the start of the next row
-    x.point(DOWN, at(2, 2));
-    assert_eq!(
-      x.point(DRAG, at(22, 2)).or(x.point(UP, at(22, 2))).as_deref(),
-      Some("ET /orders/1 200 ")
-    );
-    x.point(DOWN, at(5, 1));
-    x.point(DRAG, at(4, 3));
-    x.point(UP, at(4, 3));
-
-    // it stays picked, and on its text as the view moves; the keys say how to let it go
-    feed(&mut x, b"more\nmore\n");
-    let rows = shown(&mut x, 24, 9);
-    assert!(rows[1].starts_with(" GET /orders/1") && rows[8].ends_with("── esc unselect ──"));
-    assert_eq!(picked(&mut x).last(), Some(&(4, 2)));
-    assert!(!x.handle_key(KeyCode::Esc) && x.picked.is_none());
-    assert!(picked(&mut x).is_empty() && x.handle_key(KeyCode::Esc));
-
-    // backwards, over an empty line, past the end of a row and under the last one
-    x.handle_key(KeyCode::Char('g'));
-    shown(&mut x, 24, 9);
-    x.point(DOWN, at(20, 7));
-    x.point(DRAG, at(20, 4));
-    x.point(DRAG, at(3, 4));
-    assert_eq!(x.point(UP, at(3, 4)).as_deref(), Some("swer\n\nlast\nmore"));
-    x.point(DOWN, at(2, 6));
-    assert_eq!(x.point(DRAG, at(0, 6)).or(x.point(UP, at(0, 6))).as_deref(), Some("la"));
-
-    // a click picks nothing, and lets go of what was picked
-    assert_eq!(x.point(DOWN, at(3, 1)).or(x.point(UP, at(3, 1))), None);
-    assert_eq!(x.picked, None);
-
-    // wide characters take two columns
-    let mut wide = logs("日本語 ok\n".as_bytes());
-    shown(&mut wide, 24, 5);
-    wide.point(DOWN, at(4, 1));
-    assert_eq!(wide.point(DRAG, at(8, 1)).or(wide.point(UP, at(8, 1))).as_deref(), Some("本語 o"));
-
-    // while the button is held the lines that come don't move the text under the pointer
-    let many: String = (1..=50).map(|i| format!("line {i}\n")).collect();
-    let mut x = logs(many.as_bytes());
-    assert!(shown(&mut x, 24, 12)[10].starts_with(" line 50 "));
-    x.point(DOWN, at(6, 10));
-    feed(&mut x, b"line 51\nline 52\n");
-    assert!(shown(&mut x, 24, 12)[10].starts_with(" line 50 ") && x.follow);
-
-    // held past the top, the rows go on moving there, with what is picked
-    x.point(DRAG, at(3, 0));
-    assert!(shown(&mut x, 24, 12)[1].starts_with(" line 40 ") && !x.follow);
-    x.pump();
-    x.pump();
-    assert!(shown(&mut x, 24, 12)[1].starts_with(" line 38 "));
-    assert_eq!(x.picked, Some(((49, 5), (37, 0))));
-    x.point(DRAG, at(3, 11));
-    assert!(shown(&mut x, 24, 12)[1].starts_with(" line 39 "));
-    x.point(DRAG, at(3, 5));
-    let text = x.point(UP, at(3, 0)).unwrap();
-    assert!(text.starts_with("ne 43\nline 44\n") && text.ends_with("\nline 49\nline 5"), "{text}");
-
-    // let go, nothing moves by itself
-    x.pump();
-    assert!(shown(&mut x, 24, 12)[1].starts_with(" line 39 "));
   }
 
   #[test]
@@ -1427,7 +1183,7 @@ mod tests {
     let mut tty = Logs::open(&f.docker, "tty", "notes").unwrap();
     pump(&mut tty, 0);
     let rows = shown(&mut tty, 60, 14);
-    assert_eq!((rows[1].trim_end(), rows[11].trim_end()), (" note 1", " note 11"));
+    assert_eq!((rows[1].trim_end(), rows[11].trim_end()), ("note 1", "note 11"));
     assert!(rows[13].starts_with("── lines 1–11 of 11 ──") && tty.ended);
     assert_eq!(tty.text.rows[0].line.spans[0].style.fg, Some(Color::Green));
     assert_eq!(tty.text.rows[10].at, (1_797_312_543, 111_039_254));
@@ -1485,7 +1241,7 @@ mod tests {
 
     // the last lines at once, the view at their end; Docker may have more
     let rows = shown(&mut x, 60, 12);
-    assert!(rows[1].starts_with(" line 2491 ") && rows[10].starts_with(" line 2500 "), "{rows:#?}");
+    assert!(rows[1].starts_with("line 2491 ") && rows[10].starts_with("line 2500 "), "{rows:#?}");
     assert!(rows[11].starts_with("── lines 991–1000 of 1000+ ──"), "{}", rows[11]);
     x.pump();
     let both = "stdout=1&stderr=1&timestamps=1&tail=1000";
@@ -1494,21 +1250,21 @@ mod tests {
     // near the first line the ones before it are read, as many again as are held; the view
     // stays on its lines
     x.scroll(-985);
-    assert!(shown(&mut x, 60, 12)[1].starts_with(" line 1506 "));
+    assert!(shown(&mut x, 60, 12)[1].starts_with("line 1506 "));
     pump(&mut x, 2000);
     let rows = shown(&mut x, 60, 12);
     assert!(
-      rows[1].starts_with(" line 1506 ") && rows[11].starts_with("── lines 1006–1015 of 2000+ ──")
+      rows[1].starts_with("line 1506 ") && rows[11].starts_with("── lines 1006–1015 of 2000+ ──")
     );
     assert_eq!(asked(&f)[2], "stdout=1&stderr=1&timestamps=1&tail=2000");
     assert!(!x.follow && text(&x)[0] == "line 501" && text(&x)[1999] == "line 2500");
 
     // `g` goes to the first line Docker has, through those that come meanwhile
     x.handle_key(KeyCode::Char('g'));
-    assert!(shown(&mut x, 60, 12)[1].starts_with(" line 501 "));
+    assert!(shown(&mut x, 60, 12)[1].starts_with("line 501 "));
     pump(&mut x, 2500);
     let rows = shown(&mut x, 60, 12);
-    assert!(rows[1].starts_with(" line 1 ") && rows[11].starts_with("── lines 1–10 of 2500 ──"));
+    assert!(rows[1].starts_with("line 1 ") && rows[11].starts_with("── lines 1–10 of 2500 ──"));
     assert_eq!(asked(&f)[3], "stdout=1&stderr=1&timestamps=1&tail=4000");
 
     // Docker has no more: it is not asked again
@@ -1565,8 +1321,8 @@ mod tests {
     f.wait_open(2);
     let rows = screen(&mut a, 100);
     assert!(rows[0].starts_with("── shop-api-1 · ● up now ──"), "{}", rows[0]);
-    assert!(rows[1].starts_with(" GET /orders/"), "{}", rows[1]);
-    assert!(rows[23].ends_with("── drag select | esc close ──"), "{}", rows[23]);
+    assert!(rows[1].starts_with("GET /orders/"), "{}", rows[1]);
+    assert!(rows[23].ends_with("── esc close ──"), "{}", rows[23]);
     assert_eq!(color_of(&mut a, "shop-api-1", "●"), Color::Green);
 
     // its keys move in it; the tabs' keys wait, `q` quits
@@ -1580,39 +1336,27 @@ mod tests {
     assert!(a.logs.is_some() && a.window.is_none() && !a.help);
     assert_eq!(press(&mut a, &[KeyCode::Char('q')]), Action::Quit);
 
-    // text picked with the pointer is copied when its button is let go, and the bottom says so
-    let at = |x: u16, y: u16| Position::new(x, y);
-    assert_eq!(click(&mut a, DOWN, at(5, 1)), Action::None);
-    assert_eq!(click(&mut a, DRAG, at(4, 2)), Action::None);
-    assert_eq!(cell_of(&mut a, "GET /orders", "/orders").bg, Color::DarkGray);
-    let Action::Copy(text) = click(&mut a, UP, at(4, 2)) else { panic!() };
-    assert!(text.starts_with("/orders/1 200\n") && text.lines().count() == 2, "{text}");
-    assert!(screen(&mut a, 100)[23].starts_with("── Copied 2 lines ──"));
-    click(&mut a, DOWN, at(1, 1));
-    click(&mut a, DRAG, at(3, 1));
-    assert_eq!(click(&mut a, UP, at(3, 1)), Action::Copy("GET".into()));
-    assert!(screen(&mut a, 100)[23].starts_with("── Copied ──"));
+    // the mouse is the terminal's there, which selects text as anywhere: a button that still
+    // comes does nothing. A window over the logs takes its clicks
+    assert!(a.lends());
+    let (down, at) = (MouseEventKind::Down(MouseButton::Left), Position::new(5, 1));
+    for kind in
+      [down, MouseEventKind::Drag(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)]
+    {
+      assert_eq!(click(&mut a, kind, at), Action::None);
+    }
 
-    // a window that comes over the logs while the button is held takes its release: the view
-    // is let go, and the click that closes the window copies nothing again
-    click(&mut a, DOWN, at(1, 1));
-    click(&mut a, DRAG, at(3, 1));
     a.refuse("Cannot stop", "shop-web-1", "no".into());
-    a.tick(t);
-    assert!(a.logs.as_ref().is_some_and(|x| x.held.is_none() && x.picked.is_some()));
+    assert!(!a.lends());
     screen(&mut a, 100);
     let ok = a.hits.answers[0].as_position();
-    assert_eq!((click(&mut a, DOWN, ok), click(&mut a, UP, ok)), (Action::None, Action::None));
-    assert!(a.window.is_none());
-
-    // the first Esc lets go of what is picked, the next closes
-    press(&mut a, &[KeyCode::Esc]);
-    assert!(a.logs.is_some() && screen(&mut a, 100)[23].starts_with("── lines 1–12 of 12 ──"));
+    assert_eq!(click(&mut a, down, ok), Action::None);
+    assert!(a.window.is_none() && a.lends());
 
     // closed, its connection is: only the events hold Docker
     for close in [KeyCode::Esc, KeyCode::Left, KeyCode::Char('h'), KeyCode::Char('р')] {
       press(&mut a, &[close]);
-      assert!(a.logs.is_none(), "{close:?}");
+      assert!(a.logs.is_none() && !a.lends(), "{close:?}");
       f.wait_open(1);
       press(&mut a, &[KeyCode::Char('l')]);
       settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.read));

@@ -93,7 +93,7 @@ The VM's disk, `~/.local/share/lodka/data.img`, stays out of Time Machine, as Do
 - **Cleanup**: what stopped containers, unused images, anonymous volumes and the build cache take, and what a clean frees
 - **VM**: what `lodka status` shows, with its folders and files a key away in Finder
 
-`Space` starts or stops a container, a compose project or the VM, `r` restarts, `d` deletes or cleans. What stops or deletes asks first in a window: `Enter` does it, `Esc` doesn't. `→` opens a container's logs at their end and follows them; going up reads the older lines, dragging the mouse selects text and copies it. `x` opens a shell in a container or in a volume, `o` the published port in the browser, `e` the folder in Finder, `i` the details. The bottom line shows the keys for the selected row, `?` the rest, `q` quits.
+`Space` starts or stops a container, a compose project or the VM, `r` restarts, `d` deletes or cleans. What stops or deletes asks first in a window: `Enter` does it, `Esc` doesn't. `→` opens a container's logs at their end and follows them; going up reads the older lines, and the mouse selects text there as anywhere in the terminal. `x` opens a shell in a container or in a volume, `o` the published port in the browser, `e` the folder in Finder, `i` the details. The bottom line shows the keys for the selected row, `?` the rest, `q` quits.
 
 The UI doesn't keep the VM awake: with no container running it lets go of Docker a minute after the last key, so the VM sleeps as it would without it, and the next key wakes it.
 
