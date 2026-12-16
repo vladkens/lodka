@@ -116,6 +116,7 @@ LODKA = os.environ.get("LODKA", "lodka")
 COLIMA = os.environ.get("COLIMA_PROFILE", "default")
 IDLE_S = 300
 MIN_FREE = 4 << 30  # the VMs' disks grow by a few GiB at most while they are measured
+BIG_FREE = 10 << 30  # a round's big work lies in the Mac's folder all at once
 
 STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local" / "state"))
 SOCKET = {
@@ -638,6 +639,9 @@ def seen(how: str) -> list[float | None]:
 
 
 def round_of(vm: Vm) -> dict:
+    if shutil.disk_usage(BENCH).free < BIG_FREE:
+        raise RuntimeError(f"less than {BIG_FREE >> 30} GiB free on the Mac for a round")
+
     r = {"date": now(), "start": [vm.start()], "containers": vm.containers}
     with inside(vm):
         r["run"] = [ms("docker", "run", "--rm", IMAGE, "true") for _ in range(10)]
