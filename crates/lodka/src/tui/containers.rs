@@ -591,6 +591,8 @@ mod tests {
     let shop = vec![ids(&a, &["shop-web-1"]), ids(&a, &["shop-api-1", "shop-db-1"])];
     assert_eq!(press(&mut a, &[KeyCode::Char(' ')]), Action::None);
     assert_eq!(said(&a), "Stop shop?: 3 containers: shop-api-1, shop-db-1, shop-web-1");
+    // a stop shows no size: Docker is not asked to measure its disk for it
+    assert!(!a.sized());
     let rows = screen(&mut a, 100);
     row(&rows, "╭─ Stop shop? ─");
     row(&rows, "── enter stop | esc cancel ─╯");
@@ -661,6 +663,7 @@ mod tests {
     let mut a = app();
     press(&mut a, &[KeyCode::Char('G'), KeyCode::Up]);
     press(&mut a, &[KeyCode::Char('d')]);
+    assert!(a.sized());
     let rows = screen(&mut a, 100);
     for x in [
       "╭─ Remove old? ─",

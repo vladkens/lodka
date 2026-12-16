@@ -64,6 +64,8 @@ enum Got {
   Tail(Vec<Entry>, bool),
   /// The lines that came since.
   New(Vec<Entry>),
+  /// The stream is not after what the view has: it starts anew from what comes next.
+  Anew,
   /// Why Docker gave none.
   Failed(String),
 }
@@ -74,8 +76,60 @@ enum Older {
   Maybe,
   /// Asked for: the lines, and whether Docker has none before them; or why it gave none.
   Asked(Receiver<Result<(Vec<Entry>, bool), String>>),
+  /// The read failed: it is tried again when the view moves.
+  Failed,
   /// Docker has none.
   None,
+}
+
+/// Where a stream goes on from what the view has. Docker starts one with the last lines again,
+/// `TAIL` at most: the view has those up to the entry taken at its last time.
+enum Join {
+  /// That time, the entries so far, and how many of them have a time.
+  Looking(Stamp, Vec<Entry>, usize),
+  /// Its entry came: what is left of it comes without a time.
+  Found,
+  /// Every entry is new.
+  Live,
+}
+
+impl Join {
+  fn new(seen: Option<Stamp>) -> Join {
+    seen.map_or(Join::Live, |x| Join::Looking(x, vec![], 0))
+  }
+
+  /// The entries of `new` for the view, and whether it is to start anew from them: the stream
+  /// went past the view's last time without its entry, so lines came in between that the view
+  /// doesn't have, or the log is not in the order of its times (a clock set back).
+  fn take(&mut self, new: Vec<Entry>) -> (bool, Vec<Entry>) {
+    let (mut anew, mut out) = (false, vec![]);
+    for x in new {
+      let Join::Looking(seen, kept, n) = &mut *self else {
+        let rest = matches!(self, Join::Found) && x.0.is_none();
+        if !rest {
+          *self = Join::Live;
+          out.push(x);
+        }
+
+        continue;
+      };
+
+      if x.0 == Some(*seen) {
+        *self = Join::Found;
+        continue;
+      }
+
+      *n += usize::from(x.0.is_some());
+      let past = x.0.is_some_and(|at| at > *seen) || *n >= TAIL;
+      kept.push(x);
+      if past {
+        (anew, out) = (true, std::mem::take(kept));
+        *self = Join::Live;
+      }
+    }
+
+    (anew, out)
+  }
 }
 
 /// A line of the logs.
@@ -137,6 +191,8 @@ pub struct Logs {
   /// The last lines came: before them there is nothing to show yet.
   read: bool,
   text: Text,
+  /// The time of the last entry taken: a stream goes on after it.
+  seen: Option<Stamp>,
   older: Older,
   /// The width the lines' rows are counted at.
   wide: usize,
@@ -197,20 +253,13 @@ fn read(d: Docker, s: UnixStream, id: String, mut seen: Option<Stamp>) -> Receiv
       Err(e) => return drop(tx.send(Got::Failed(e.to_string()))),
     };
 
-    // a stream starts with the last lines again, `TAIL` at most: those up to `seen` the view
-    // has. After them every line is new, whatever its time: a clock may be set back
     let (mut entries, mut buf) = (Entries::new(framed), vec![0; 16 << 10]);
-    let (mut again, mut had) = (TAIL, false);
+    let mut join = Join::new(seen);
     while let Ok(n @ 1..) = body.read(&mut buf) {
-      let mut new = entries.push(&buf[..n]);
-      new.retain(|x| {
-        if let Some(at) = x.0 {
-          had = again > 0 && seen.is_some_and(|seen| at <= seen);
-          again = if had { again - 1 } else { 0 };
-        }
-
-        !had
-      });
+      let (anew, new) = join.take(entries.push(&buf[..n]));
+      if anew && tx.send(Got::Anew).is_err() {
+        return;
+      }
 
       if !new.is_empty() && tx.send(Got::New(new)).is_err() {
         return;
@@ -236,9 +285,10 @@ fn before(d: Docker, id: String, first: Stamp, mut tail: usize) -> Older {
       let whole = all(&got, tail);
       match got.iter().position(|x| x.0.is_some_and(|at| at >= first)) {
         Some(0) if !whole && tail < 8 * MOST => tail *= 2,
+        // with nothing older in so long an answer, there is no use in asking again
         Some(n) => {
           got.truncate(n);
-          break Ok((got, whole));
+          break Ok((got, whole || n == 0));
         }
         // the first line is not in the log any more: nothing there is before it
         None => break Ok((vec![], true)),
@@ -271,6 +321,7 @@ impl Logs {
       failed: None,
       read: false,
       text: Text::default(),
+      seen: None,
       older: Older::Maybe,
       wide: 0,
       top: 0,
@@ -297,8 +348,8 @@ impl Logs {
   pub fn resume(&mut self) -> io::Result<()> {
     let s = self.docker.dial()?;
     self.stream = s.try_clone()?;
-    let seen = self.text.rows.back().map(|x| x.at);
-    (self.rx, self.ended) = (read(self.docker.clone(), s, self.id.clone(), seen), false);
+    let rx = read(self.docker.clone(), s, self.id.clone(), self.seen);
+    (self.rx, self.ended) = (rx, false);
     Ok(())
   }
 
@@ -312,6 +363,7 @@ impl Logs {
           self.take(&x);
         }
         Ok(Got::New(x)) => self.take(&x),
+        Ok(Got::Anew) => self.anew(),
         Ok(Got::Failed(e)) => self.failed = Some(e),
         Err(TryRecvError::Empty) => break,
         Err(TryRecvError::Disconnected) => {
@@ -330,10 +382,18 @@ impl Logs {
     }
   }
 
+  /// Starts anew from what the stream brings next: no line held, the view at the end.
+  fn anew(&mut self) {
+    (self.text, self.seen, self.older) = (Text::default(), None, Older::Maybe);
+    (self.top, self.sub, self.follow) = (0, 0, true);
+    (self.held, self.picked) = (None, None);
+  }
+
   /// Adds what the stream brought. The oldest lines go past the most kept: fewer while the view
   /// follows the end, where nobody reads them.
   fn take(&mut self, new: &[Entry]) {
     new.iter().for_each(|x| self.text.feed(x));
+    self.seen = new.iter().rev().find_map(|x| x.0).or(self.seen);
     let most = if self.follow && self.held.is_none() { KEEP } else { MOST };
     let n = self.text.rows.len().saturating_sub(most);
     if n > 0 {
@@ -360,9 +420,9 @@ impl Logs {
             (self.top, self.sub) = (0, 0);
           }
         }
-        Ok(Err(e)) => (self.failed, self.older) = (Some(e), Older::None),
         Err(TryRecvError::Empty) => {}
-        Err(TryRecvError::Disconnected) => self.older = Older::None,
+        // not the stream's failure: the logs read on, and their place stays
+        Ok(Err(_)) | Err(TryRecvError::Disconnected) => self.older = Older::Failed,
       }
     }
 
@@ -386,10 +446,25 @@ impl Logs {
     self.picked = self.picked.filter(|x| !gone(x.0.max(x.1))).map(|x| (moved(x.0), moved(x.1)));
   }
 
+  /// The view moves: it is not on its way to the first line any more, and a read of older
+  /// lines that failed may be tried again.
+  fn moved(&mut self) {
+    self.home = false;
+    if let Older::Failed = self.older {
+      self.older = Older::Maybe;
+    }
+  }
+
+  /// The pointer's button is up, or its release went elsewhere: to a window over the logs.
+  pub fn let_go(&mut self) {
+    self.held = None;
+  }
+
   /// Moves through the logs on a key; `true` when the key goes back to the list.
   pub fn handle_key(&mut self, code: KeyCode) -> bool {
     let page = self.page.max(1) as isize;
-    self.home = false;
+    self.moved();
+    self.let_go();
     match code {
       // what is picked goes first
       KeyCode::Esc if self.picked.take().is_some() => {}
@@ -416,9 +491,9 @@ impl Logs {
     match kind {
       MouseEventKind::Down(_) => (self.held, self.picked) = (Some(self.place(at)), None),
       MouseEventKind::Drag(_) => self.pull(),
+      // only after a press here: a release may be the end of a click on a window
       MouseEventKind::Up(_) => {
-        self.held = None;
-        return Some(self.chosen()).filter(|x| !x.is_empty());
+        return self.held.take().map(|_| self.chosen()).filter(|x| !x.is_empty());
       }
       _ => {}
     }
@@ -457,7 +532,12 @@ impl Logs {
       used <= x
     };
 
-    (*line, from + graphemes(row).take_while(passed).count())
+    // past the end of a row its line goes on from, the row's last character: the place after
+    // it is the first of the next row
+    let n = graphemes(row).take_while(passed).count();
+    let whole = graphemes(&self.text.rows[*line].line.spans).count();
+    let over = n > 0 && n == graphemes(row).count() && from + n < whole;
+    (*line, from + n - usize::from(over))
   }
 
   /// The text picked, in the lines the program wrote, not the rows they wrap to.
@@ -477,7 +557,7 @@ impl Logs {
   /// Moves by `by` rows on screen: into a wrapped line, then on to the next. A move up stops
   /// following, one to the end follows again.
   pub fn scroll(&mut self, by: isize) {
-    self.home = false;
+    self.moved();
     self.settle();
     let mut n = if self.text.rows.is_empty() { 0 } else { by.unsigned_abs() };
     while n > 0 {
@@ -649,12 +729,13 @@ impl Logs {
     }
 
     // what is picked: the columns of its characters in each row
-    let (from, to) = self.picked.map_or(((1, 0), (0, 0)), |(a, b)| (a.min(b), a.max(b)));
+    let picked = self.picked.map(|(a, b)| a.min(b)..=a.max(b));
     for (y, ((line, start), row)) in rows.iter().enumerate() {
+      let Some(picked) = &picked else { break };
       let (mut x, mut cols) = (0, None::<(usize, usize)>);
       for (i, g) in graphemes(row).enumerate() {
         let w = width(g.symbol);
-        if (from..=to).contains(&(*line, start + i)) {
+        if picked.contains(&(*line, start + i)) {
           cols = Some((cols.map_or(x, |c| c.0), x + w));
         }
 
@@ -1021,6 +1102,81 @@ mod tests {
   }
 
   #[test]
+  fn joins_a_stream_to_what_the_view_has() {
+    let e = |at: i64, text: &str| (Some((at, 0)), text.as_bytes().to_vec());
+    let piece = |text: &str| (None, text.as_bytes().to_vec());
+    let texts = |x: &[Entry]| x.iter().map(|x| String::from_utf8_lossy(&x.1)).collect::<String>();
+
+    // the last lines again, then the new ones: the view has those up to its last, all of it
+    let mut join = Join::new(Some((3, 0)));
+    assert_eq!(join.take(vec![e(1, "a"), e(2, "b")]), (false, vec![]));
+    let (anew, new) = join.take(vec![e(3, "c"), piece("C"), e(4, "d"), piece("D")]);
+    assert_eq!((anew, texts(&new).as_str()), (false, "dD"));
+
+    // after it every entry is new, whatever its time
+    assert_eq!(join.take(vec![e(2, "e")]), (false, vec![e(2, "e")]));
+
+    // a view with nothing takes all
+    assert_eq!(Join::new(None).take(vec![e(1, "a"), piece("A")]).1.len(), 2);
+
+    // the stream starts after the view's last line: lines are missing in between
+    let mut join = Join::new(Some((3, 0)));
+    let (anew, new) = join.take(vec![e(7, "x"), e(8, "y")]);
+    assert_eq!((anew, texts(&new).as_str()), (true, "xy"));
+    assert!(!join.take(vec![e(9, "z")]).0);
+
+    // a clock set back, the times out of order: the view starts anew with all, none twice
+    let mut join = Join::new(Some((5, 0)));
+    let (anew, new) = join.take(vec![e(3, "a"), e(9, "b"), e(4, "c"), e(5, "d"), e(6, "e")]);
+    assert_eq!((anew, texts(&new).as_str()), (true, "abcde"));
+
+    // the view's last time is nowhere in the lines a stream starts with, `TAIL` at most
+    let mut join = Join::new(Some((5_000, 0)));
+    assert_eq!(join.take((1..TAIL as i64).map(|i| e(i, "x")).collect()), (false, vec![]));
+    let (anew, new) = join.take(vec![e(1_000, "y"), e(1_001, "z")]);
+    assert_eq!((anew, new.len()), (true, TAIL + 1));
+
+    // the view starts anew: at the end, with nothing picked, older lines to ask for again
+    let (tx, rx) = mpsc::channel();
+    let mut x = view(rx);
+    feed(&mut x, b"old 1\nold 2\n");
+    (x.top, x.follow, x.picked) = (1, false, Some(((0, 0), (1, 2))));
+    tx.send(Got::Anew).unwrap();
+    tx.send(Got::New(vec![e(9, "new\n")])).unwrap();
+    x.pump();
+    assert_eq!(
+      (text(&x), x.seen, x.follow, x.picked),
+      (vec!["new".into()], Some((9, 0)), true, None)
+    );
+
+    // older lines that can't be read are no failure of the logs: asked for again on a move
+    assert!(matches!(x.older, Older::Asked(_)));
+    let failed = |x: &mut Logs| {
+      for _ in 0..500 {
+        x.pump();
+        if let Older::Failed = x.older {
+          return;
+        }
+
+        thread::sleep(Duration::from_millis(10));
+      }
+
+      panic!("the read did not fail");
+    };
+
+    failed(&mut x);
+    x.pump();
+    assert!(x.failed.is_none() && matches!(x.older, Older::Failed));
+    assert!(shown(&mut x, 40, 7)[6].starts_with("── lines 1–1 of 1+ ──"));
+    x.scroll(-1);
+    x.pump();
+    assert!(matches!(x.older, Older::Asked(_)));
+    failed(&mut x);
+    x.handle_key(KeyCode::Char('g'));
+    assert!(matches!(x.older, Older::Maybe));
+  }
+
+  #[test]
   fn follows_the_end_until_a_move() {
     let many: String = (1..=100).map(|i| format!("line {i}\n")).collect();
     let mut x = logs(many.as_bytes());
@@ -1165,6 +1321,19 @@ mod tests {
     );
     assert_eq!(cells.len(), 3 + 18 + 4);
     assert_eq!(x.point(UP, at(4, 3)).as_deref(), Some("two\nGET /orders/1 200 took"));
+
+    // a release with no press here copies nothing: it ends a click on a window over the logs
+    assert_eq!((x.point(UP, at(4, 3)), x.picked.is_some()), (None, true));
+
+    // right of a wrapped row's end is the row's end, not the start of the next row
+    x.point(DOWN, at(2, 2));
+    assert_eq!(
+      x.point(DRAG, at(22, 2)).or(x.point(UP, at(22, 2))).as_deref(),
+      Some("ET /orders/1 200 ")
+    );
+    x.point(DOWN, at(5, 1));
+    x.point(DRAG, at(4, 3));
+    x.point(UP, at(4, 3));
 
     // it stays picked, and on its text as the view moves; the keys say how to let it go
     feed(&mut x, b"more\nmore\n");
@@ -1393,6 +1562,18 @@ mod tests {
     click(&mut a, DRAG, at(3, 1));
     assert_eq!(click(&mut a, UP, at(3, 1)), Action::Copy("GET".into()));
     assert!(screen(&mut a, 100)[23].starts_with("── Copied ──"));
+
+    // a window that comes over the logs while the button is held takes its release: the view
+    // is let go, and the click that closes the window copies nothing again
+    click(&mut a, DOWN, at(1, 1));
+    click(&mut a, DRAG, at(3, 1));
+    a.refuse("Cannot stop", "shop-web-1", "no".into());
+    a.tick(t);
+    assert!(a.logs.as_ref().is_some_and(|x| x.held.is_none() && x.picked.is_some()));
+    screen(&mut a, 100);
+    let ok = a.hits.answers[0].as_position();
+    assert_eq!((click(&mut a, DOWN, ok), click(&mut a, UP, ok)), (Action::None, Action::None));
+    assert!(a.window.is_none());
 
     // the first Esc lets go of what is picked, the next closes
     press(&mut a, &[KeyCode::Esc]);

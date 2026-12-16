@@ -599,7 +599,9 @@ impl App {
   fn sized(&self) -> bool {
     match self.tab {
       Tab::Volumes | Tab::Cleanup => true,
-      Tab::Containers => self.window.is_some(),
+      Tab::Containers => {
+        matches!(self.window.as_ref().and_then(Window::what), Some(What::Remove(..)))
+      }
       Tab::Images | Tab::Vm => false,
     }
   }
@@ -738,6 +740,11 @@ impl App {
     }
 
     if let Some(logs) = &mut self.logs {
+      // a window over the logs takes the pointer, the release of its button too
+      if self.window.is_some() {
+        logs.let_go();
+      }
+
       logs.pump();
     }
 
