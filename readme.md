@@ -26,7 +26,7 @@ docker run --rm hello-world   # then the docker commands you know
 - 🔁 **Live reload just works**: dev servers in containers see your saves on the Mac at once
 - 📂 **Your home in the VM** at the same path: `docker run -v "$PWD:/app"` just works
 - 🔒 **No `~/Library` or `~/.*` in the VM**; read-only folders even its root can't change
-- 🧠 **Light when idle**: about 1% of one core and 0.5 GB; freed memory goes back to the Mac
+- 🧠 **Light when idle**: about 1% of one core and 0.4 GB; freed memory goes back to the Mac
 - 🔌 Containers' ports on `localhost`; the VM's own address (new each start) reachable too
 - 🏠 `host.docker.internal` in containers and builds is the Mac's `localhost`, every port
 - 🌐 Pulls and pushes through the Mac's proxy and its bypass list, with no hand edits
@@ -162,41 +162,29 @@ docker run --rm -v nfs-data:/data alpine ls /data
 
 NFS 3 needs `nolock` among the options: the VM runs no rpcbind, which NFS 3's locks need, so its locks stay in the VM. The server sees the VM's connections come from ports above 1023, as the Mac's NAT gives them: a Linux export needs `insecure`, the Mac's own NFS server `nfs.server.mount.require_resv_port = 0` in `/etc/nfs.conf`.
 
-## ⚖️ Compared to Docker Desktop, OrbStack and Colima
+## ⚖️ Compared to Docker Desktop, OrbStack, Colima and Kiri
 
-[Docker Desktop](https://www.docker.com/products/docker-desktop/) and
-[OrbStack](https://orbstack.dev) are apps with a window, paid for work in a company (Docker
-Desktop in bigger ones); [Colima](https://github.com/abiosoft/colima) is free and open, run from
-the terminal, on Lima's VMs. lodka is free and open as Colima is and as fast as OrbStack.
+[Docker Desktop](https://www.docker.com/products/docker-desktop/) and [OrbStack](https://orbstack.dev) are apps with a window, paid for work in a company (Docker Desktop in bigger ones); [Colima](https://github.com/abiosoft/colima) is free and open, run from the terminal, on Lima's VMs; [Kiri](https://github.com/libracoder/kiri) is free and open too, with an engine of its own in place of Docker's. lodka is free and open as Colima and Kiri are; it reads your folders faster than any of the four, and writes into them within 15% of the fastest.
 
-How fast each VM does a developer's daily work, and what it costs idle. Every VM gets 4 CPUs
-and 8 GiB, no containers of its own, and runs alone on the Mac, with the same image.
+How fast each VM does a developer's daily work, and what it costs idle. Every VM gets 4 CPUs and 8 GiB, no containers of its own, and runs alone on the Mac, with the same images.
 
-| VM | `git status` | `npm ci` | `docker build` | `docker run` | Start | Idle memory |
-|---|---:|---:|---:|---:|---:|---:|
-| **lodka** | **47ms** | 1.44s | **7.4s** | 213ms | 1.4s | **526MB** |
-| [OrbStack](https://orbstack.dev) | 241ms | **1.23s** | 7.8s | 227ms | **1.1s** | 544MB |
-| [Colima](https://github.com/abiosoft/colima) | 1076ms | 2.46s | 7.4s | **134ms** | 10.0s | 1187MB |
-| [Docker Desktop](https://www.docker.com/products/docker-desktop/) | 882ms | 2.92s | 9.1s | 150ms | 3.1s | 1386MB |
-| lodka against the best other | 5.2× faster | 17% slower | the same | 1.6× slower | 33% slower | 3% less |
+| VM | `git status` | `npm ci` | `git clone` | `docker build` | `docker run` | Start | Idle memory |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **lodka** | **47ms** | 1.34s | 37.3s | **7.2s** | 146ms | 0.7s | **2MB** |
+| [OrbStack](https://orbstack.dev) | 243ms | **1.19s** | **32.9s** | 7.8s | 217ms | 0.8s | 472MB |
+| [Colima](https://github.com/abiosoft/colima) | 1069ms | 2.43s | 82.1s | 7.3s | 138ms | 9.0s | 1182MB |
+| [Docker Desktop](https://www.docker.com/products/docker-desktop/) | 75ms | 1.61s | 39.2s | 7.3s | 130ms | 2.0s | 1177MB |
+| [Kiri](https://github.com/libracoder/kiri) | 739ms | 2.64s | 77.9s | 7.3s | **48ms** | **0.7s** | 14MB |
+| lodka against the best other | 1.6× faster | 13% slower | 13% slower | the same | 3.1× slower | the same | 7.0× less |
 
-*`git status`* runs in kubernetes (32 thousand files) in a folder of the Mac that a container
-mounts; *`npm ci`* installs 489 packages from a local cache into such a folder. *`docker build`*
-builds a small TypeScript app with no cache, offline. *`docker run`* is a warm `docker run --rm`.
-*Start* is the time until Docker answers. *Idle memory* is what the VM's processes take on the Mac
-after 5 min with no containers. The numbers are medians of 3 rounds, on a MacBook Pro with an
-Apple M2 and 24 GB, macOS 27.
+*`git status`* runs in kubernetes (32 thousand files) in a folder of the Mac that a container mounts; *`npm ci`* installs 489 packages from a local cache into such a folder, and *`git clone`* writes llvm-project's 195 thousand files into one. *`docker build`* builds a small TypeScript app with no cache. *`docker run`* is a warm `docker run --rm`. *Start* is the time until Docker answers. *Idle memory* is what the VM's processes take on the Mac after 5 min with no containers, when lodka and Kiri have put their VM to sleep; with one container running lodka takes 404 MB and Kiri 374 MB. The numbers are medians of 3 rounds, on a MacBook Pro with an Apple M2 and 24 GB, macOS 27.
 
 Live reload was measured too: dev servers in containers (FastAPI under uvicorn, vite), their code
 edited on the Mac. In lodka they missed no save and reloaded as fast as in OrbStack, Docker Desktop
 and [Kiri](https://github.com/libracoder/kiri), and after a `git checkout` about twice as fast as
 in OrbStack. In Colima they reloaded on no save.
 
-The first `git status` after a start, `find`, Mac edits seen through inotify, every kind of save
-under live reload, `npm ci` and 1 GiB written inside a container, the stop, idle CPU, the versions
-and the method are in
-[docs/benchmarks.md](docs/benchmarks.md); how lodka works inside, in
-[docs/how-it-works.md](docs/how-it-works.md).
+The first `git status` after a start, `find`, Mac edits seen through inotify, a tarball unpacked and `npm ci` of 90 thousand files in a Mac folder, every kind of save under live reload, `npm ci` and 1 GiB written inside a container, the stop, idle CPU, idle with a container running, the spread between rounds, the versions and the method are in [docs/benchmarks.md](docs/benchmarks.md); how lodka works inside, in [docs/how-it-works.md](docs/how-it-works.md).
 
 ## 🤝 Contributing
 
