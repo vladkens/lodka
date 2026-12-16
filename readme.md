@@ -179,10 +179,7 @@ How fast each VM does a developer's daily work, and what it costs idle. Every VM
 
 *`git status`* runs in kubernetes (32 thousand files) in a folder of the Mac that a container mounts; *`npm ci`* installs 489 packages from a local cache into such a folder, and *`git clone`* writes llvm-project's 195 thousand files into one. *`docker build`* builds a small TypeScript app with no cache. *`docker run`* is a warm `docker run --rm`. *Start* is the time until Docker answers. *Idle memory* is what the VM's processes take on the Mac after 5 min with no containers, when lodka and Kiri have put their VM to sleep; with one container running lodka takes 404 MB and Kiri 374 MB. The numbers are medians of 3 rounds, on a MacBook Pro with an Apple M2 and 24 GB, macOS 27.
 
-Live reload was measured too: dev servers in containers (FastAPI under uvicorn, vite), their code
-edited on the Mac. In lodka they missed no save and reloaded as fast as in OrbStack, Docker Desktop
-and [Kiri](https://github.com/libracoder/kiri), and after a `git checkout` about twice as fast as
-in OrbStack. In Colima they reloaded on no save.
+Live reload was measured too: dev servers in containers (FastAPI under uvicorn, vite), their code edited on the Mac. In lodka they missed no save and reloaded as fast as in OrbStack, Docker Desktop and [Kiri](https://github.com/libracoder/kiri), and after a `git checkout` about twice as fast as in OrbStack. In Colima they reloaded on no save.
 
 The first `git status` after a start, `find`, Mac edits seen through inotify, a tarball unpacked and `npm ci` of 90 thousand files in a Mac folder, every kind of save under live reload, `npm ci` and 1 GiB written inside a container, the stop, idle CPU, idle with a container running, the spread between rounds, the versions and the method are in [docs/benchmarks.md](docs/benchmarks.md); how lodka works inside, in [docs/how-it-works.md](docs/how-it-works.md).
 
