@@ -1049,10 +1049,14 @@ def k8s_ready() -> bool:
     return out.stdout.strip() == K8S_COMMIT
 
 
-def need_setup():
-    data = [NPM / "package-lock.json", BENCH / "image.tar", BENCH / "image-big.tar"]
-    data += [SRC / "llvm.tar", SRC / "boost.tar", SRC / "npm-cache.tar"]
-    data += [BIG / "gb" / "package.json", BENCH / "reload.tar", RELOAD / "repo"]
+def need_setup(big: bool = False):
+    """Exits unless `setup` made the bench's data; with `big`, the big work's too, which only
+    `run` reads."""
+    data = [NPM / "package-lock.json", BENCH / "image.tar", BENCH / "reload.tar", RELOAD / "repo"]
+    if big:
+        data += [BENCH / "image-big.tar", SRC / "llvm.tar", SRC / "boost.tar"]
+        data += [SRC / "npm-cache.tar", BIG / "gb" / "package.json"]
+
     if not k8s_ready() or not all(x.exists() for x in data):
         sys.exit(f"no bench data in {BENCH}: run setup first")
 
@@ -1174,7 +1178,7 @@ def setup(args):
 
 
 def run(args):
-    need_setup()
+    need_setup(big=True)
     res = load()
     vms = [Vm(x, args.pause) for x in chosen(args.vms)]
     for vm in vms:
