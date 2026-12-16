@@ -20,57 +20,62 @@ alone on one Mac, with the same image.
 
 Dev servers in containers, their code in a folder of the Mac and edited there: from a save to the
 first answer with the new code, median / worst of 200 saves of each kind (5 after sitting idle),
-and the saves never served. lodka alone so far: 0.4.0, main at ff59b84, on 2026-12-15 with
-macOS 27.2.1.
+and the saves never served. lodka on 2026-12-15, the others a day later, with macOS 27.2.1; the
+versions are [below](#versions).
 
 ### FastAPI under `uvicorn --reload`
 
-| | lodka |
-|---|---:|
-| Written in place | 778ms / 790ms |
-| Saved by rename | 775ms / 798ms |
-| Truncated and rewritten | 777ms / 794ms |
-| A new file | 775ms / 796ms |
-| A file removed | 774ms / 791ms |
-| In a folder nine deep | 774ms / 792ms |
-| Five saves in a row | 780ms / 792ms |
-| `git checkout` of 216 files | 707ms / 743ms |
-| After sitting idle | 797ms / 1705ms |
-| Reloads missed | 0 of 1605 |
+| | lodka | OrbStack | Colima | Docker Desktop | Kiri | lodka against the best other |
+|---|---:|---:|---:|---:|---:|---|
+| Written in place | 778ms / 790ms | **773ms** / 795ms | none | 776ms / 794ms | 781ms / 804ms | the same |
+| Saved by rename | 775ms / 798ms | **773ms** / 791ms | none | 775ms / 792ms | 788ms / 807ms | the same |
+| Truncated and rewritten | 777ms / 794ms | **771ms** / 795ms | none | 777ms / 794ms | 786ms / 814ms | the same |
+| A new file | 775ms / 796ms | 776ms / 794ms | none | **774ms** / 794ms | 784ms / 806ms | the same |
+| A file removed | **774ms** / 791ms | 776ms / 794ms | none | 779ms / 800ms | 781ms / 803ms | the same |
+| In a folder nine deep | 774ms / 792ms | 772ms / 796ms | none | **771ms** / 799ms | 781ms / 804ms | the same |
+| Five saves in a row | 780ms / 792ms | 772ms / 792ms | none | **721ms** / 794ms | 782ms / 807ms | 8% slower |
+| `git checkout` of 216 files | **707ms** / 743ms | 1252ms / 1689ms | none | 785ms / 809ms | 830ms / 848ms | 10% faster |
+| After sitting idle | **797ms** / 1705ms | 2208ms / 2299ms | none | 1056ms / 1688ms | 1750ms / 2226ms | 25% faster |
+| Reloads missed | 0 of 1605 | 0 of 1605 | 1605 of 1605 | 0 of 1605 | 0 of 1605 | the same |
 
 ### vite
 
-| | lodka |
-|---|---:|
-| Written in place | 22ms / 30ms |
-| Saved by rename | 21ms / 35ms |
-| Truncated and rewritten | 21ms / 34ms |
-| A new file | 22ms / 29ms |
-| A file removed | 122ms / 127ms |
-| In a folder nine deep | 18ms / 36ms |
-| Five saves in a row | 19ms / 24ms |
-| `git checkout` of 216 files | 47ms / 70ms |
-| After sitting idle | 32ms / 1017ms |
-| Reloads missed | 0 of 1605 |
+| | lodka | OrbStack | Colima | Docker Desktop | Kiri | lodka against the best other |
+|---|---:|---:|---:|---:|---:|---|
+| Written in place | 22ms / 30ms | 23ms / 45ms | none | **20ms** / 32ms | 24ms / 52ms | 8% slower |
+| Saved by rename | 21ms / 35ms | 22ms / 30ms | none | **19ms** / 27ms | 24ms / 46ms | 8% slower |
+| Truncated and rewritten | 21ms / 34ms | 22ms / 34ms | none | **19ms** / 29ms | 23ms / 37ms | 11% slower |
+| A new file | 22ms / 29ms | 23ms / 112ms | none | **20ms** / 27ms | 24ms / 44ms | 10% slower |
+| A file removed | 122ms / 127ms | 124ms / 214ms | none | **118ms** / 127ms | 125ms / 145ms | 4% slower |
+| In a folder nine deep | 18ms / 36ms | 19ms / 24ms | none | **16ms** / 25ms | 19ms / 28ms | 14% slower |
+| Five saves in a row | 19ms / 24ms | 20ms / 24ms | none | **18ms** / 26ms | 21ms / 28ms | 6% slower |
+| `git checkout` of 216 files | **47ms** / 70ms | 107ms / 120ms | none | 52ms / 76ms | 55ms / 73ms | 11% faster |
+| After sitting idle | **32ms** / 1017ms | 1516ms / 1517ms | none | 382ms / 1017ms | 1016ms / 1520ms | 11.8× faster |
+| Reloads missed | 0 of 1605 | 0 of 1605 | 1605 of 1605 | 0 of 1605 | 0 of 1605 | the same |
 
 ### `inotifywait`
 
-| | lodka |
-|---|---:|
-| Written in place | 14ms / 20ms |
-| Saved by rename | 14ms / 80ms |
-| Truncated and rewritten | 14ms / 70ms |
-| A new file | 15ms / 26ms |
-| A file removed | 16ms / 19ms |
-| In a folder nine deep | 15ms / 25ms |
-| Five saves in a row | 12ms / 22ms |
-| `git checkout` of 216 files | 1ms / 1ms |
-| After sitting idle | 19ms / 1013ms |
-| Reloads missed | 0 of 1605 |
+| | lodka | OrbStack | Colima | Docker Desktop | Kiri | lodka against the best other |
+|---|---:|---:|---:|---:|---:|---|
+| Written in place | **14ms** / 20ms | 16ms / 19ms | none | 14ms / 22ms | 17ms / 20ms | the same |
+| Saved by rename | 14ms / 80ms | 15ms / 106ms | none | **14ms** / 24ms | 17ms / 21ms | 4% slower |
+| Truncated and rewritten | 14ms / 70ms | 16ms / 22ms | none | **14ms** / 24ms | 16ms / 25ms | the same |
+| A new file | 15ms / 26ms | 16ms / 25ms | none | **14ms** / 24ms | 18ms / 28ms | 3% slower |
+| A file removed | 16ms / 19ms | 16ms / 19ms | none | **15ms** / 21ms | 16ms / 20ms | 6% slower |
+| In a folder nine deep | 15ms / 25ms | 15ms / 21ms | none | **14ms** / 19ms | 16ms / 20ms | 4% slower |
+| Five saves in a row | **12ms** / 22ms | 13ms / 89ms | none | 13ms / 23ms | 15ms / 20ms | the same |
+| `git checkout` of 216 files | **1ms** / 1ms | **1ms** / 62ms | none | 1ms / 3ms | **1ms** / 1ms | the same |
+| After sitting idle | **19ms** / 1013ms | 1511ms / 1513ms | none | 379ms / 1014ms | 1014ms / 1516ms | 20.3× faster |
+| Reloads missed | 0 of 1605 | 0 of 1605 | 1605 of 1605 | 0 of 1605 | 0 of 1605 | the same |
+
+Colima's servers answered and then served none of ten saves, so the test made no more: Colima
+delivers no inotify events for changes made on the Mac (its `--mount-inotify` is off by default).
 
 The worst after sitting idle is FSEvents' own: macOS tells a watcher that heard nothing for 15 s
 of the next change late. On this Mac with no VM, a save after 30 s of quiet was told a median
-265 ms and at worst 1.5 s after it, and 11 ms after it when saves follow one another.
+265 ms and at worst 1.5 s after it, and 11 ms after it when saves follow one another. Five such
+saves are few to rank the VMs by: vite served three of lodka's five within 50 ms, and one of the
+fifteen in OrbStack, Docker Desktop and Kiri.
 
 ## Containers
 
@@ -166,7 +171,20 @@ replays the disk's journal, and part of the stop's work moves into the start.
 Measured on a MacBook Pro 13" with an Apple M2 (4 performance and 4 efficiency cores) and 24 GB,
 macOS 27.0.1, on 2026-11-30, with the docker 29.8.0 client. The Mac itself ran node 26 and npm 11.
 
+Live reload was measured later on the same Mac, lodka on 2026-12-15 and the others on 2026-12-16,
+with macOS 27.2.1 and the docker 29.8.0 client:
+
+| | Version | Docker | Kernel |
+|---|---|---|---|
+| lodka | 0.4.0, main at ff59b84 | 29.9.3 | 6.18.65 |
+| [OrbStack](https://orbstack.dev) | 2.2.5 | 29.8.2 | 7.2.12-orbstack |
+| [Colima](https://github.com/abiosoft/colima) | 0.10.3, `vz` | 29.5.2 | 6.8.0 (Ubuntu) |
+| [Docker Desktop](https://www.docker.com/products/docker-desktop/) | 4.102.0 | 29.10.1 | 7.0.14-linuxkit |
+| [Kiri](https://github.com/libracoder/kiri) | 0.3.2 | 27.5.1 | 6.18-kiri |
+
 Rerun it with `scripts/bench.py setup` once, in lodka or, with `--vm`, in another VM that reaches
 the internet (here OrbStack: TLS from lodka's VM failed on this Mac). Then stop every VM and run
 `scripts/bench.py run`, `scripts/bench.py idle` and `scripts/bench.py reload`;
-`scripts/bench.py table` prints these tables. The raw numbers are in [results/](../results).
+`scripts/bench.py table` prints these tables. Kiri, which the script doesn't start, was measured
+by its Docker context, `scripts/bench.py reload --docker kiri`, and is `docker:kiri` there. The raw
+numbers are in [results/](../results).
