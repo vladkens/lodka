@@ -61,9 +61,10 @@ const STATS: Duration = Duration::from_secs(2);
 const WHEEL: usize = 3;
 /// Blank cells between two columns of a tab.
 const GAP: u16 = 2;
-/// How long a window that Enter opened takes no Enter: a held key repeats sooner, and would
-/// answer it.
-const HELD: Duration = Duration::from_millis(500);
+/// How long a window that Enter opened takes no Enter, from it or the Enter before: a held key
+/// would answer it. macOS repeats a key after 0.23 to 1.8 s, as "Delay until repeat" is set;
+/// this covers all but the two longest, where a key held that long is meant.
+const HELD: Duration = Duration::from_millis(1100);
 /// What a shell in a container runs: bash where the image has it.
 const SHELL: &str = "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi";
 const TABS: [(Tab, &str); 5] = [
