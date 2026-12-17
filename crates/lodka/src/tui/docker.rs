@@ -270,7 +270,12 @@ impl Docker {
   }
 
   pub fn remove_volume(&self, name: &str) -> io::Result<()> {
-    self.send("DELETE", &format!("/volumes/{name}")).map(drop)
+    // an anonymous volume of a container run with `--rm` goes with it: gone already
+    match self.call("DELETE", &format!("/volumes/{name}"))? {
+      (404, _) => Ok(()),
+      (status, body) if status >= 400 => Err(failed(status, &body)),
+      _ => Ok(()),
+    }
   }
 
   /// Removes the networks Compose made for `project`.
