@@ -22,9 +22,7 @@ use ratatui::text::{Line, Span, StyledGrapheme};
 use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 
 use super::docker::{self, Docker, Entries, Entry, Stamp};
-use super::widgets::{
-  BORDER, TEXT, dim, faint, fit, fmt_time, hints, left, right, rule, shorten_end, text, warn,
-};
+use super::widgets::{BORDER, TEXT, dim, faint, fit, fmt_time, hints, left, right, rule, warn};
 
 /// Lines asked of Docker when the logs open.
 const TAIL: usize = 1000;
@@ -603,8 +601,8 @@ impl Logs {
     (out, i)
   }
 
-  /// Draws the logs with the container's `state` after its name.
-  pub fn draw(&mut self, f: &mut Frame, state: Vec<Span<'static>>) {
+  /// Draws the logs under the page's top line: `parts` left, `about` right.
+  pub fn draw(&mut self, f: &mut Frame, parts: Vec<Span<'static>>, about: Vec<Span<'static>>) {
     let area = f.area();
     let full = usize::from(area.width);
     let block = rule();
@@ -613,15 +611,6 @@ impl Logs {
     self.room = usize::from(inner.width);
     self.settle();
     let (rows, end) = self.screen();
-
-    // as the tabs: the name left with its state, `lodka vX` right; the version gives way first
-    let version = format!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-    let taken = 11 + state.iter().map(Span::width).sum::<usize>();
-    let need = taken + self.name.chars().count() + version.len();
-    let version = if need <= full { version } else { String::new() };
-    let name = shorten_end(&self.name, full.saturating_sub(taken + version.len()));
-    let mut title = vec![text(name), dim(" · ")];
-    title.extend(state);
 
     // the lines are counted from the first one held: Docker doesn't say how many it has
     let more = if matches!(self.older, Older::None) { "" } else { "+" };
@@ -646,13 +635,13 @@ impl Logs {
     }
 
     let low = room(&keys);
-    let mut block = block.title(left(title)).title_bottom(right(hints(&keys)));
+    let mut block = block.title(left(parts)).title_bottom(right(hints(&keys)));
     if low >= 8 && !at.content.is_empty() {
       block = block.title_bottom(left(fit(vec![at], low)));
     }
 
-    if !version.is_empty() {
-      block = block.title(right(vec![text(version)]));
+    if !about.is_empty() {
+      block = block.title(right(about));
     }
 
     f.render_widget(block, area);
@@ -866,7 +855,8 @@ mod tests {
 
   fn drawn(x: &mut Logs, width: u16, height: u16) -> Buffer {
     let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
-    term.draw(|f| x.draw(f, vec![dim("○ exited 3d")])).unwrap();
+    let about = vec![Span::raw(x.name.clone()), dim(" · "), dim("○ exited 3d")];
+    term.draw(|f| x.draw(f, vec![Span::raw("1 Logs")], about)).unwrap();
     term.backend().buffer().clone()
   }
 
@@ -1099,10 +1089,7 @@ mod tests {
     let many: String = (1..=100).map(|i| format!("line {i}\n")).collect();
     let mut x = logs(many.as_bytes());
     let rows = shown(&mut x, 60, 12);
-    assert!(
-      rows[0].starts_with("── web · ○ exited 3d ──")
-        && rows[0].ends_with(&format!("v{} ──", env!("CARGO_PKG_VERSION")))
-    );
+    assert!(rows[0].starts_with("── 1 Logs ──") && rows[0].ends_with("── web · ○ exited 3d ──"));
     assert!(rows[1].starts_with(" line 91 ") && rows[10].starts_with(" line 100 "), "{rows:#?}");
     assert!(rows[11].starts_with("── lines 91–100 of 100 ──"), "{}", rows[11]);
     assert!(rows[11].ends_with("── time | wrap | esc close ──"), "{}", rows[11]);
@@ -1395,13 +1382,14 @@ mod tests {
     settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.text.rows.len() >= 10));
     f.wait_open(2);
     let rows = screen(&mut a, 100);
-    assert!(rows[0].starts_with("── shop-api-1 · ● up now ──"), "{}", rows[0]);
+    assert!(rows[0].starts_with("── 1 Logs  2 Env"), "{}", rows[0]);
+    assert!(rows[0].ends_with("── shop-api-1 · ● up now ──"), "{}", rows[0]);
     assert!(rows[1].starts_with(" GET /orders/"), "{}", rows[1]);
     assert!(rows[23].ends_with("── time | wrap | esc close ──"), "{}", rows[23]);
     assert_eq!(color_of(&mut a, "shop-api-1", "●"), Color::Green);
 
-    // its keys move in it; the tabs' keys and the arrows to the sides do nothing
-    let keys = [KeyCode::Char('2'), KeyCode::Char('d'), KeyCode::Char(' '), KeyCode::Char('?')];
+    // its keys move in it; the lists' keys and the arrows to the sides do nothing
+    let keys = [KeyCode::Char('d'), KeyCode::Char(' '), KeyCode::Char('?')];
     assert_eq!(press(&mut a, &keys), Action::None);
     let keys = [KeyCode::Left, KeyCode::Char('h'), KeyCode::Right, KeyCode::Char('l')];
     assert_eq!(press(&mut a, &keys), Action::None);
@@ -1437,7 +1425,7 @@ mod tests {
     // its container removed meanwhile: the title says so
     let api = a.logs.as_ref().unwrap().id.clone();
     a.containers.retain(|x| x.id != api);
-    assert!(screen(&mut a, 100)[0].starts_with("── shop-api-1 · removed ──"));
+    assert!(screen(&mut a, 100)[0].ends_with("── shop-api-1 · removed ──"));
     press(&mut a, &[KeyCode::Esc]);
 
     // the other tabs have none, and `→` opens nothing

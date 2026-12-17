@@ -10,6 +10,7 @@ mod containers;
 mod docker;
 mod images;
 mod logs;
+mod page;
 mod vm;
 mod volumes;
 mod widgets;
@@ -25,8 +26,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use docker::{Container, Df, Docker, Image, Prune, Sample, Volume};
+use docker::{Container, Df, Docker, Image, Inspect, Prune, Sample, Top, Volume};
 use logs::Logs;
+use page::{PARTS, Page, Part};
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
   self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -79,7 +81,7 @@ const TABS: [(Tab, &str); 5] = [
 fn tab_keys(tab: Tab) -> &'static [(&'static str, &'static str)] {
   match tab {
     Tab::Containers => &[
-      ("enter", "logs"),
+      ("enter", "open: logs, env, processes, info"),
       ("space", "start or stop"),
       ("r", "restart"),
       ("x", "shell"),
@@ -255,6 +257,9 @@ enum Msg {
   Lists(io::Result<Lists>),
   Df(io::Result<Df>),
   Stats(Vec<(String, Sample)>),
+  /// What Docker says of the container of id, for its page.
+  Inspect(String, io::Result<Inspect>),
+  Top(String, io::Result<Top>),
   Done(Job, io::Result<String>),
 }
 
@@ -290,6 +295,8 @@ struct Link {
 #[derive(Default)]
 struct Hits {
   tabs: Vec<(Tab, Rect)>,
+  /// The parts of the container page.
+  parts: Vec<(Part, Rect)>,
   heads: Vec<(Sort, Rect)>,
   rows: Rect,
   /// The open window's buttons, which a click presses: the action's, then No's.
@@ -413,8 +420,9 @@ pub struct App {
   /// The info panel under the containers, while it is open; it follows the selection.
   panel: bool,
   help: bool,
-  /// The logs open over the tabs.
+  /// The container page open over the tabs: its logs, and what else it shows.
   logs: Option<Logs>,
+  inside: Page,
 }
 
 impl App {
@@ -472,6 +480,7 @@ impl App {
       panel: false,
       help: false,
       logs: None,
+      inside: Page::default(),
     }
   }
 
@@ -617,6 +626,9 @@ impl App {
     self.stats = std::mem::take(&mut self.stats).into_iter().filter(|x| up(&x.0)).collect();
     self.follow_logs();
     self.unmeasured = true;
+
+    // the page's container may have started, stopped or changed
+    self.inspect_page();
   }
 
   /// Whether what shows has sizes that only Docker's disk usage gives: the volumes, the
@@ -743,6 +755,8 @@ impl App {
         (self.measuring, self.failed) = (false, true);
         self.msg = warn(format!("Docker's disk usage: {e}"));
       }
+      Msg::Inspect(id, x) => self.inspected(&id, x),
+      Msg::Top(id, x) => self.topped(&id, x),
       Msg::Stats(samples) => {
         self.sampling = false;
 
@@ -779,6 +793,8 @@ impl App {
     if let Some(logs) = &mut self.logs {
       logs.pump();
     }
+
+    self.top_page(now);
 
     match self.step(now) {
       Step::Connect => self.connect(now),
@@ -868,7 +884,24 @@ impl App {
     }
 
     if let Some(logs) = &mut self.logs {
-      if logs.handle_key(code) {
+      let at = PARTS.iter().position(|x| x.0 == self.inside.part).unwrap_or(0);
+      let part = match code {
+        KeyCode::Char(c @ '1'..='4') => Some(PARTS[c as usize - '1' as usize].0),
+        KeyCode::Tab => Some(PARTS[(at + 1) % PARTS.len()].0),
+        KeyCode::BackTab => Some(PARTS[(at + PARTS.len() - 1) % PARTS.len()].0),
+        _ => None,
+      };
+
+      let close = match part {
+        Some(x) => {
+          self.inside.show(x);
+          false
+        }
+        None if self.inside.part == Part::Logs => logs.handle_key(code),
+        None => self.inside.handle_key(code),
+      };
+
+      if close {
         self.logs = None;
       }
 
@@ -938,7 +971,7 @@ impl App {
   /// Whether the mouse is the terminal's, not lodka's: in the logs, where the terminal selects
   /// text as anywhere. A window over them takes its clicks.
   pub fn lends(&self) -> bool {
-    self.logs.is_some() && self.window.is_none()
+    self.logs.is_some() && self.inside.part == Part::Logs && self.window.is_none()
   }
 
   /// A click on a tab switches to it, on a header sorts by it, on a row selects it, on the
@@ -970,10 +1003,14 @@ impl App {
       };
     }
 
-    // what a terminal sent before the mouse was its own again
+    // on the logs, what a terminal sent before the mouse was its own again
     if let Some(logs) = &mut self.logs {
-      if wheel != 0 {
-        logs.scroll(wheel);
+      let part = self.hits.parts.iter().find(|x| x.1.contains(at)).map(|x| x.0);
+      match (self.inside.part, part) {
+        (Part::Logs, _) if wheel != 0 => logs.scroll(wheel),
+        (_, _) if wheel != 0 => self.inside.scroll(wheel),
+        (_, Some(part)) => self.inside.show(part),
+        _ => {}
       }
 
       return Action::None;
@@ -1038,7 +1075,10 @@ impl App {
     let Some(c) = self.containers.iter().find(|x| x.id == self.sel()) else { return };
     let name = c.name().to_string();
     match Logs::open(&self.docker, &c.id, &name) {
-      Ok(x) => self.logs = Some(x),
+      Ok(x) => {
+        (self.logs, self.inside) = (Some(x), Page::default());
+        self.inspect_page();
+      }
       Err(e) => self.refuse("Cannot read logs", format!("{name}: {e}")),
     }
   }
@@ -1221,27 +1261,7 @@ impl App {
   /// The tabs for the top line, and where each is from the line's start; without `names`
   /// only the current tab has its name.
   fn tabs(&self, names: bool) -> (Vec<Span<'static>>, Vec<(Tab, u16, u16)>) {
-    let (mut spans, mut at, mut places) = (vec![], 0, vec![]);
-    for (i, &(tab, name)) in TABS.iter().enumerate() {
-      let mut cell = vec![key((i + 1).to_string())];
-      match tab == self.tab {
-        true => cell.push(heading(format!(" {name}"))),
-        false if names => cell.push(faint(format!(" {name}"))),
-        false => {}
-      }
-
-      if i > 0 {
-        spans.push(text("  "));
-        at += 2;
-      }
-
-      let w = cell.iter().map(Span::width).sum::<usize>() as u16;
-      places.push((tab, at, w));
-      at += w;
-      spans.extend(cell);
-    }
-
-    (spans, places)
+    numbered(&TABS, self.tab, names)
   }
 
   /// The hints of the bottom line: help, then what the keys do to the selected row, the most
@@ -1309,15 +1329,8 @@ impl App {
 
   pub fn draw(&mut self, f: &mut Frame) {
     self.hits = Hits::default();
-    match &mut self.logs {
-      Some(logs) => {
-        let state = match self.containers.iter().find(|x| x.id == logs.id) {
-          Some(c) => containers::state(c, self.at),
-          None => vec![dim("removed")],
-        };
-
-        logs.draw(f, state);
-      }
+    match self.logs {
+      Some(_) => self.draw_page(f),
       None => self.draw_tab(f),
     }
 
@@ -1448,6 +1461,36 @@ impl App {
     widgets::scrollbar(f, all.intersection(area), len, offset);
     Layout::horizontal(&widths).spacing(GAP).split(Rect { height: 1, ..inner }).to_vec()
   }
+}
+
+/// Tabs for a top line, each its number then its name: the current one's always, the others'
+/// with `names`; and where each is from the line's start.
+fn numbered<T: Copy + PartialEq>(
+  all: &[(T, &str)],
+  now: T,
+  names: bool,
+) -> (Vec<Span<'static>>, Vec<(T, u16, u16)>) {
+  let (mut spans, mut at, mut places) = (vec![], 0, vec![]);
+  for (i, &(tab, name)) in all.iter().enumerate() {
+    let mut cell = vec![key((i + 1).to_string())];
+    match tab == now {
+      true => cell.push(heading(format!(" {name}"))),
+      false if names => cell.push(faint(format!(" {name}"))),
+      false => {}
+    }
+
+    if i > 0 {
+      spans.push(text("  "));
+      at += 2;
+    }
+
+    let w = cell.iter().map(Span::width).sum::<usize>() as u16;
+    places.push((tab, at, w));
+    at += w;
+    spans.extend(cell);
+  }
+
+  (spans, places)
 }
 
 /// The help window (`?`): the keys. Returns where it is.
@@ -2016,7 +2059,7 @@ pub mod tests {
     let rows = screen(&mut a, 80);
     for x in [
       "╭─ Containers ─",
-      "enter   logs",
+      "enter   open: logs, env, processes, info",
       "space   start or stop",
       "g G     the first row, the last",
       "s S     sort by the next column, turn the order",

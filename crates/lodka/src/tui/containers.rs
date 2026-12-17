@@ -306,7 +306,7 @@ pub fn written(df: Option<&Df>, ids: &[String]) -> String {
   fmt_size(ids.iter().filter_map(size).sum::<i64>() as u64)
 }
 
-fn mount(m: &docker::Mount) -> String {
+pub fn mount(m: &docker::Mount) -> String {
   let from = match m.kind.as_str() {
     "volume" if m.name.len() == 64 => m.name[..12].to_string(),
     "volume" => m.name.clone(),
