@@ -1,6 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! The Containers tab: a container a row with its Compose project, its state, CPU, memory and
-//! ports, each project's row above its containers; the info panel of the selected one.
+//! ports; the info panel of the selected one.
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row as Cells};
 
 use super::docker::{self, Container, Df, WORKDIR};
-use super::projects::{self, Project};
 use super::widgets::{
   BORDER, DASH, DIM, GAP, dim, faint, fmt_age, fmt_size, fmt_time, heading, hints, left, right,
   several, shorten, shorten_end, text, tilde,
@@ -32,35 +31,29 @@ const PORTS: u16 = 23;
 const LABEL: usize = 10;
 
 /// The info panel's labels and values.
-pub type Fields = Vec<(&'static str, String)>;
+type Fields = Vec<(&'static str, String)>;
 
-/// A row of the tab.
-pub enum Row<'a> {
-  /// A project, above its containers.
-  Project(Project<'a>),
-  /// A container, and whether it is under its project's row.
-  Container(&'a Container, bool),
-}
+/// A row of the tab: a container, and whether it is of a project.
+pub struct Row<'a>(&'a Container, bool);
 
 impl Row<'_> {
-  /// What tells the row from the others: the container's id, the project's name.
+  /// What tells the row from the others: the container's id.
   pub fn key(&self) -> String {
-    match self {
-      Row::Project(p) => format!("{}{}", projects::KEY, p.name),
-      Row::Container(c, _) => c.id.clone(),
-    }
+    self.0.id.clone()
   }
 }
 
-/// The rows in the tab's order: by project, each project's row above its containers unless
-/// they are folded, those of none last; by name; by CPU or memory, the most first, what stopped
-/// last, each container with its project in a column. Ties go by name.
+/// The rows: one a container, each with its project in a column, after `p` those of one
+/// project alone, in the tab's order: by
+/// project, those of none last; by name; by CPU or memory, the most first, what stopped last.
+/// Ties go by name.
 pub fn rows<'a>(all: &'a [Container], app: &App) -> Vec<Row<'a>> {
   let (by, rev) = app.orders[Tab::Containers as usize];
   let stat = |c: &Container| app.stats.get(&c.id).filter(|_| c.up());
   let load = |c: &Container| stat(c).and_then(|x| x.1).unwrap_or(-1.0);
   let mem = |c: &Container| stat(c).map_or(0, |x| x.0.mem);
-  let mut out: Vec<&Container> = all.iter().collect();
+  let only = |c: &&Container| app.only.is_none() || c.project() == app.only.as_deref();
+  let mut out: Vec<&Container> = all.iter().filter(only).collect();
   out.sort_by(|a, b| {
     let first = match by {
       Sort::Cpu => load(b).total_cmp(&load(a)),
@@ -76,19 +69,7 @@ pub fn rows<'a>(all: &'a [Container], app: &App) -> Vec<Row<'a>> {
     out.reverse();
   }
 
-  let mut rows = vec![];
-  for them in out.chunk_by(|a, b| a.project() == b.project()) {
-    match them[0].project().filter(|_| by == Sort::Project) {
-      Some(name) => {
-        rows.push(Row::Project(Project { name, all: them.to_vec() }));
-        let shown = !app.folded.contains(name);
-        rows.extend(them.iter().filter(|_| shown).map(|c| Row::Container(c, true)));
-      }
-      None => rows.extend(them.iter().map(|c| Row::Container(c, false))),
-    }
-  }
-
-  rows
+  out.into_iter().map(|c| Row(c, c.project().is_some())).collect()
 }
 
 /// A container's state as its row shows it: the mark alone in a color, green when it runs,
@@ -120,13 +101,10 @@ impl App {
     rows(&self.containers, self)
   }
 
-  /// The selected row's name and its containers: a container's, or those of a project.
+  /// The selected row's name and its container.
   pub fn picked(&self) -> Option<(String, Vec<&Container>)> {
     let row = self.container_rows().into_iter().find(|x| x.key() == self.sel());
-    row.map(|x| match x {
-      Row::Project(p) => (p.name.to_string(), p.all),
-      Row::Container(c, _) => (c.name().to_string(), vec![c]),
-    })
+    row.map(|Row(c, _)| (c.name().to_string(), vec![c]))
   }
 
   /// The window before the selected container goes.
@@ -172,10 +150,8 @@ impl App {
     let all = &self.containers;
     let widest = |of: &dyn Fn(&Container) -> usize| all.iter().map(of).max().unwrap_or(0) as u16;
 
-    // a column is as wide as its widest value, up to a limit; the last one shown takes the rest;
-    // a project's row has its mark before its name
-    let grouped = rows.iter().any(|x| matches!(x, Row::Project(_)));
-    let projects = widest(&|c| c.project().map_or(0, |x| x.chars().count() + 2 * grouped as usize));
+    // a column is as wide as its widest value, up to a limit; the last one shown takes the rest
+    let projects = widest(&|c| c.project().map_or(0, |x| x.chars().count()));
     // a sorted header has its arrow: `PROJECT ↑`, `NAME ↑`
     let w_project = projects.clamp(9, PROJECT);
     let w_name = widest(&|c| c.name().chars().count()).clamp(6, NAME);
@@ -191,8 +167,10 @@ impl App {
       fits
     };
 
-    let has_project = fits(w_project, projects > 0);
-    let has_load = fits(2 * LOAD + GAP, has_project || projects == 0);
+    // after `p` all are of one project, which the top line says
+    let mixed = projects > 0 && self.only.is_none();
+    let has_project = fits(w_project, mixed);
+    let has_load = fits(2 * LOAD + GAP, has_project || !mixed);
     let has_ports = fits(w_ports, has_load);
     let has_image = fits(w_image, has_ports);
     let shown = [has_project, true, has_load, has_load, true, has_image, has_ports];
@@ -218,34 +196,15 @@ impl App {
       Cell::from(head(None, "PORTS")),
     ]);
 
-    let cpu = |x: Option<f64>| match x {
-      Some(x) => Span::styled(fmt_load(x), load_color(x, self.info.conf.cpus)),
-      None => dim(DASH),
-    };
-    let mem = |x: Option<u64>| x.map_or(dim(DASH), |x| text(fmt_size(x)));
     let cells = rows.iter().map(|row| {
       let doing = self.busy.get(&row.key()).map(|x| vec![faint(*x)]);
-      let (c, under) = match row {
-        Row::Container(c, under) => (c, *under),
-        Row::Project(p) => {
-          let mark = if self.folded.contains(p.name) { "▸ " } else { "▾ " };
-          let name = text(shorten_end(&format!("{mark}{}", p.name), usize::from(w_project)));
-          let (m, load) = self.load(p);
-          let state = doing.unwrap_or_else(|| projects::state(p));
-          // narrow, with no column of projects, the name goes where a container's does
-          let (name, other) = if has_project { (name, text("")) } else { (text(""), name) };
-          return Cells::new(only([
-            Cell::from(name),
-            Cell::from(Line::from(state)),
-            Cell::from(Line::from(cpu(load)).right_aligned()),
-            Cell::from(Line::from(mem(m)).right_aligned()),
-            Cell::from(other),
-            Cell::default(),
-            Cell::default(),
-          ]));
-        }
+      let cpu = |x: Option<f64>| match x {
+        Some(x) => Span::styled(fmt_load(x), load_color(x, self.info.conf.cpus)),
+        None => dim(DASH),
       };
 
+      let mem = |x: Option<u64>| x.map_or(dim(DASH), |x| text(fmt_size(x)));
+      let Row(c, inside) = row;
       Cells::new(only({
         let stat = self.stats.get(&c.id).filter(|_| c.up());
         let port = match several(&c.published(), " ", room) {
@@ -254,9 +213,8 @@ impl App {
         };
 
         let project = match c.project() {
-          _ if under => text(""),
-          Some(x) => text(shorten_end(x, usize::from(w_project))),
-          None => dim(DASH),
+          Some(x) if *inside => text(shorten_end(x, usize::from(w_project))),
+          _ => dim(DASH),
         };
 
         [
@@ -290,14 +248,7 @@ impl App {
     f.render_widget(right(hints(&[("esc", "close")])), title);
 
     let c = all[0];
-    let rows = self.container_rows();
-    let project = rows.iter().find(|x| x.key() == self.sel()).and_then(|x| match x {
-      Row::Project(p) => Some(p),
-      Row::Container(..) => None,
-    });
-    let (long, fields): (Fields, Fields) = if let Some(p) = project {
-      p.fields()
-    } else {
+    let (long, fields): (Fields, Fields) = {
       let mounts: Vec<String> = c.mounts.iter().map(mount).collect();
       let networks: Vec<&str> = c.network_settings.networks.keys().map(String::as_str).collect();
       let state = match (c.state.as_str(), c.code) {
@@ -401,13 +352,7 @@ mod tests {
   }
 
   fn names(a: &App) -> Vec<String> {
-    a.container_rows()
-      .iter()
-      .map(|x| match x {
-        Row::Project(p) => format!("+{}", p.name),
-        Row::Container(c, _) => c.name().to_string(),
-      })
-      .collect()
+    a.container_rows().iter().map(|Row(c, _)| c.name().to_string()).collect()
   }
 
   fn ids(a: &App, names: &[&str]) -> Vec<String> {
@@ -424,7 +369,6 @@ mod tests {
   fn lists_containers_with_their_project() {
     let mut a = app();
     let want = [
-      "+shop",
       "shop-api-1",
       "shop-db-1",
       "shop-web-1",
@@ -439,14 +383,13 @@ mod tests {
     ];
     assert_eq!(names(&a), want);
 
-    // a container a row under its project's, a dash for none
+    // a container a row, its project in a column, a dash for none
     let rows = screen(&mut a, 100);
     let want = [
       " PROJECT ↑  STATE            CPU%     MEM  NAME        IMAGE         PORTS",
-      " ▾ shop     ● 3 up              –       –",
-      "            ● up now            –       –  shop-api-1  alpine        –",
-      "            ● up now            –       –  shop-db-1   redis:alpine  –",
-      "            ● up now            –       –  shop-web-1  nginx:alpine  8080→80",
+      " shop       ● up now            –       –  shop-api-1  alpine        –",
+      " shop       ● up now            –       –  shop-db-1   redis:alpine  –",
+      " shop       ● up now            –       –  shop-web-1  nginx:alpine  8080→80",
       " –          ○ exited now        –       –  failed      alpine        –",
     ];
     for (i, x) in want.iter().enumerate() {
@@ -495,12 +438,12 @@ mod tests {
     assert_eq!(names(&a)[..4], ["failed", "frozen", "healthy", "loop"]);
     assert_eq!(head(&mut a, 100), "PROJECT STATE CPU% MEM NAME ↑ IMAGE PORTS");
     press(&mut a, &[KeyCode::Char('s')]);
-    assert_eq!(names(&a)[..3], ["+shop", "shop-api-1", "shop-db-1"]);
+    assert_eq!(names(&a)[..3], ["shop-api-1", "shop-db-1", "shop-web-1"]);
 
     // `S` turns the order, and a sort by another column sets it back
     press(&mut a, &[KeyCode::Char('S')]);
     assert_eq!(names(&a)[..2], ["sick", "old"]);
-    assert_eq!(names(&a)[8..], ["+shop", "shop-web-1", "shop-db-1", "shop-api-1"]);
+    assert_eq!(names(&a)[8..], ["shop-web-1", "shop-db-1", "shop-api-1"]);
     assert_eq!(head(&mut a, 100), "PROJECT ↓ STATE CPU% MEM NAME IMAGE PORTS");
     press(&mut a, &[KeyCode::Char('s')]);
     assert_eq!(names(&a)[0], "notes");
@@ -547,9 +490,8 @@ mod tests {
     }
 
     // the name always shows
-    assert_eq!(screen(&mut a, 38)[5].trim_end(), "            ● up now       shop-web-1");
-    assert_eq!(screen(&mut a, 24)[5].trim_end(), " ● up now       shop-we");
-    assert_eq!(screen(&mut a, 24)[2].trim_end(), " ● 3 up         ▾ shop");
+    assert_eq!(screen(&mut a, 38)[4].trim_end(), " shop       ● up now       shop-web-1");
+    assert_eq!(screen(&mut a, 24)[4].trim_end(), " ● up now       shop-we");
 
     // with no project there is no column for one
     a.containers.retain(|x| x.project().is_none());
@@ -616,17 +558,17 @@ mod tests {
     );
     assert_eq!(
       row(&screen(&mut a, 100), "shop-web-1").trim_end(),
-      "            ● up now            –     11M  shop-web-1  nginx:alpine  8080→80"
+      " shop       ● up now            –     11M  shop-web-1  nginx:alpine  8080→80"
     );
     a.take(Msg::Stats(vec![(web.clone(), then(2_000, 8_000)), (db.clone(), at(1, 3 << 30))]), now);
     let rows = screen(&mut a, 100);
     assert_eq!(
       row(&rows, "shop-web-1").trim_end(),
-      "            ● up now           50     12M  shop-web-1  nginx:alpine  8080→80"
+      " shop       ● up now           50     12M  shop-web-1  nginx:alpine  8080→80"
     );
     assert_eq!(
       row(&rows, "shop-db-1").trim_end(),
-      "            ● up now            –    3.0G  shop-db-1   redis:alpine  –"
+      " shop       ● up now            –    3.0G  shop-db-1   redis:alpine  –"
     );
     assert!(!row(&rows, " old ").contains('5'));
 
@@ -654,7 +596,6 @@ mod tests {
   #[test]
   fn starts_stops_and_restarts() {
     let mut a = app();
-    press(&mut a, &[KeyCode::Down]);
 
     // one that runs stops once asked; a stop shows no size, so Docker is not asked to measure
     // its disk for it
@@ -815,7 +756,7 @@ mod tests {
   #[test]
   fn the_panel_follows_the_selection() {
     let mut a = app();
-    press(&mut a, &[KeyCode::Down, KeyCode::Down, KeyCode::Down]);
+    press(&mut a, &[KeyCode::Down, KeyCode::Down]);
     assert!(!screen(&mut a, 100).concat().contains("Command"));
     press(&mut a, &[KeyCode::Char('i')]);
     let rows = screen(&mut a, 100);
@@ -843,14 +784,14 @@ mod tests {
     assert!(cell_of(&mut a, "Command", "Command").modifier.contains(Modifier::DIM));
 
     // the list keeps the rows above it, the selection in them
-    assert!(rows[16].trim().is_empty() && rows[5].contains("shop-web-1"));
+    assert!(rows[16].trim().is_empty() && rows[4].contains("shop-web-1"));
     press(&mut a, &[KeyCode::Char('G')]);
     let rows = screen_of(&mut a, 100, 16);
     assert!(rows[8].contains("sick") && rows[9].starts_with("── sick ──"), "{rows:#?}");
     assert!(rows[12].contains("State     running, unhealthy"));
 
     // a volume by its name; one that failed, its exit code
-    press(&mut a, &[KeyCode::Char('g'), KeyCode::Down, KeyCode::Down]);
+    press(&mut a, &[KeyCode::Char('g'), KeyCode::Down]);
     row(&screen(&mut a, 100), " Mounts    shop_dbdata → /data");
     press(&mut a, &[KeyCode::Down, KeyCode::Down]);
     row(&screen(&mut a, 100), "State     exited with code 3");
@@ -918,7 +859,7 @@ mod tests {
     assert_eq!(press(&mut a, &[KeyCode::Char('e')]), Action::Reveal(dir.join("site")));
 
     // the first published TCP port in the browser
-    press(&mut a, &[KeyCode::Char('g'), KeyCode::Down, KeyCode::Down, KeyCode::Down]);
+    press(&mut a, &[KeyCode::Char('g'), KeyCode::Down, KeyCode::Down]);
     assert_eq!(press(&mut a, &[KeyCode::Char('o')]), Action::Browse(8080));
     assert_eq!(press(&mut a, &[KeyCode::Up, KeyCode::Char('щ')]), Action::None);
     assert_eq!(said(&a), "Cannot open shop-db-1 publishes no TCP port.");

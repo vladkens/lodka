@@ -294,7 +294,7 @@ mod tests {
     assert!(rows[23].ends_with("──── ? ──"), "{}", rows[23]);
 
     // one hand with the info panel: its labels' case and faint
-    press(&mut a, &[KeyCode::Char('1'), KeyCode::Down, KeyCode::Char('i')]);
+    press(&mut a, &[KeyCode::Char('1'), KeyCode::Char('i')]);
     let label = cell_of(&mut a, " Image ", "Image").style();
     press(&mut a, &[KeyCode::Char('4')]);
     assert_eq!(cell_of(&mut a, "CPUs ", "CPUs").style(), label);
