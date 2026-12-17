@@ -87,29 +87,7 @@ The VM's disk, `~/.local/share/lodka/data.img`, stays out of Time Machine, as Do
 
 ## 🖥️ The terminal UI
 
-Run `lodka` with no command to open a terminal UI for what you would do in Docker Desktop's or OrbStack's window. It has five tabs:
-
-- **Containers**: name, state, CPU, memory, compose project, image, ports
-- **Projects**: a row per compose project, with how many of its containers run and the size of its volumes
-- **Images** and **Volumes**: age, size, the containers that use them
-- **VM**: what `lodka status` shows, what takes the disk and what a clean frees
-
-Keys:
-
-- `1`–`5` switch tabs, `↑↓` move, `g` `G` jump to the first or last row
-- `Enter` on a container opens its logs, environment, processes and details
-- `Enter` on a project opens its containers, volumes and networks
-- `Space` start or stop, `r` restart, `d` delete, always after a confirmation
-- `x` a shell in a container or a volume, `o` the published port in the browser, `e` the folder in Finder
-- `/` search, `s` sort by the next column, `S` reverse, `c` copy the name
-- `Esc` or `q` go back, `q` on the tabs quits
-- mouse: click a tab, a column header to sort, a row to select it
-
-`?` in the UI lists all keys of the screen.
-
-On a project, `Space`, `r` and `d` act on all its containers, in the order compose starts them. A delete can also take the volumes no other container uses. In the logs, `t` shows the time of each line, `w` wraps long lines, and `c` copies the lines selected with the mouse or with Shift and the arrows.
-
-The line over each list sums it up. The bottom line shows the keys of the selected row and what the running containers take of the VM's CPU and memory.
+Run `lodka` with no command to open a terminal UI for your containers, compose projects, images, volumes and the VM: start, stop or delete them, read the logs, open a shell, see what takes the disk. Press `?` in it to see the keys.
 
 The UI doesn't keep the VM awake: with no container running, the VM sleeps a minute after your last key, and the next key wakes it.
 
