@@ -208,6 +208,16 @@ impl Docker {
     self.get(&format!("/containers/{id}/json"))
   }
 
+  /// The steps image `id` was built with, the last first.
+  pub fn history(&self, id: &str) -> io::Result<Vec<Step>> {
+    self.get(&format!("/images/{id}/history"))
+  }
+
+  /// What Docker says of image `id` beyond its row: its config, its platform, its tags.
+  pub fn image(&self, id: &str) -> io::Result<ImageInspect> {
+    self.get(&format!("/images/{id}/json"))
+  }
+
   /// The processes in a container: dockerd runs `ps` in the VM, BusyBox's, which takes these
   /// columns, and keeps the lines of the container's pids.
   pub fn top(&self, id: &str) -> io::Result<Top> {
@@ -609,6 +619,20 @@ pub struct Config {
   pub user: String,
   #[serde(deserialize_with = "or_default")]
   pub labels: BTreeMap<String, String>,
+  /// `80/tcp`, as keys.
+  #[serde(deserialize_with = "or_default")]
+  pub exposed_ports: BTreeMap<String, IgnoredAny>,
+  #[serde(deserialize_with = "or_default")]
+  pub volumes: BTreeMap<String, IgnoredAny>,
+  pub healthcheck: Option<Healthcheck>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Healthcheck {
+  /// `["CMD-SHELL", "curl -f …"]`, `["CMD", "pg_isready"]`, `["NONE"]`.
+  #[serde(deserialize_with = "or_default")]
+  pub test: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -808,6 +832,31 @@ impl Image {
   }
 }
 
+/// A step of an image's build as its history keeps it: what made it, as the builder wrote it,
+/// and the bytes it adds, 0 for one that only sets the config.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Step {
+  pub created: i64,
+  pub created_by: String,
+  pub size: i64,
+}
+
+/// `docker image inspect`, what the image page shows of it.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ImageInspect {
+  pub id: String,
+  #[serde(deserialize_with = "or_default")]
+  pub repo_tags: Vec<String>,
+  /// As RFC 3339.
+  pub created: String,
+  pub os: String,
+  pub architecture: String,
+  pub variant: String,
+  pub config: Config,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Volume {
@@ -969,6 +1018,9 @@ pub mod tests {
   pub const IMAGES: &str = include_str!("testdata/images.json");
   pub const VOLUMES: &str = include_str!("testdata/volumes.json");
   pub const DF: &str = include_str!("testdata/df.json");
+  /// nginx:alpine's history and inspect, as dockerd 29 answers them.
+  pub const HISTORY: &str = include_str!("testdata/history.json");
+  pub const IMAGE: &str = include_str!("testdata/image.json");
   /// A container's inspect, with what its page shows.
   pub const INSPECT: &str = r#"{
     "Config": {
@@ -1035,6 +1087,8 @@ pub mod tests {
       ("GET /networks", json("200 OK", r#"[{"Name":"shop_default","Id":"41856c8725be"}]"#)),
       ("~/stats?", json("200 OK", STATS[1])),
       ("~/top?", json("200 OK", TOP)),
+      ("~/history", json("200 OK", HISTORY)),
+      ("GET /images/sha256:", json("200 OK", IMAGE)),
       ("~/json", json("200 OK", INSPECT)),
       ("GET /containers/tty/logs", LOGS_TTY.to_vec()),
       ("~/logs?", LOGS_FRAMED.to_vec()),
@@ -1197,6 +1251,31 @@ pub mod tests {
     assert!(df.layers_size > 0 && !df.build_cache.is_empty());
     assert!(df.volumes.iter().all(|x| x.usage_data.size >= 0));
     assert!(df.containers.iter().any(|x| x.size_rw > 0));
+  }
+
+  #[test]
+  fn reads_an_images_history_and_inspect() {
+    let f = fake(recorded());
+    let id = "sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8";
+    let steps = f.docker.history(id).unwrap();
+    let last = &steps[0];
+    assert_eq!((steps.len(), last.size, last.created), (20, 51_482_624, 1_796_851_769));
+    assert!(last.created_by.starts_with("RUN /bin/sh -c set -x "), "{}", last.created_by);
+    assert_eq!(steps.iter().filter(|x| x.size > 0).count(), 8);
+
+    let x = f.docker.image(id).unwrap();
+    assert_eq!((x.id.as_str(), x.repo_tags.as_slice()), (id, &["nginx:alpine".to_string()][..]));
+    assert_eq!(
+      (x.os.as_str(), x.architecture.as_str(), x.variant.as_str()),
+      ("linux", "arm64", "v8")
+    );
+    let c = &x.config;
+    assert_eq!(
+      (c.env.len(), c.exposed_ports.keys().map(String::as_str).collect::<Vec<_>>()),
+      (7, vec!["80/tcp"])
+    );
+    assert!(c.volumes.is_empty() && c.healthcheck.is_none());
+    assert_eq!(epoch(&x.created), Some(1_796_851_769));
   }
 
   #[test]

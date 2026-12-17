@@ -1,5 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
-//! The Images tab: a row a tag, with its size, age and the containers that use the image.
+//! The Images tab: a row a tag, with its size, age and the containers that use the image; Enter
+//! opens the image's page.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -25,8 +26,9 @@ pub struct Tag {
   pub key: String,
   /// What removes it, and what `c` copies: the tag, or the id.
   pub target: String,
-  /// The image's id, short.
+  /// The image's id, short, and in full.
   id: String,
+  image: String,
   tagged: bool,
   size: u64,
   created: i64,
@@ -47,6 +49,7 @@ impl App {
         key: key.into(),
         target: key.into(),
         id: x.short().into(),
+        image: x.id.clone(),
         tagged,
         size: x.size.max(0) as u64,
         created: x.created,
@@ -78,6 +81,12 @@ impl App {
     }
 
     out
+  }
+
+  /// The selected row's image: its id, and what the row calls it, its tag or its short id.
+  pub fn picked_image(&self) -> Option<(String, String)> {
+    let x = self.image_rows().into_iter().find(|x| x.key == self.sel())?;
+    Some((x.image, if x.tagged { x.key } else { x.id }))
   }
 
   /// The window before an image goes; one a container uses says which instead.

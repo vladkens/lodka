@@ -36,7 +36,7 @@ docker run --rm hello-world   # then the docker commands you know
 - 🪶 A small guest: a kernel with only what Docker needs and a read-only erofs root
 - 🦀 One Rust binary with its own VMM on Hypervisor.framework, no QEMU
 - 🔑 `lodka ssh` into the VM as root, with a key lodka makes
-- 🖥️ A terminal UI on `lodka` alone: compose projects, containers and their logs, the disk
+- 🖥️ A terminal UI on `lodka` alone: compose projects, containers and their logs, images and their layers, the disk
 
 Requires a Mac with Apple silicon on macOS 26 or later.
 

@@ -26,6 +26,8 @@ pub enum Part {
   Env,
   Processes,
   Info,
+  /// An image's: the steps it was built with.
+  Layers,
 }
 
 pub const PARTS: [(Part, &str); 4] =
@@ -62,7 +64,7 @@ pub struct Page {
   pub topping: bool,
   pub topped: Option<Instant>,
   /// Each part's rows as a list, as the tabs' are; the logs' is not used.
-  lists: [List; 4],
+  lists: [List; 5],
   /// The part's rows in the last frame: the keys, what `c` and `n` copy, where they are and
   /// the rows a page moves.
   keys: Vec<String>,
@@ -77,9 +79,15 @@ impl Page {
     self.part = part;
   }
 
-  /// The wheel or a click on the rows of the part shown.
-  pub fn point(&mut self, at: Position, wheel: isize) {
-    self.lists[self.part as usize].point(&self.keys, self.rows, at, wheel);
+  /// The wheel or a click on the rows of the part shown; whether the click was on the selected
+  /// row.
+  pub fn point(&mut self, at: Position, wheel: isize) -> bool {
+    self.lists[self.part as usize].point(&self.keys, self.rows, at, wheel)
+  }
+
+  /// The key of the selected row of the part shown.
+  pub fn sel(&self) -> &str {
+    &self.lists[self.part as usize].sel
   }
 }
 
@@ -175,13 +183,13 @@ impl App {
       (Part::Logs, MouseEventKind::Drag(_), _) => logs.drag(at),
       (Part::Logs, _, _) => logs.scroll(wheel),
       (_, MouseEventKind::Drag(_), _) => {}
-      _ => self.inside.point(at, wheel),
+      _ => _ = self.inside.point(at, wheel),
     }
   }
 
   /// A key on a part but the logs: it moves the selection as on the tabs, or copies the
   /// selected row's value (`c`) or name (`n`).
-  fn page_key(&mut self, code: KeyCode) -> Action {
+  pub fn page_key(&mut self, code: KeyCode) -> Action {
     let Page { part, lists, keys, values, names, page, .. } = &mut self.inside;
     let list = &mut lists[*part as usize];
     let copies = match code {
@@ -332,7 +340,7 @@ fn head(name: String) -> Cell<'static> {
 }
 
 /// The environment, a variable a row: its name, then its value cut to the screen.
-fn env_sheet(env: &[String], room: usize) -> Sheet {
+pub fn env_sheet(env: &[String], room: usize) -> Sheet {
   let pairs: Vec<(&str, &str)> = env.iter().map(|x| x.split_once('=').unwrap_or((x, ""))).collect();
   let w = pairs.iter().map(|x| x.0.chars().count()).max().unwrap_or(0).clamp(4, 40);
   let rest = room.saturating_sub(w + usize::from(GAP));
