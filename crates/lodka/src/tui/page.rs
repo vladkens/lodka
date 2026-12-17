@@ -1,7 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
-//! The page Enter opens over the tabs. A container's: its logs, its environment, its processes
-//! and what else Docker says of it, each a part with a number on the top line, as the tabs have;
-//! a Compose project's: the logs of all its containers together.
+//! The container page Enter opens over the tabs: its logs, its environment, its processes and
+//! what else Docker says of it, each a part with a number on the top line, as the tabs have.
 
 use std::time::Instant;
 use std::{io, thread};
@@ -13,13 +12,12 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Row};
 
-use super::docker::{self, Container, Inspect, SERVICE, Top};
-use super::logs::Logs;
+use super::docker::{self, Container, Inspect, Top};
 use super::widgets::{
   DASH, DIM, GAP, List, dim, faint, fit, fmt_size, fmt_time, hints, left, plural, right, rule,
   shorten_end, table, tabs, text, warn,
 };
-use super::{Action, App, Msg, STATS, containers, projects};
+use super::{Action, App, Msg, STATS, containers};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Part {
@@ -32,22 +30,6 @@ pub enum Part {
 
 pub const PARTS: [(Part, &str); 4] =
   [(Part::Logs, "Logs"), (Part::Env, "Env"), (Part::Processes, "Processes"), (Part::Info, "Info")];
-pub const PROJECT_PARTS: [(Part, &str); 1] = [(Part::Logs, "Logs")];
-
-/// What a page is of.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Of {
-  /// A container, by id.
-  Container(String),
-  /// A Compose project, by name.
-  Project(String),
-}
-
-impl Default for Of {
-  fn default() -> Of {
-    Of::Container(String::new())
-  }
-}
 
 /// The top line: the parts with where each is, and the container with its state.
 type Title = (Vec<Span<'static>>, Vec<(Part, u16, u16)>, Vec<Span<'static>>);
@@ -73,7 +55,6 @@ struct Sheet {
 /// container changes, and its processes, read every 2 s while their part is shown.
 #[derive(Default)]
 pub struct Page {
-  pub of: Of,
   pub part: Part,
   pub inspect: Option<Result<Inspect, String>>,
   pub top: Option<Result<Top, String>>,
@@ -96,14 +77,6 @@ impl Page {
     self.part = part;
   }
 
-  /// The parts it has.
-  fn parts(&self) -> &'static [(Part, &'static str)] {
-    match self.of {
-      Of::Container(_) => &PARTS,
-      Of::Project(_) => &PROJECT_PARTS,
-    }
-  }
-
   /// The wheel or a click on the rows of the part shown.
   pub fn point(&mut self, at: Position, wheel: isize) {
     self.lists[self.part as usize].point(&self.keys, self.rows, at, wheel);
@@ -113,80 +86,27 @@ impl Page {
 impl App {
   /// The container of the open page.
   fn paged(&self) -> Option<&Container> {
-    let Of::Container(id) = &self.inside.of else { return None };
-    self.logs.as_ref()?;
-    self.containers.iter().find(|x| x.id == *id)
-  }
-
-  /// The page of the selected container, over the tabs.
-  pub fn open_container(&mut self, id: &str) {
-    let Some(c) = self.containers.iter().find(|x| x.id == id) else { return };
-    let name = c.name().to_string();
-    match Logs::open(&self.docker, &name, &[(c.id.clone(), String::new())]) {
-      Ok(x) => {
-        let page = Page { of: Of::Container(c.id.clone()), ..Page::default() };
-        (self.logs, self.inside) = (Some(x), page);
-        self.inspect_page();
-      }
-      Err(e) => self.refuse("Cannot read logs", format!("{name}: {e}")),
-    }
-  }
-
-  /// The page of the selected project: the logs of all its containers.
-  pub fn open_project(&mut self) {
-    let Some((name, _)) = self.picked() else { return };
-    match Logs::open(&self.docker, &name, &self.tags(&name)) {
-      Ok(x) => {
-        let page = Page { of: Of::Project(name), ..Page::default() };
-        (self.logs, self.inside) = (Some(x), page);
-      }
-      Err(e) => self.refuse("Cannot read logs", format!("{name}: {e}")),
-    }
-  }
-
-  /// The containers of project `name` by id, each with what its lines show before them: its
-  /// service, or with several of it the container's name after the project's.
-  pub fn tags(&self, name: &str) -> Vec<(String, String)> {
-    let mut all: Vec<&Container> =
-      self.containers.iter().filter(|x| x.project() == Some(name)).collect();
-    all.sort_by_key(|x| (x.labels.get(SERVICE), x.name()));
-    let service = |c: &Container| c.labels.get(SERVICE).cloned().unwrap_or_default();
-    let tag = |c: &&Container| {
-      let alone = all.iter().filter(|x| service(x) == service(c)).count() == 1;
-      let short = c.name().strip_prefix(&format!("{name}-")).unwrap_or(c.name());
-      let tag = if alone && !service(c).is_empty() { service(c) } else { short.to_string() };
-      (c.id.clone(), tag)
-    };
-
-    all.iter().map(tag).collect()
+    let logs = self.logs.as_ref()?;
+    self.containers.iter().find(|x| x.id == logs.id)
   }
 
   /// Reads Docker's inspect of the page's container on a thread.
   pub fn inspect_page(&mut self) {
-    let Of::Container(id) = &self.inside.of else { return };
-    if self.logs.is_none() {
-      return;
-    }
-
-    let (d, tx, id) = (self.docker.clone(), self.tx.clone(), id.clone());
+    let Some(logs) = &self.logs else { return };
+    let (d, tx, id) = (self.docker.clone(), self.tx.clone(), logs.id.clone());
     thread::spawn(move || _ = tx.send(Msg::Inspect(id.clone(), d.inspect(&id))));
-  }
-
-  /// Whether the page shows the container of `id`.
-  fn shows(&self, id: &str) -> bool {
-    self.logs.is_some() && self.inside.of == Of::Container(id.into())
   }
 
   /// What Docker says of the container of `id`, if its page is still open.
   pub fn inspected(&mut self, id: &str, x: io::Result<Inspect>) {
-    if self.shows(id) {
+    if self.logs.as_ref().is_some_and(|x| x.id == id) {
       self.inside.inspect = Some(x.map_err(|e| e.to_string()));
     }
   }
 
   pub fn topped(&mut self, id: &str, x: io::Result<Top>) {
     self.inside.topping = false;
-    if self.shows(id) {
+    if self.logs.as_ref().is_some_and(|x| x.id == id) {
       self.inside.top = Some(x.map_err(|e| e.to_string()));
     }
   }
@@ -201,10 +121,9 @@ impl App {
       return;
     }
 
-    let Of::Container(id) = &page.of else { return };
-    let id = id.clone();
+    let Some(logs) = &self.logs else { return };
     (page.topping, page.topped) = (true, Some(now));
-    let (d, tx) = (self.docker.clone(), self.tx.clone());
+    let (d, tx, id) = (self.docker.clone(), self.tx.clone(), logs.id.clone());
     thread::spawn(move || _ = tx.send(Msg::Top(id.clone(), d.top(&id))));
   }
 
@@ -212,13 +131,11 @@ impl App {
   /// selection, then closes the page; the rest go to the part shown, with Shift held or not.
   pub fn page_keys(&mut self, code: KeyCode, shift: bool) -> Action {
     self.msg = Span::default();
-    let parts = self.inside.parts();
-    let at = parts.iter().position(|x| x.0 == self.inside.part).unwrap_or(0);
-    let nth = |c: char| c.to_digit(10).and_then(|n| parts.get((n as usize).checked_sub(1)?));
+    let at = PARTS.iter().position(|x| x.0 == self.inside.part).unwrap_or(0);
     let part = match code {
-      KeyCode::Char(c) => nth(c).map(|x| x.0),
-      KeyCode::Tab => Some(parts[(at + 1) % parts.len()].0),
-      KeyCode::BackTab => Some(parts[(at + parts.len() - 1) % parts.len()].0),
+      KeyCode::Char(c @ '1'..='4') => Some(PARTS[c as usize - '1' as usize].0),
+      KeyCode::Tab => Some(PARTS[(at + 1) % PARTS.len()].0),
+      KeyCode::BackTab => Some(PARTS[(at + PARTS.len() - 1) % PARTS.len()].0),
       _ => None,
     };
 
@@ -283,21 +200,14 @@ impl App {
   /// The top line: the parts left, the container with its state right; its name gives way
   /// first, then the names of the other parts.
   fn page_title(&self, width: usize) -> Title {
-    let state = match &self.inside.of {
-      Of::Project(name) => match self.projects().into_iter().find(|x| x.name == name) {
-        Some(p) => projects::state(&p),
-        None => vec![dim("removed")],
-      },
-      Of::Container(_) => match self.paged() {
-        Some(c) => containers::state(c, self.at),
-        None => vec![dim("removed")],
-      },
+    let state = match self.paged() {
+      Some(c) => containers::state(c, self.at),
+      None => vec![dim("removed")],
     };
 
     let name = self.logs.as_ref().map_or("", |x| x.name.as_str());
-    let all = self.inside.parts();
-    let wide = tabs(all, self.inside.part, true).0.iter().map(Span::width).sum::<usize>();
-    let (parts, places) = tabs(all, self.inside.part, 8 + wide <= width);
+    let wide = tabs(&PARTS, self.inside.part, true).0.iter().map(Span::width).sum::<usize>();
+    let (parts, places) = tabs(&PARTS, self.inside.part, 8 + wide <= width);
     let taken = 8 + parts.iter().map(Span::width).sum::<usize>();
     let state_w = 3 + state.iter().map(Span::width).sum::<usize>();
     let room = width.saturating_sub(taken + state_w);
@@ -839,33 +749,5 @@ mod tests {
       a.tick(now);
       std::thread::sleep(Duration::from_millis(5));
     }
-  }
-
-  #[test]
-  fn a_project_has_a_page_of_its_own() {
-    let t = Instant::now();
-    let (mut a, _f) = linked(recorded(), t);
-    press(&mut a, &[KeyCode::Char('1'), KeyCode::Enter]);
-    settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.read));
-    let rows = screen(&mut a, 100);
-    assert!(rows[0].starts_with("── 1 Logs ──"), "{}", rows[0]);
-    assert!(rows[0].ends_with("── shop · ● 3 up ──"), "{}", rows[0]);
-    row(&rows, " web │ ");
-
-    // no other part; Esc goes back to the tabs
-    press(&mut a, &[KeyCode::Char('2'), KeyCode::Tab]);
-    assert_eq!(a.inside.part, Part::Logs);
-    press(&mut a, &[KeyCode::Esc]);
-    assert!(a.logs.is_none() && a.tab == Tab::Projects);
-
-    // a container Compose makes after it opened: its logs go on with the rest
-    press(&mut a, &[KeyCode::Enter]);
-    let mut more = a.containers.clone();
-    let mut api = more.iter().find(|x| x.name() == "shop-api-1").unwrap().clone();
-    (api.id, api.names) = ("9f8e".into(), vec!["/shop-api-2".into()]);
-    more.push(api);
-    a.take(Msg::Lists(Ok((more, a.images.clone(), a.volumes.clone()))), t);
-    assert_eq!(a.logs.as_ref().unwrap().ids().count(), 4);
-    assert_eq!(a.tags("shop")[0].1, "api-1");
   }
 }
