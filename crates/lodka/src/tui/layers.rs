@@ -309,7 +309,7 @@ fn info_sheet(x: &ImageInspect, used: Vec<String>, room: usize) -> Sheet {
 
 /// A step as its Dockerfile has it, without the builder's noise: the shell before a RUN, with
 /// BuildKit's build arguments (`|2 A=1 B=2`) and `# buildkit`; the classic builder's `#(nop)`;
-/// Go's `map[80/tcp:{}]` of an EXPOSE and a health check's fields left at zero.
+/// Go's `map[80/tcp:{}]` or `[80/tcp]` of an EXPOSE and a health check's fields left at zero.
 fn instruction(by: &str) -> String {
   let by = by.trim();
   let by = by.strip_suffix("# buildkit").map_or(by, str::trim_end);
@@ -327,7 +327,8 @@ fn instruction(by: &str) -> String {
     None => by.strip_prefix("RUN ").and_then(shell).or_else(|| shell(by)).unwrap_or(by.into()),
   };
 
-  if let Some(ports) = x.strip_prefix("EXPOSE map[").and_then(|x| x.strip_suffix(']')) {
+  let ports = x.strip_prefix("EXPOSE map[").or(x.strip_prefix("EXPOSE ["));
+  if let Some(ports) = ports.and_then(|x| x.strip_suffix(']')) {
     let ports = ports.split_whitespace().map(|x| x.strip_suffix(":{}").unwrap_or(x));
     return format!("EXPOSE {}", ports.collect::<Vec<_>>().join(" "));
   }
@@ -441,6 +442,7 @@ mod tests {
       ("RUN |2 A=1 B=two /bin/sh -c make $A # buildkit", "RUN make $A"),
       ("COPY docker-entrypoint.sh / # buildkit", "COPY docker-entrypoint.sh /"),
       ("EXPOSE map[443/tcp:{} 80/tcp:{}]", "EXPOSE 443/tcp 80/tcp"),
+      ("EXPOSE [8080/tcp]", "EXPOSE 8080/tcp"),
       ("ENV PATH=/usr/bin", "ENV PATH=/usr/bin"),
       (r#"RUN ["/app/setup", "--quiet"]"#, r#"RUN ["/app/setup", "--quiet"]"#),
       (
