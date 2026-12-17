@@ -663,15 +663,20 @@ pub struct Top {
   pub processes: Vec<Vec<String>>,
 }
 
-/// Bytes of a size `ps` writes: KiB, or BusyBox's `21m` and `2g` above 9999 KiB.
+/// Bytes of a size `ps` writes: KiB, or above 9999 KiB BusyBox's four characters, `9.8m`,
+/// `21m`, `1.5g`, as its `smart_ulltoa4` scales them.
 pub fn rss(text: &str) -> Option<u64> {
   let (n, unit) = match text.char_indices().last()? {
-    (i, 'm') => (&text[..i], 1 << 20),
+    (i, 'm') => (&text[..i], 1u64 << 20),
     (i, 'g') => (&text[..i], 1 << 30),
+    (i, 't') => (&text[..i], 1 << 40),
     _ => (text, 1 << 10),
   };
 
-  n.parse::<u64>().ok().map(|x| x * unit)
+  // in tenths of the unit: `9.8` is 98
+  let (whole, tenth) = n.split_once('.').unwrap_or((n, "0"));
+  let tenth = tenth.parse::<u64>().ok().filter(|&x| x < 10)?;
+  Some((whole.parse::<u64>().ok()? * 10 + tenth) * unit / 10)
 }
 
 impl Container {

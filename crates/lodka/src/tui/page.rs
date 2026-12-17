@@ -164,6 +164,7 @@ impl App {
   /// A click on a part shows it; on the logs the mouse selects lines, on another part rows, as
   /// on the tabs; the wheel moves the logs, or the selection.
   pub fn page_mouse(&mut self, m: MouseEvent, wheel: isize) {
+    self.msg = Span::default();
     let at = Position::new(m.column, m.row);
     let part = self.hits.parts.iter().find(|x| x.1.contains(at)).map(|x| x.0);
     let Some(logs) = &mut self.logs else { return };
@@ -287,6 +288,10 @@ impl App {
       (Part::Processes, None) if self.inside.top.is_none() => dim("reading…"),
       (Part::Processes, None) => dim("no processes"),
       (Part::Env, None) if self.inside.inspect.is_some() => dim("no variables"),
+      // the VM stopped, or the container went, as the title says
+      (Part::Info, None) if self.inside.inspect.is_some() && self.paged().is_none() => {
+        dim("removed")
+      }
       _ => dim("reading…"),
     }
   }
@@ -327,7 +332,8 @@ fn env_sheet(env: &[String], room: usize) -> Sheet {
     widths: vec![w as u16],
     head: Some(vec![head("NAME".into()), head("VALUE".into())]),
     rows: rows.collect(),
-    keys: pairs.iter().map(|x| x.0.to_string()).collect(),
+    // a name may come twice
+    keys: pairs.iter().enumerate().map(|(i, x)| format!("{i} {}", x.0)).collect(),
     values: pairs.iter().map(|x| x.1.to_string()).collect(),
     names: pairs.iter().map(|x| x.0.to_string()).collect(),
     count: faint(format!("{} {}", pairs.len(), plural(pairs.len(), "variable"))),
@@ -373,7 +379,10 @@ fn top_sheet(top: &Top, room: usize) -> Sheet {
     head: Some(header),
     rows: lines.collect(),
     keys: rows.iter().map(|x| x[0].clone()).collect(),
-    count: faint(format!("{} {}", rows.len(), plural(rows.len(), "process").replace("ss", "sse"))),
+    count: faint(match rows.len() {
+      1 => "1 process".to_string(),
+      n => format!("{n} processes"),
+    }),
     ..Sheet::default()
   }
 }
@@ -703,10 +712,28 @@ mod tests {
   }
 
   #[test]
+  fn counts_and_keys_of_the_lists() {
+    let one = Top {
+      titles: vec![],
+      processes: vec![["1", "0", "9.8m", "5:01", "nginx"].map(String::from).to_vec()],
+    };
+    assert_eq!(top_sheet(&one, 80).count.content, "1 process");
+    let rows = top_sheet(&one, 80).rows.len();
+    assert_eq!(rows, 1);
+
+    // a name twice is two rows of their own
+    let env = env_sheet(&["A=1".into(), "A=2".into()], 80);
+    assert_eq!((env.keys.len(), env.keys[0] != env.keys[1]), (2, true));
+    assert_eq!(env.values, ["1", "2"]);
+  }
+
+  #[test]
   fn sizes_of_ps() {
     assert_eq!(docker::rss("7140"), Some(7140 << 10));
     assert_eq!(docker::rss("21m"), Some(21 << 20));
     assert_eq!(docker::rss("2g"), Some(2 << 30));
+    assert_eq!(docker::rss("9.8m"), Some((98 << 20) / 10));
+    assert_eq!(docker::rss("1.5g"), Some(3 << 29));
     assert_eq!(docker::rss("-"), None);
   }
 

@@ -439,6 +439,7 @@ impl Logs {
           self.shift(n as isize);
           if self.home {
             (self.top, self.sub) = (0, 0);
+            self.picked = self.picked.map(|_| (0, 0));
           }
         }
         Err(TryRecvError::Empty) => {}
@@ -513,9 +514,16 @@ impl Logs {
       return;
     };
 
-    let to = to.saturating_add_signed(by).min(last);
-    self.picked = Some((if extend { from } else { to }, to));
-    self.reveal(to);
+    // at the first or last line the view goes on, into a line taller than the screen
+    let next = to.saturating_add_signed(by).min(last);
+    if next == to && !extend {
+      self.picked = Some((to, to));
+      self.scroll(by);
+      return;
+    }
+
+    self.picked = Some((if extend { from } else { next }, next));
+    self.reveal(next);
   }
 
   /// Moves the view the least that shows line `i` whole: from its start when it is above the
@@ -587,15 +595,25 @@ impl Logs {
       KeyCode::Down | KeyCode::Char('j') => self.step(1, shift),
       KeyCode::PageUp if picked => self.step(-page, shift),
       KeyCode::PageDown if picked => self.step(page, shift),
-      KeyCode::Char('g') if picked => self.step(isize::MIN, false),
-      KeyCode::Char('G') if picked => self.step(isize::MAX, false),
       KeyCode::PageUp => self.scroll(-page),
       KeyCode::PageDown => self.scroll(page),
+      // on to the first line as older ones come
       KeyCode::Char('g') => {
-        (self.top, self.sub, self.follow) = (0, 0, self.last() == (0, 0));
+        match picked {
+          true => self.step(isize::MIN, false),
+          false => (self.top, self.sub, self.follow) = (0, 0, self.last() == (0, 0)),
+        }
+
         self.home = true;
       }
-      KeyCode::Char('G') => self.follow = true,
+      // the end follows: a last line taller than the screen shows its end
+      KeyCode::Char('G') => {
+        if picked {
+          self.step(isize::MAX, false);
+        }
+
+        self.follow = true;
+      }
       _ => {}
     }
 
