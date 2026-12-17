@@ -1371,7 +1371,10 @@ impl App {
     let empty = match self.tab {
       Tab::Vm => return None,
       Tab::Containers => self.containers.is_empty().then_some("no containers"),
-      Tab::Projects => self.projects().is_empty().then_some("no Compose projects"),
+      Tab::Projects => {
+        let none = self.containers.iter().all(|c| c.project().is_none());
+        none.then_some("no Compose projects")
+      }
       Tab::Images => self.images.is_empty().then_some("no images"),
       Tab::Volumes => self.volumes.is_empty().then_some("no volumes"),
     };

@@ -465,6 +465,11 @@ mod tests {
     assert_eq!(rows[3].trim_end(), " shop    ● 3 up              –       –      89B");
     assert!(rows[23].ends_with("── ? | enter open | space stop | delete ──"), "{}", rows[23]);
 
+    // `/` finds them by name; none found is said so
+    press(&mut a, &[KeyCode::Char('/'), KeyCode::Char('z'), KeyCode::Enter]);
+    row(&screen(&mut a, 100), "nothing found");
+    press(&mut a, &[KeyCode::Esc]);
+
     // what its containers take together
     let web = a.containers.iter().find(|x| x.name() == "shop-web-1").unwrap().id.clone();
     let at = |cpu, system| super::super::docker::Sample { cpu, system, cpus: 2, mem: 12 << 20 };
