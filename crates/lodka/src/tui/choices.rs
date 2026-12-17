@@ -61,6 +61,25 @@ impl Choices {
     done
   }
 
+  /// `on` with what changed here since `before`: another UI's choices kept in between stay.
+  pub fn over(&self, before: &Choices, mut on: Choices) -> Choices {
+    if self.wraps != before.wraps {
+      on.wraps = self.wraps;
+    }
+
+    if self.times != before.times {
+      on.times = self.times;
+    }
+
+    for (i, x) in self.orders.iter().enumerate() {
+      if *x != before.orders[i] {
+        on.orders[i] = *x;
+      }
+    }
+
+    on
+  }
+
   /// The choices a file's text has, the defaults for the rest: a line of another key, or with a
   /// value its key can't have, such as a column its tab has no more, counts for nothing.
   fn parse(text: &str) -> Choices {
@@ -290,15 +309,25 @@ mod tests {
     a.keep();
     assert!(!file.exists());
 
-    // the next run starts with them; without the file, with the defaults
+    // the next run starts with them, the file removed meanwhile only with what changed since;
+    // without the file, with the defaults
     a.chosen.orders[Tab::Containers as usize] = (Sort::Cpu, false);
     a.keep();
     let mut b = app();
     b.keep_in(file.clone());
-    assert_eq!(b.chosen, a.chosen);
+    assert_eq!(b.chosen, with(|x| x.orders[Tab::Containers as usize] = (Sort::Cpu, false)));
     fs::remove_file(&file).unwrap();
     b.keep_in(file.clone());
     assert_eq!(b.chosen, Choices::default());
+
+    // two UIs at once: a choice of one stays through the other's next
+    a.keep_in(file.clone());
+    press(&mut a, &[KeyCode::Char('1'), KeyCode::Enter, KeyCode::Char('w'), KeyCode::Esc]);
+    a.keep();
+    press(&mut b, &[KeyCode::Char('3'), KeyCode::Char('s')]);
+    b.keep();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "logs.wrap = true\nsort.images = name\n");
+    fs::remove_file(&file).unwrap();
 
     // a folder it can't be written to: the choice stays for the run
     b.keep_in(PathBuf::from("/dev/null/ui"));

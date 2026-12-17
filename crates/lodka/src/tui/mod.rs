@@ -521,13 +521,15 @@ impl App {
     self.kept = Some((file, self.chosen.clone()));
   }
 
-  /// Writes the person's choices to their file once they changed. One that can't be written
-  /// stays for this run, and is not tried again until the next change.
+  /// Writes the person's choices to their file once they changed, over what another UI kept
+  /// there meanwhile. One that can't be written stays for this run, and is not tried again until
+  /// the next change.
   fn keep(&mut self) {
     let Some((file, saved)) = &mut self.kept else { return };
     if *saved != self.chosen {
+      let all = self.chosen.over(saved, Choices::load(file));
       *saved = self.chosen.clone();
-      let _ = saved.save(file);
+      let _ = all.save(file);
     }
   }
 
