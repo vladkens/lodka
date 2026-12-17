@@ -1,0 +1,12 @@
+# Compose projects in the terminal UI
+
+A tab of their own, as the owner agreed after the research of how Docker Desktop, OrbStack, Podman Desktop, Rancher Desktop, Portainer, Dockge, lazydocker and dry show them: all group projects, and the first thing their users ask for is to start, stop or restart a whole project at once, then its logs together. The flat list of containers stays as it is: lazydocker's users complained when a project view took its place.
+
+A project is what its containers' labels say: `com.docker.compose.project`, its folder from `…project.working_dir`, its services from `…service`, the order to start them from `…depends_on`. A project with no container left is not seen: that needs its compose file and the compose CLI.
+
+## Tasks
+
+- [x] The tab, second after Containers: a project a row with how many of its containers run, their CPU and memory together, its services and folder; sorted by name, CPU or memory
+- [x] Its keys on all its containers, in Compose's order: `Space` starts or stops, `r` restarts, `d` deletes them with the project's network, its volumes kept; `e` its folder in Finder, `c` copies the name
+- [ ] Enter opens the project's page as a container's: the logs of all its services together, a line each with its service, and its containers
+- [ ] From a container's page to its project's containers, once the filter is there

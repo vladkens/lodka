@@ -21,7 +21,7 @@ const API: &str = "/v1.44";
 /// Compose's labels on a project's containers and networks.
 pub const PROJECT: &str = "com.docker.compose.project";
 pub const WORKDIR: &str = "com.docker.compose.project.working_dir";
-const SERVICE: &str = "com.docker.compose.service";
+pub const SERVICE: &str = "com.docker.compose.service";
 const DEPENDS: &str = "com.docker.compose.depends_on";
 /// The label dockerd gives a volume made without a name.
 const ANONYMOUS: &str = "com.docker.volume.anonymous";

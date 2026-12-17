@@ -99,8 +99,14 @@ impl App {
     rows(&self.containers, self)
   }
 
-  /// The selected row's name and its container.
+  /// The selected row's name and its containers: a container on the Containers tab, those of
+  /// a project on the Projects tab.
   pub fn picked(&self) -> Option<(String, Vec<&Container>)> {
+    if self.tab == Tab::Projects {
+      let p = self.projects().into_iter().find(|x| x.name == self.sel())?;
+      return Some((p.name.to_string(), p.all));
+    }
+
     let row = self.container_rows().into_iter().find(|x| x.key() == self.sel());
     row.map(|Row(c, _)| (c.name().to_string(), vec![c]))
   }
@@ -463,7 +469,7 @@ mod tests {
     }
 
     // each tab has its own order
-    press(&mut a, &[KeyCode::Char('2'), KeyCode::Char('s'), KeyCode::Char('1')]);
+    press(&mut a, &[KeyCode::Char('3'), KeyCode::Char('s'), KeyCode::Char('1')]);
     assert_eq!(a.orders[Tab::Containers as usize], (Sort::Project, false));
   }
 
@@ -785,9 +791,9 @@ mod tests {
     assert!(!a.panel);
     press(&mut a, &[KeyCode::Char('ш'), KeyCode::Char('i')]);
     assert!(!a.panel);
-    press(&mut a, &[KeyCode::Char('i'), KeyCode::Char('2')]);
+    press(&mut a, &[KeyCode::Char('i'), KeyCode::Char('3')]);
     assert!(!screen(&mut a, 100).concat().contains("esc close"));
-    press(&mut a, &[KeyCode::Char('2'), KeyCode::Char('i')]);
+    press(&mut a, &[KeyCode::Char('3'), KeyCode::Char('i')]);
     assert!(a.panel);
   }
 

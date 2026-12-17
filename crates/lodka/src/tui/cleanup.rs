@@ -253,7 +253,7 @@ mod tests {
   #[test]
   fn shows_what_takes_the_disk_and_what_can_go() {
     let mut a = app();
-    press(&mut a, &[KeyCode::Char('4')]);
+    press(&mut a, &[KeyCode::Char('5')]);
     let rows = screen(&mut a, 100);
     let want = [
       "   SIZE   FREES  WHAT          CAN GO",
@@ -302,7 +302,7 @@ mod tests {
     // the UI let go of Docker a while ago: its lists may be old, Enter only has them read
     let mut a = app();
     a.link.linked = false;
-    press(&mut a, &[KeyCode::Char('4'), KeyCode::Enter]);
+    press(&mut a, &[KeyCode::Char('5'), KeyCode::Enter]);
     assert_eq!(said(&a), "Cannot clean yet Docker is still measuring the disk.");
     a.link.linked = true;
     press(&mut a, &[KeyCode::Esc, KeyCode::Enter]);
@@ -352,7 +352,7 @@ mod tests {
     // a click on the selected row opens the window
     let left = MouseEventKind::Down(MouseButton::Left);
     let mut a = app();
-    press(&mut a, &[KeyCode::Char('4'), KeyCode::Char('G')]);
+    press(&mut a, &[KeyCode::Char('5'), KeyCode::Char('G')]);
     let rows = screen(&mut a, 100);
     let at =
       Position::new(30, rows.iter().position(|x| x.contains("All of these")).unwrap() as u16);
@@ -375,7 +375,7 @@ mod tests {
   #[test]
   fn cleans_after_a_confirmation() {
     let mut a = app();
-    press(&mut a, &[KeyCode::Char('4'), KeyCode::Char('G'), KeyCode::Up, KeyCode::Enter]);
+    press(&mut a, &[KeyCode::Char('5'), KeyCode::Char('G'), KeyCode::Up, KeyCode::Enter]);
     assert_eq!(
       said(&a),
       "Clean build cache? 5 unused records of docker build will be deleted, freeing 12K."

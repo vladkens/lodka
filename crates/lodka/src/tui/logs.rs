@@ -1586,7 +1586,7 @@ mod tests {
     press(&mut a, &[KeyCode::Esc]);
 
     // the other tabs have none, and `→` opens nothing
-    press(&mut a, &[KeyCode::Char('2'), KeyCode::Enter, KeyCode::Char('1'), KeyCode::Right]);
+    press(&mut a, &[KeyCode::Char('3'), KeyCode::Enter, KeyCode::Char('1'), KeyCode::Right]);
     assert!(a.logs.is_none());
   }
 

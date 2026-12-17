@@ -176,7 +176,7 @@ mod tests {
     let mut a = app();
     let id = format!("sha256:{}", "0123456789abcdef".repeat(4));
     a.images.push(Image { id, created: a.at - 400 * 86_400, size: 50 << 20, ..Image::default() });
-    press(&mut a, &[KeyCode::Char('2')]);
+    press(&mut a, &[KeyCode::Char('3')]);
     a
   }
 
@@ -302,9 +302,9 @@ mod tests {
     assert_eq!(head(&mut a), "AGE SIZE NAME ↓ USED BY");
 
     // each tab has its own order; Cleanup and the VM none
-    press(&mut a, &[KeyCode::Char('3')]);
+    press(&mut a, &[KeyCode::Char('4')]);
     assert_eq!(head(&mut a), "AGE SIZE ↓ NAME USED BY MOUNTED AT");
-    let keys = [KeyCode::Char('4'), KeyCode::Char('s'), KeyCode::Char('5'), KeyCode::Char('S')];
+    let keys = [KeyCode::Char('5'), KeyCode::Char('s'), KeyCode::Char('6'), KeyCode::Char('S')];
     press(&mut a, &keys);
     assert_eq!(a.orders[Tab::Images as usize], (Sort::Name, true));
     assert_eq!(a.orders[Tab::Cleanup as usize], (Sort::Size, false));
