@@ -9,6 +9,7 @@ mod cleanup;
 mod containers;
 mod docker;
 mod images;
+mod line;
 mod logs;
 mod page;
 mod projects;
@@ -420,9 +421,11 @@ pub struct App {
   /// The container page open over the tabs: its logs, and what else it shows.
   logs: Option<Logs>,
   inside: Page,
-  /// What `/` finds on each tab, and whether it is being typed.
+  /// What `/` finds on each tab, whether it is being typed, and what it found before: Esc
+  /// while typing goes back to that.
   find: [String; 4],
   typing: bool,
+  before: String,
 }
 
 impl App {
@@ -477,6 +480,7 @@ impl App {
       inside: Page::default(),
       find: Default::default(),
       typing: false,
+      before: String::new(),
     }
   }
 
@@ -627,15 +631,14 @@ impl App {
     self.inspect_page();
   }
 
-  /// Whether what shows has sizes that only Docker's disk usage gives: the volumes, the
-  /// cleans, what a container wrote in the dialog before it goes.
+  /// Whether what shows has sizes that only Docker's disk usage gives: the images' sums, the
+  /// volumes, the cleans, what a container wrote in the dialog before it goes.
   fn sized(&self) -> bool {
     match self.tab {
-      Tab::Volumes | Tab::Vm => true,
+      Tab::Images | Tab::Volumes | Tab::Vm => true,
       Tab::Containers => {
         matches!(self.window.as_ref().and_then(Window::what), Some(What::Remove(..)))
       }
-      Tab::Images => false,
     }
   }
 
@@ -924,7 +927,9 @@ impl App {
       }
       KeyCode::Esc if self.panel => self.panel = false,
       KeyCode::Esc => self.find[self.tab as usize].clear(),
-      KeyCode::Char('/') if self.sorts() => self.typing = true,
+      KeyCode::Char('/') if self.sorts() => {
+        (self.typing, self.before) = (true, self.find[self.tab as usize].clone())
+      }
       KeyCode::Char('a') => self.ask_all(),
       KeyCode::Char(' ') => return self.toggle(),
       KeyCode::Char('r') => self.restart(),
@@ -1024,7 +1029,7 @@ impl App {
     Action::None
   }
 
-  /// A key while `/` takes what to find: Enter keeps it, Esc clears it.
+  /// A key while `/` takes what to find: Enter keeps it, Esc goes back to what was before.
   fn type_key(&mut self, key: KeyEvent) -> Action {
     let find = &mut self.find[self.tab as usize];
     let held = key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -1033,7 +1038,7 @@ impl App {
       KeyCode::Char(c) if !held => find.push(c),
       KeyCode::Backspace => _ = find.pop(),
       KeyCode::Enter => self.typing = false,
-      KeyCode::Esc => (self.typing, *find) = (false, String::new()),
+      KeyCode::Esc => (self.typing, *find) = (false, std::mem::take(&mut self.before)),
       _ => {}
     }
 
@@ -1262,7 +1267,7 @@ impl App {
   /// used first; the last ones give way on a narrow terminal.
   fn hints(&self) -> Vec<(&'static str, &'static str)> {
     if self.typing {
-      return vec![("enter", "done"), ("esc", "clear")];
+      return vec![("enter", "keep"), ("esc", "cancel")];
     }
 
     let mut out = vec![("?", "")];
@@ -1382,12 +1387,8 @@ impl App {
 
     let hints = hints(&items);
     let low = width.saturating_sub(9 + hints.iter().map(Span::width).sum::<usize>());
-    // what `/` finds, while typed with a cursor, before a message
-    let find = &self.find[self.tab as usize];
     let here = match () {
-      _ if self.typing => vec![widgets::key("/"), text(find.clone()), text("▏")],
       _ if !self.msg.content.is_empty() => vec![self.msg.clone()],
-      _ if !find.is_empty() => vec![widgets::key("/"), text(find.clone())],
       _ => self.vm.spans(),
     };
 
@@ -1406,6 +1407,16 @@ impl App {
     // a tab starts after the corner and `─ `
     let place = |&(tab, x, w): &(Tab, u16, u16)| (tab, Rect::new(area.x + 3 + x, area.y, w, 1));
     self.hits.tabs = places.iter().map(place).collect();
+
+    // a list's first line its sums, or what `/` finds in their place: the rows stay put
+    let lined = self.sorts() && self.loaded && self.vm != Vm::Stopped && inner.height > 1;
+    let inner = match lined {
+      true => {
+        self.draw_line(f, Rect { height: 1, ..inner });
+        Rect { y: inner.y + 1, height: inner.height - 1, ..inner }
+      }
+      false => inner,
+    };
 
     // the info panel follows the selection under the list, when the list keeps 5 rows
     let panel = containers::panel_height(area.width);
@@ -1869,18 +1880,18 @@ pub mod tests {
     }
 
     // a page is the rows on screen but one, 5 of them here, and stops at either end
-    screen_of(&mut a, 80, 9);
+    screen_of(&mut a, 80, 10);
     press(&mut a, &[KeyCode::PageDown]);
     assert_eq!(at(&mut a), "healthy");
     press(&mut a, &[KeyCode::PageDown, KeyCode::PageDown]);
     assert_eq!(at(&mut a), "sick");
-    assert!(screen_of(&mut a, 80, 9)[7].contains("sick"));
+    assert!(screen_of(&mut a, 80, 10)[8].contains("sick"));
     press(&mut a, &[KeyCode::PageUp]);
     assert_eq!(at(&mut a), "healthy");
 
     // the list scrolls with the selection, the thumb over the right edge
-    let rows = screen_of(&mut a, 80, 9);
-    assert!(rows[2].contains("healthy") && !rows.concat().contains("shop-api-1"), "{rows:#?}");
+    let rows = screen_of(&mut a, 80, 10);
+    assert!(rows[3].contains("healthy") && !rows.concat().contains("shop-api-1"), "{rows:#?}");
     assert!(rows.concat().contains('┃'));
     assert!(!screen(&mut a, 80).concat().contains('┃'));
   }
@@ -1921,30 +1932,32 @@ pub mod tests {
     let typed =
       |a: &mut App, text: &str| text.chars().for_each(|c| _ = press(a, &[KeyCode::Char(c)]));
 
-    // what is typed finds as it goes, in any case; the bottom line has it and its keys
+    // what is typed finds as it goes, in any case: in the line of the sums, the cursor after
+    // it, how many of all it finds right; the rows stay where they were, the keys below
     press(&mut a, &[KeyCode::Char('/')]);
     typed(&mut a, "SHOP");
     assert_eq!(names(&a), ["shop-api-1", "shop-db-1", "shop-web-1"]);
-    let low = screen(&mut a, 100).remove(23);
-    assert!(
-      low.starts_with("── /SHOP▏ ──") && low.ends_with("── enter done | esc clear ──"),
-      "{low}"
-    );
+    let rows = screen(&mut a, 100);
+    assert_eq!(rows[1].trim_end(), format!(" / SHOP{}3 of 11", " ".repeat(83)));
+    assert!(rows[2].starts_with(" NAME ") && rows[3].starts_with(" shop-api-1"));
+    assert!(rows[23].ends_with("── enter keep | esc cancel ──"), "{}", rows[23]);
+    let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    term.draw(|f| a.draw(f)).unwrap();
+    assert_eq!(term.get_cursor_position().unwrap(), Position::new(7, 1));
 
     // the keys are letters meanwhile, the arrows still move
     assert_eq!(press(&mut a, &[KeyCode::Char('q'), KeyCode::Char('d')]), Action::None);
     assert!(a.window.is_none() && a.keys().is_empty());
-    assert_eq!(screen(&mut a, 80)[1..23].concat().trim(), "nothing found");
+    let rows = screen(&mut a, 80);
+    assert!(rows[1].ends_with("0 of 11   ") && rows[2..23].concat().trim() == "nothing found");
     press(&mut a, &[KeyCode::Backspace, KeyCode::Backspace, KeyCode::Down]);
     assert_eq!(at(&mut a), "shop-db-1");
 
-    // Enter keeps it, and the keys are the list's again
+    // Enter keeps it, Esc clears it, and the keys are the list's again
     press(&mut a, &[KeyCode::Enter]);
-    let low = screen(&mut a, 100).remove(23);
-    assert!(
-      low.starts_with("── /SHOP ──") && low.ends_with("| space stop | x shell | delete ──"),
-      "{low}"
-    );
+    let rows = screen(&mut a, 100);
+    assert!(rows[1].starts_with(" / SHOP ") && rows[1].ends_with("3 of 11 · esc clear   "));
+    assert!(rows[23].ends_with("| space stop | x shell | delete ──"), "{}", rows[23]);
     press(&mut a, &[KeyCode::Char('d'), KeyCode::Esc]);
     assert_eq!(names(&a).len(), 3);
 
@@ -1957,9 +1970,14 @@ pub mod tests {
     assert_eq!(names(&a).len(), 11);
     assert_eq!(press(&mut a, &[KeyCode::Char('q')]), Action::Quit);
 
-    // Esc while typed clears it; Ctrl+C still quits
+    // Esc while typed goes back to what was found before; Ctrl+C still quits
     press(&mut a, &[KeyCode::Char('/'), KeyCode::Char('x'), KeyCode::Esc]);
     assert!(!a.typing && names(&a).len() == 11);
+    press(&mut a, &[KeyCode::Char('/')]);
+    typed(&mut a, "redis");
+    press(&mut a, &[KeyCode::Enter, KeyCode::Char('/'), KeyCode::Backspace, KeyCode::Esc]);
+    assert_eq!(names(&a), ["shop-db-1"]);
+    press(&mut a, &[KeyCode::Esc]);
     press(&mut a, &[KeyCode::Char('/')]);
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert_eq!(a.handle_key(ctrl_c, Instant::now()), Action::Quit);
@@ -2066,7 +2084,7 @@ pub mod tests {
     press(&mut a, &[KeyCode::Down]);
     let cells = cells(&mut a, 120, 24);
     let bar = |y: usize| cells[y * 120..(y + 1) * 120].iter().all(|x| x.bg == Color::DarkGray);
-    assert!(bar(3) && !bar(2) && !bar(4));
+    assert!(bar(4) && !bar(3) && !bar(5));
     assert_eq!(cell_of(&mut a, "shop-api-1", "●").fg, Color::Green);
     assert_eq!(cell_of(&mut a, "shop-db-1", "●").fg, TEXT);
   }
@@ -2507,7 +2525,7 @@ pub mod tests {
     // and a minute after that key it lets go again; so after a click
     a.tick(after(360_062));
     f.wait_open(0);
-    let m = MouseEvent { kind: LEFT, column: 3, row: 3, modifiers: KeyModifiers::NONE };
+    let m = MouseEvent { kind: LEFT, column: 3, row: 4, modifiers: KeyModifiers::NONE };
     a.handle_mouse(m, after(360_100));
     read(&mut a, &f, after(360_100), 3);
     f.wait_open(1);
@@ -2640,15 +2658,16 @@ pub mod tests {
     settle(&mut a, t, |a| measured(&f) == 3 && !a.reads());
     assert!(!a.failed);
 
-    // so do Volumes and the details of a container, not Images
+    // so do Images, for their sums, and Volumes; not the details of a container
     press(&mut a, &[KeyCode::Char('2')]);
     change(&mut a, 6);
-    assert_eq!(measured(&f), 3);
-    press(&mut a, &[KeyCode::Char('3')]);
     settle(&mut a, t, |a| measured(&f) == 4 && !a.reads());
-    press(&mut a, &[KeyCode::Char('1'), KeyCode::Char('i')]);
+    press(&mut a, &[KeyCode::Char('3')]);
     change(&mut a, 7);
-    assert_eq!(measured(&f), 4);
+    settle(&mut a, t, |a| measured(&f) == 5 && !a.reads());
+    press(&mut a, &[KeyCode::Char('1'), KeyCode::Char('i')]);
+    change(&mut a, 8);
+    assert_eq!(measured(&f), 5);
 
     // a container's delete says what it wrote, once that is read
     a.df = None;
@@ -2663,7 +2682,7 @@ pub mod tests {
     a.containers.retain(|x| x.name() != "sick");
     screen(&mut a, 100);
     assert_ne!(at(&mut a), "sick");
-    settle(&mut a, t, |a| measured(&f) == 5 && !a.reads());
+    settle(&mut a, t, |a| measured(&f) == 6 && !a.reads());
     assert_eq!(said(&a), asks.replace('…', "4K"));
     row(&screen(&mut a, 100), "with the 4K it wrote.");
     assert_eq!(a.window.as_ref().and_then(|x| x.what().cloned()), asked);

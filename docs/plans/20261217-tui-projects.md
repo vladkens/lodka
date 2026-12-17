@@ -11,3 +11,4 @@ A project is what its containers' labels say: `com.docker.compose.project`, its 
 - [x] `a` on a container: a window to start or stop, restart or delete all of its project, in Compose's order; Delete asks again, with the project's network
 - [x] A delete, of a project or a container, can take its volumes: a second button, `With volumes`, names those no other container uses and their size
 - [x] Merge Cleanup into the VM tab: its state, then what takes its disk and what can go
+- [x] A line over each list: its sums, and what `/` finds in their place, so the rows never move

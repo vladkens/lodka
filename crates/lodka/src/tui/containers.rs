@@ -72,20 +72,28 @@ pub fn rows<'a>(all: &'a [Container], app: &App) -> Vec<Row<'a>> {
   out.into_iter().map(|c| Row(c, c.project().is_some())).collect()
 }
 
-/// A container's state as its row shows it: the mark alone in a color, green when it runs,
-/// yellow while it restarts, is paused or unhealthy, red after a failure, none when it stopped.
+/// A container's mark, its color and its state in a word: green when it runs, yellow while it
+/// restarts, is paused or unhealthy, red after a failure, none when it stopped.
+pub fn kind(c: &Container) -> (&'static str, Color, &str) {
+  match c.state.as_str() {
+    "running" if c.unhealthy() => ("●", Color::Yellow, "unhealthy"),
+    "running" => ("●", Color::Green, "up"),
+    "restarting" | "paused" => ("●", Color::Yellow, &c.state),
+    "exited" | "dead" if c.code != 0 => ("○", Color::Red, "exited"),
+    "exited" => ("○", DIM, "exited"),
+    x => ("○", DIM, x),
+  }
+}
+
+/// A container's state as its row shows it: the mark alone in a color, the word, how long.
 pub fn state(c: &Container, now: i64) -> Vec<Span<'static>> {
-  let age = c.since.map(|t| format!(" {}", fmt_age(t, now))).unwrap_or_default();
-  let (mark, color, said) = match c.state.as_str() {
-    "running" if c.unhealthy() => ("●", Color::Yellow, "unhealthy".to_string()),
-    "running" => ("●", Color::Green, format!("up{age}")),
-    "restarting" | "paused" => ("●", Color::Yellow, c.state.clone()),
-    "exited" | "dead" if c.code != 0 => ("○", Color::Red, format!("exited{age}")),
-    "exited" => ("○", DIM, format!("exited{age}")),
-    x => ("○", DIM, x.to_string()),
+  let (mark, color, word) = kind(c);
+  let age = match word {
+    "up" | "exited" => c.since.map(|t| format!(" {}", fmt_age(t, now))).unwrap_or_default(),
+    _ => String::new(),
   };
 
-  vec![Span::styled(mark, color), text(format!(" {said}"))]
+  vec![Span::styled(mark, color), text(format!(" {word}{age}"))]
 }
 
 /// A container's image as its row shows it: a name, or the start of an id.
@@ -360,7 +368,7 @@ mod tests {
 
   /// The header's names, one space apart.
   fn head(a: &mut App, w: u16) -> String {
-    screen(a, w)[1].split_whitespace().collect::<Vec<_>>().join(" ")
+    screen(a, w)[2].split_whitespace().collect::<Vec<_>>().join(" ")
   }
 
   #[test]
@@ -381,8 +389,10 @@ mod tests {
     ];
     assert_eq!(names(&a), want);
 
-    // a container a row, its project in a column, a dash for none
+    // a container a row, its project in a column, a dash for none; over them how many in
+    // each state
     let rows = screen(&mut a, 100);
+    assert!(rows[1].starts_with(" 11 containers   ● 5 up   ● 1 unhealthy   ● 1 restarting"));
     let want = [
       " NAME        STATE            CPU%     MEM  PROJECT ↑  IMAGE         PORTS",
       " shop-api-1  ● up now            –       –  shop       alpine        –",
@@ -391,7 +401,7 @@ mod tests {
       " failed      ○ exited now        –       –  –          alpine        –",
     ];
     for (i, x) in want.iter().enumerate() {
-      assert_eq!(rows[1 + i].trim_end(), *x);
+      assert_eq!(rows[2 + i].trim_end(), *x);
     }
 
     for x in ["● paused", "● restarting", "○ created", "● unhealthy"] {
@@ -453,7 +463,7 @@ mod tests {
 
     // a click on a header sorts by it, on the sorted one again turns the order; STATE, IMAGE
     // and PORTS have none
-    let top = screen(&mut a, 100).remove(1);
+    let top = screen(&mut a, 100).remove(2);
     let x = |text: &str| top[..top.find(text).unwrap()].chars().count() as u16;
     for (x, want) in [
       (x("MEM"), (Sort::Mem, false)),
@@ -465,7 +475,7 @@ mod tests {
       (x("IMAGE"), (Sort::Project, false)),
       (x("PORTS"), (Sort::Project, false)),
     ] {
-      click(&mut a, LEFT, Position::new(x, 1));
+      click(&mut a, LEFT, Position::new(x, 2));
       assert_eq!(a.orders[Tab::Containers as usize], want, "{x}");
       screen(&mut a, 100);
     }
@@ -493,14 +503,14 @@ mod tests {
     }
 
     // the name always shows
-    assert_eq!(screen(&mut a, 38)[4].trim_end(), " shop-web-1  ● up now");
-    assert_eq!(screen(&mut a, 16)[4].trim_end(), " shop-web-1  ●");
+    assert_eq!(screen(&mut a, 38)[5].trim_end(), " shop-web-1  ● up now");
+    assert_eq!(screen(&mut a, 16)[5].trim_end(), " shop-web-1  ●");
 
     // with no project there is no column for one
     a.containers.retain(|x| x.project().is_none());
     assert_eq!(head(&mut a, 100), "NAME STATE CPU% MEM IMAGE PORTS");
     assert_eq!(
-      screen(&mut a, 100)[2].trim_end(),
+      screen(&mut a, 100)[3].trim_end(),
       " failed   ○ exited now        –       –  alpine  –"
     );
   }
@@ -510,24 +520,25 @@ mod tests {
     let mut a = app();
     press(&mut a, &[KeyCode::Char('G')]);
 
-    // only the mark has a color, and a dash for no value is dim
+    // only the mark has a color, and a dash for no value is dim; a row is found past the sums
+    // over the list, which say `failed` and `unhealthy` too
     for (mark, text, want) in [
       ("shop-web-1", "●", Color::Green),
       ("shop-web-1", "up now", TEXT),
-      ("failed", "○", Color::Red),
-      ("failed", "exited now", TEXT),
+      ("failed    ", "○", Color::Red),
+      ("failed    ", "exited now", TEXT),
       ("old", "○", DIM),
       ("old", "exited now", TEXT),
       ("made", "○", DIM),
       ("frozen", "●", Color::Yellow),
       ("frozen", "paused", TEXT),
       ("● restarting", "●", Color::Yellow),
-      ("healthy", "●", Color::Green),
+      (" healthy", "●", Color::Green),
       ("shop-web-1", "shop", TEXT),
       ("shop-web-1", "nginx:alpine", TEXT),
       ("shop-web-1", "8080→80", TEXT),
       ("shop-web-1", "–", DIM),
-      ("failed", "–", DIM),
+      ("failed    ", "–", DIM),
       ("STATE", "STATE", DIM),
       ("STATE", "NAME", DIM),
       ("STATE", "PROJECT ↑", TEXT),
@@ -787,7 +798,7 @@ mod tests {
     assert!(cell_of(&mut a, "Command", "Command").modifier.contains(Modifier::DIM));
 
     // the list keeps the rows above it, the selection in them
-    assert!(rows[16].trim().is_empty() && rows[4].contains("shop-web-1"));
+    assert!(rows[16].trim().is_empty() && rows[5].contains("shop-web-1"));
     press(&mut a, &[KeyCode::Char('G')]);
     let rows = screen_of(&mut a, 100, 16);
     assert!(rows[8].contains("sick") && rows[9].starts_with("── sick ──"), "{rows:#?}");
@@ -805,8 +816,8 @@ mod tests {
       rows[14].starts_with("── failed ──") && rows[17].trim_end() == " Image     alpine",
       "{rows:#?}"
     );
-    assert!(!screen_of(&mut a, 100, 13).concat().contains("Command"));
-    assert!(screen_of(&mut a, 100, 14).concat().contains("Command"));
+    assert!(!screen_of(&mut a, 100, 14).concat().contains("Command"));
+    assert!(screen_of(&mut a, 100, 15).concat().contains("Command"));
 
     // Esc closes it, `i` too; other tabs have none
     press(&mut a, &[KeyCode::Esc]);

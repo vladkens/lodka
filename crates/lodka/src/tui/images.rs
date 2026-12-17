@@ -197,7 +197,7 @@ mod tests {
       "   7mo      3M  busybox:musl          –",
     ];
     for (i, x) in want.iter().enumerate() {
-      assert_eq!(rows[1 + i].trim_end(), *x);
+      assert_eq!(rows[2 + i].trim_end(), *x);
     }
 
     // an image no tag names is dim, as a dash for no container
@@ -221,7 +221,7 @@ mod tests {
       row(&screen(&mut a, 60), "alpine:latest").trim_end().ends_with("  made, frozen, loop +6")
     );
     let head =
-      |a: &mut App, w: u16| screen(a, w)[1].split_whitespace().collect::<Vec<_>>().join(" ");
+      |a: &mut App, w: u16| screen(a, w)[2].split_whitespace().collect::<Vec<_>>().join(" ");
     for (w, want) in [
       (48, "AGE SIZE ↓ NAME USED BY"),
       (47, "SIZE ↓ NAME USED BY"),
@@ -231,7 +231,7 @@ mod tests {
       assert_eq!(head(&mut a, w), want, "{w}");
     }
 
-    assert_eq!(screen(&mut a, 40)[2].trim_end(), "   173M  redis:alpine");
+    assert_eq!(screen(&mut a, 40)[3].trim_end(), "   173M  redis:alpine");
   }
 
   #[test]
@@ -252,7 +252,7 @@ mod tests {
       (a.orders[Tab::Images as usize].0, &names(&a)[..6], names(&a)[6].len()),
       (Sort::Name, &by_name.map(String::from)[..], 71)
     );
-    let head = |a: &mut App| screen(a, 100)[1].split_whitespace().collect::<Vec<_>>().join(" ");
+    let head = |a: &mut App| screen(a, 100)[2].split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(head(&mut a), "AGE SIZE NAME ↑ USED BY");
 
     // by who uses it: what a container uses first, by the container; past the last column the
@@ -277,7 +277,7 @@ mod tests {
 
     // a click on a header sorts by it
     let left = MouseEventKind::Down(MouseButton::Left);
-    let top = screen(&mut a, 100).remove(1);
+    let top = screen(&mut a, 100).remove(2);
     let x = |text: &str| top[..top.find(text).unwrap()].chars().count() as u16;
     for (x, want) in [
       (x("NAME"), (Sort::Name, false)),
@@ -289,7 +289,7 @@ mod tests {
       (x("NAME"), (Sort::Name, false)),
       (97, (Sort::Used, false)),
     ] {
-      click(&mut a, left, Position::new(x, 1));
+      click(&mut a, left, Position::new(x, 2));
       assert_eq!(a.orders[Tab::Images as usize], want, "{x}");
       screen(&mut a, 100);
     }

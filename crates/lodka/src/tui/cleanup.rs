@@ -27,7 +27,7 @@ pub struct Clean {
   name: &'static str,
   /// Bytes the kind takes, and those a clean frees, as far as Docker tells before it.
   size: u64,
-  frees: u64,
+  pub frees: u64,
   /// What goes, by name; none: nothing to clean.
   goes: Vec<String>,
   /// What those are, after their number: `stopped`, `no container uses`.

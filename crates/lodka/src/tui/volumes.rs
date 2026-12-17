@@ -251,10 +251,10 @@ mod tests {
     let mut a = app();
     press(&mut a, &[KeyCode::Char('3')]);
     let rows = screen(&mut a, 100);
-    assert_eq!(rows[1].trim_end(), "   AGE  SIZE ↓  NAME          USED BY    MOUNTED AT");
-    assert_eq!(rows[2].trim_end(), "   now     89B  shop_dbdata   shop-db-1  /data");
-    assert_eq!(rows[3].trim_end(), "   now      0B  backups       –          –");
-    assert_eq!(rows[4].trim_end(), "   now      0B  fbffef0b363d  old        /cache");
+    assert_eq!(rows[2].trim_end(), "   AGE  SIZE ↓  NAME          USED BY    MOUNTED AT");
+    assert_eq!(rows[3].trim_end(), "   now     89B  shop_dbdata   shop-db-1  /data");
+    assert_eq!(rows[4].trim_end(), "   now      0B  backups       –          –");
+    assert_eq!(rows[5].trim_end(), "   now      0B  fbffef0b363d  old        /cache");
 
     // an anonymous one is short and dim
     press(&mut a, &[KeyCode::Char('g')]);
@@ -275,9 +275,9 @@ mod tests {
     a.df = None;
     press(&mut a, &[KeyCode::Char('s')]);
     let rows = screen(&mut a, 100);
-    assert_eq!(rows[2].trim_end(), "   now       –  backups       –          –");
-    assert_eq!(rows[3].trim_end(), "   now       –  shop_dbdata   shop-db-1  /data");
-    assert_eq!(rows[4].trim_end(), "   now       –  fbffef0b363d  old        /cache");
+    assert_eq!(rows[3].trim_end(), "   now       –  backups       –          –");
+    assert_eq!(rows[4].trim_end(), "   now       –  shop_dbdata   shop-db-1  /data");
+    assert_eq!(rows[5].trim_end(), "   now       –  fbffef0b363d  old        /cache");
 
     // by who uses it: those in use first
     press(&mut a, &[KeyCode::Char('s')]);
@@ -289,7 +289,7 @@ mod tests {
 
     // narrow, where it is mounted gives way first, then the age, then who uses it
     let head =
-      |a: &mut App, w: u16| screen(a, w)[1].split_whitespace().collect::<Vec<_>>().join(" ");
+      |a: &mut App, w: u16| screen(a, w)[2].split_whitespace().collect::<Vec<_>>().join(" ");
     for (w, want) in [
       (54, "AGE SIZE NAME USED BY ↑ MOUNTED AT"),
       (53, "AGE SIZE NAME USED BY ↑"),
