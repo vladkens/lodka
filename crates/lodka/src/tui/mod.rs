@@ -655,10 +655,28 @@ impl App {
     matches!(self.window.as_ref().and_then(Window::what), Some(What::Clean(..)))
   }
 
+  /// A window asked before the disk usage was read says the size now, of what it names.
+  fn fill_size(&mut self) {
+    let size = match self.window.as_ref().and_then(Window::what) {
+      Some(What::Remove(waves, _)) => containers::written(self.df.as_ref(), &waves.concat()),
+      Some(What::RemoveVolume(name)) => {
+        let row = self.volume_rows().into_iter().find(|x| x.name == *name);
+        row.and_then(|x| x.size).map(fmt_size).unwrap_or_default()
+      }
+      _ => return,
+    };
+
+    if let Some(x) = &mut self.window {
+      x.size = size;
+    }
+  }
+
   /// A clean's open window names what goes as the lists are now, or says that nothing is left.
   fn renew(&mut self) {
     if self.cleaning() && self.settled() {
-      self.window = self.ask_clean();
+      let button = self.window.as_ref().map_or(0, |x| x.button);
+      let keep = |x: Window| Window { button: button.min(usize::from(x.job.is_some())), ..x };
+      self.window = self.ask_clean().map(keep);
     }
   }
 
@@ -718,14 +736,8 @@ impl App {
         }
       }
       Msg::Df(Ok(x)) => {
-        // a window asked before the size was read says it now, of the containers it names
-        if let Some(Window { size, job: Some((_, job)), .. }) = &mut self.window
-          && let What::Remove(waves, _) = &job.what
-        {
-          *size = containers::written(Some(&x), &waves.concat());
-        }
-
         (self.df, self.measuring) = (Some(x), false);
+        self.fill_size();
         self.renew();
       }
       Msg::Df(Err(e)) => {
@@ -824,7 +836,8 @@ impl App {
 
     // q quits the main screen; over it, in a window, the help or the logs, it is Esc
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let over = self.window.is_some() || self.logs.is_some() || self.help;
+    let panel = self.panel && self.tab == Tab::Containers;
+    let over = self.window.is_some() || self.logs.is_some() || self.help || panel;
     let code = match code {
       KeyCode::Char('q') if over => KeyCode::Esc,
       KeyCode::Char('q') => return Action::Quit,
@@ -841,7 +854,10 @@ impl App {
     if let Some(w) = &mut self.window {
       let last = usize::from(w.job.is_some());
       match code {
-        KeyCode::Enter if self.entered.is_some_and(|t| now.duration_since(t) < HELD) => {}
+        // each repeat of a held Enter holds the window again
+        KeyCode::Enter if self.entered.is_some_and(|t| now.duration_since(t) < HELD) => {
+          self.entered = Some(now)
+        }
         KeyCode::Enter if w.button == 0 => return self.answer(),
         KeyCode::Enter | KeyCode::Esc => self.window = None,
         KeyCode::Left => w.button = w.button.saturating_sub(1),
@@ -2083,6 +2099,13 @@ pub mod tests {
       assert_eq!(a.handle_key(ctrl_c, Instant::now()), Action::Quit, "{open:?}");
       assert_eq!(a.handle_key(ctrl_c_ru, Instant::now()), Action::Quit, "{open:?}");
     }
+
+    // the info panel closes too; on a tab without it q quits
+    let mut a = app();
+    assert_eq!(press(&mut a, &[KeyCode::Char('i'), KeyCode::Char('q')]), Action::None);
+    assert!(!a.panel);
+    press(&mut a, &[KeyCode::Char('i'), KeyCode::Char('2')]);
+    assert_eq!(press(&mut a, &[KeyCode::Char('q')]), Action::Quit);
   }
 
   #[test]

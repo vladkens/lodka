@@ -22,7 +22,7 @@ pub struct Row0 {
   /// Made without a name: a long id, shown short.
   anonymous: bool,
   /// None until dockerd has measured it.
-  size: Option<u64>,
+  pub size: Option<u64>,
   created: Option<i64>,
   /// The containers that mount it, by name.
   pub used: Vec<String>,
@@ -174,11 +174,13 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+  use std::time::Instant;
+
   use ratatui::crossterm::event::KeyCode;
 
-  use super::super::Action;
   use super::super::tests::{app, color_of, press, row, said, screen};
   use super::super::theme::{DIM, TEXT};
+  use super::super::{Action, Msg};
   use super::*;
 
   #[test]
@@ -282,7 +284,8 @@ mod tests {
     assert_eq!(said(&a), "Delete volume? backups will be deleted with its data, freeing 0B.");
     press(&mut a, &[KeyCode::Esc, KeyCode::Char('d')]);
     assert_eq!(said(&a), "Delete volume? backups will be deleted with its data, freeing ….");
-    a.df = df;
+    a.take(Msg::Df(Ok(df.unwrap())), Instant::now());
+    assert_eq!(said(&a), "Delete volume? backups will be deleted with its data, freeing 0B.");
 
     assert_eq!(press(&mut a, &[KeyCode::Esc]), Action::None);
     let Action::Job(job) = press(&mut a, &[KeyCode::Char('d'), KeyCode::Enter]) else { panic!() };

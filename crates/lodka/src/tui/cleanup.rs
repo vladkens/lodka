@@ -242,6 +242,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+  use std::time::Duration;
+
   use ratatui::crossterm::event::KeyCode;
 
   use super::super::Action;
@@ -318,8 +320,13 @@ mod tests {
     a.entered = None;
     assert_eq!((stopped(&a), press(&mut a, &[KeyCode::Enter])), (n + 1, Action::None));
     assert!(a.window.is_some() && a.msg == faint(MEASURING));
+
+    // the window named anew keeps the button chosen
     a.unmeasured = false;
+    press(&mut a, &[KeyCode::Right]);
     a.take(Msg::Df(Ok(lists().3)), now);
+    assert_eq!(a.window.as_ref().map(|x| x.button), Some(1));
+    press(&mut a, &[KeyCode::Left]);
     assert_eq!(
       said(&a),
       "Clean containers? 4 containers will be deleted, freeing 20K: made, old, failed and 1 more."
@@ -391,6 +398,13 @@ mod tests {
     row(&screen(&mut a, 100), "╭─ Clean containers? ─");
     assert_eq!(press(&mut a, &[KeyCode::Enter]), Action::None);
     assert!(a.window.is_some());
+
+    // held longer, each repeat holds the window again
+    for _ in 0..3 {
+      a.entered = a.entered.map(|t| t - Duration::from_millis(400));
+      assert_eq!(press(&mut a, &[KeyCode::Enter]), Action::None);
+    }
+
     a.entered = None;
     let (what, name, on) = job(&mut a, &[KeyCode::Enter]);
     assert_eq!(
