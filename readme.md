@@ -36,7 +36,7 @@ docker run --rm hello-world   # then the docker commands you know
 - 🪶 A small guest: a kernel with only what Docker needs and a read-only erofs root
 - 🦀 One Rust binary with its own VMM on Hypervisor.framework, no QEMU
 - 🔑 `lodka ssh` into the VM as root, with a key lodka makes
-- 🖥️ A terminal UI on `lodka` alone: containers and their logs, images, volumes, cleanup
+- 🖥️ A terminal UI on `lodka` alone: compose projects, containers and their logs, the disk
 
 Requires a Mac with Apple silicon on macOS 26 or later.
 
@@ -87,9 +87,18 @@ The VM's disk, `~/.local/share/lodka/data.img`, stays out of Time Machine, as Do
 
 ## 🖥️ The terminal UI
 
-Run `lodka` with no command to open a terminal UI for your containers, compose projects, images, volumes and the VM: start, stop or delete them, read the logs, open a shell, see what takes the disk. Press `?` in it to see the keys.
+`lodka` with no command opens your containers in the terminal you already work in: what the
+windows of Docker Desktop and OrbStack do, with no app to keep open.
 
-The UI doesn't keep the VM awake: with no container running, the VM sleeps a minute after your last key, and the next key wakes it.
+- **A compose project as one thing**: start, stop or delete it whole, in the order compose would
+- Deleting a project or a container can take its volumes too, and says how much that frees
+- **Logs you can work with**: follow them live, scroll back, select lines with the mouse, copy
+- **What fills the disk**: old containers, unused images, the build cache, and what a clean frees
+- Any container, image or volume found as you type, with the CPU and memory each one takes
+- A shell in a container or a volume, its port in the browser, its folder in Finder
+- **Left open, it doesn't keep the VM awake**: with nothing running, the VM still sleeps
+
+Press `?` on any screen to see its keys.
 
 ## 🔑 The SSH agent in containers
 
