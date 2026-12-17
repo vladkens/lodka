@@ -53,8 +53,12 @@ impl Choices {
   pub fn save(&self, file: &Path) -> io::Result<()> {
     dirs::mkdir(file.parent().unwrap_or(Path::new("/")))?;
     let tmp = file.with_extension(format!("new{}", std::process::id()));
-    fs::write(&tmp, self.text())?;
-    fs::rename(tmp, file)
+    let done = fs::write(&tmp, self.text()).and_then(|()| fs::rename(&tmp, file));
+    if done.is_err() {
+      let _ = fs::remove_file(&tmp);
+    }
+
+    done
   }
 
   /// The choices a file's text has, the defaults for the rest: a line of another key, or with a
@@ -244,6 +248,7 @@ mod tests {
     fs::create_dir(&file).unwrap();
     assert_eq!(Choices::load(&file), Choices::default());
     assert!(x.save(&file).is_err());
+    assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
 
     // a folder that can't be made
     assert!(x.save(Path::new("/dev/null/lodka/ui")).is_err());
