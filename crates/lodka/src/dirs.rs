@@ -25,7 +25,8 @@ pub fn data_dir() -> PathBuf {
   xdg("XDG_DATA_HOME", ".local/share")
 }
 
-/// What the running VM writes: logs, its lock, its address, the Docker socket.
+/// What the running VM writes: logs, its lock, its address, the Docker socket; and what the
+/// terminal UI keeps of the person's choices.
 pub fn state_dir() -> PathBuf {
   xdg("XDG_STATE_HOME", ".local/state")
 }
@@ -173,6 +174,11 @@ pub fn ip_file() -> PathBuf {
 
 pub fn docker_sock() -> PathBuf {
   state_dir().join("docker.sock")
+}
+
+/// What the person chose in the terminal UI that its next run keeps (tui/choices.rs).
+pub fn ui_file() -> PathBuf {
+  state_dir().join("ui")
 }
 
 /// The Mac's SSH agent that containers get: the `SSH_AUTH_SOCK` of the last `lodka start`, as its
@@ -399,7 +405,7 @@ pub fn with_sizes(text: &str, sizes: [Option<u32>; 3]) -> String {
 }
 
 /// A `key = value` line's key and value; None for a comment or a blank line.
-fn entry(line: &str) -> Option<(&str, &str)> {
+pub fn entry(line: &str) -> Option<(&str, &str)> {
   let line = line.trim();
   if line.starts_with('#') {
     return None;

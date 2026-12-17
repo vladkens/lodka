@@ -76,7 +76,7 @@ impl App {
 
     let mut out: Vec<VolumeRow> = self.volumes.iter().map(row).collect();
     let name = |x: &VolumeRow| (x.anonymous, x.name.to_lowercase());
-    let (by, rev) = self.orders[Tab::Volumes as usize];
+    let (by, rev) = self.chosen.orders[Tab::Volumes as usize];
     match by {
       Sort::Size => out.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| name(a).cmp(&name(b)))),
       Sort::Name => out.sort_by_cached_key(name),
@@ -185,7 +185,7 @@ impl App {
     let room = usize::from(inner.width.saturating_sub(widths.iter().map(|w| w + GAP).sum()));
     let by = if at { usize::from(w_used) } else { room };
 
-    let (sort, rev) = self.orders[Tab::Volumes as usize];
+    let (sort, rev) = self.chosen.orders[Tab::Volumes as usize];
     let header = only([
       Cell::from(Line::from(sort.head(rev, Some(Sort::Age), "AGE")).right_aligned()),
       Cell::from(Line::from(sort.head(rev, Some(Sort::Size), "SIZE")).right_aligned()),
@@ -292,7 +292,7 @@ mod tests {
     press(&mut a, &[KeyCode::Char('s')]);
     let names: Vec<String> = a.volume_rows().iter().map(|x| x.label().to_string()).collect();
     assert_eq!(
-      (a.orders[Tab::Volumes as usize].0, names),
+      (a.chosen.orders[Tab::Volumes as usize].0, names),
       (Sort::Used, ["fbffef0b363d", "shop_dbdata", "backups"].map(String::from).to_vec())
     );
 

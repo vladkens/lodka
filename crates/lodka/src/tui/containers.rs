@@ -56,7 +56,7 @@ pub fn rows<'a>(all: &'a [Container], app: &App) -> Vec<Row<'a>> {
     return order.iter().filter_map(at).collect();
   }
 
-  let (by, rev) = app.orders[Tab::Containers as usize];
+  let (by, rev) = app.chosen.orders[Tab::Containers as usize];
   let stat = |c: &Container| app.stats.get(&c.id).filter(|_| c.up());
   let load = |c: &Container| stat(c).and_then(|x| x.1).unwrap_or(-1.0);
   let mem = |c: &Container| stat(c).map_or(0, |x| x.0.mem);
@@ -213,7 +213,7 @@ impl App {
     let room = usize::from(inner.width.saturating_sub(widths.iter().map(|w| w + GAP).sum()));
 
     // the page's rows go in the order they start: no column is sorted
-    let (sort, rev) = self.orders[Tab::Containers as usize];
+    let (sort, rev) = self.chosen.orders[Tab::Containers as usize];
     let head = |of: Option<Sort>, name: &str| sort.head(rev, of.filter(|_| !page), name);
     let header = only([
       Cell::from(head(Some(Sort::Name), if page { "CONTAINERS" } else { "NAME" })),
@@ -500,13 +500,13 @@ mod tests {
       (x("PORTS"), (Sort::Project, false)),
     ] {
       click(&mut a, LEFT, Position::new(x, 2));
-      assert_eq!(a.orders[Tab::Containers as usize], want, "{x}");
+      assert_eq!(a.chosen.orders[Tab::Containers as usize], want, "{x}");
       screen(&mut a, 100);
     }
 
     // each tab has its own order
     press(&mut a, &[KeyCode::Char('2'), KeyCode::Char('s'), KeyCode::Char('1')]);
-    assert_eq!(a.orders[Tab::Containers as usize], (Sort::Project, false));
+    assert_eq!(a.chosen.orders[Tab::Containers as usize], (Sort::Project, false));
   }
 
   #[test]

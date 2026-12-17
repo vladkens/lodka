@@ -65,7 +65,7 @@ impl App {
 
     out.retain(|x| self.finds(Tab::Images, &[&x.key, &x.id]));
     let name = |x: &Tag| (!x.tagged, x.key.to_lowercase());
-    let (by, rev) = self.orders[Tab::Images as usize];
+    let (by, rev) = self.chosen.orders[Tab::Images as usize];
     match by {
       Sort::Size => out.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| name(a).cmp(&name(b)))),
       Sort::Name => out.sort_by_cached_key(name),
@@ -128,7 +128,7 @@ impl App {
     widths.pop();
     let room = usize::from(inner.width.saturating_sub(widths.iter().map(|w| w + GAP).sum()));
 
-    let (sort, rev) = self.orders[Tab::Images as usize];
+    let (sort, rev) = self.chosen.orders[Tab::Images as usize];
     let header = only([
       Cell::from(Line::from(sort.head(rev, Some(Sort::Age), "AGE")).right_aligned()),
       Cell::from(Line::from(sort.head(rev, Some(Sort::Size), "SIZE")).right_aligned()),
@@ -258,7 +258,7 @@ mod tests {
       "redis:alpine",
     ];
     assert_eq!(
-      (a.orders[Tab::Images as usize].0, &names(&a)[..6], names(&a)[6].len()),
+      (a.chosen.orders[Tab::Images as usize].0, &names(&a)[..6], names(&a)[6].len()),
       (Sort::Name, &by_name.map(String::from)[..], 71)
     );
     let head = |a: &mut App| screen(a, 100)[2].split_whitespace().collect::<Vec<_>>().join(" ");
@@ -268,7 +268,7 @@ mod tests {
     // first, the age
     press(&mut a, &[KeyCode::Char('ы')]);
     assert_eq!(
-      (a.orders[Tab::Images as usize].0, &names(&a)[..4]),
+      (a.chosen.orders[Tab::Images as usize].0, &names(&a)[..4]),
       (
         Sort::Used,
         &["alpine:latest", "redis:alpine", "nginx:alpine", "busybox:musl"].map(String::from)[..]
@@ -277,12 +277,12 @@ mod tests {
     assert_eq!(head(&mut a), "AGE SIZE NAME USED BY ↑");
     press(&mut a, &[KeyCode::Char('s')]);
     assert_eq!(
-      (a.orders[Tab::Images as usize].0, names(&a)[0].as_str(), names(&a)[5].as_str()),
+      (a.chosen.orders[Tab::Images as usize].0, names(&a)[0].as_str(), names(&a)[5].as_str()),
       (Sort::Age, "demo/built:1", "busybox:musl")
     );
     assert_eq!(head(&mut a), "AGE ↑ SIZE NAME USED BY");
     press(&mut a, &[KeyCode::Char('s')]);
-    assert_eq!((a.orders[Tab::Images as usize].0, names(&a)), (Sort::Size, by_size.clone()));
+    assert_eq!((a.chosen.orders[Tab::Images as usize].0, names(&a)), (Sort::Size, by_size.clone()));
 
     // a click on a header sorts by it
     let left = MouseEventKind::Down(MouseButton::Left);
@@ -299,7 +299,7 @@ mod tests {
       (97, (Sort::Used, false)),
     ] {
       click(&mut a, left, Position::new(x, 2));
-      assert_eq!(a.orders[Tab::Images as usize], want, "{x}");
+      assert_eq!(a.chosen.orders[Tab::Images as usize], want, "{x}");
       screen(&mut a, 100);
     }
 
@@ -315,8 +315,8 @@ mod tests {
     press(&mut a, &[KeyCode::Char('4')]);
     assert_eq!(head(&mut a), "AGE SIZE ↓ NAME USED BY MOUNTED AT");
     press(&mut a, &[KeyCode::Char('5'), KeyCode::Char('s'), KeyCode::Char('S')]);
-    assert_eq!(a.orders[Tab::Images as usize], (Sort::Name, true));
-    assert_eq!(a.orders[Tab::Vm as usize], (Sort::Size, false));
+    assert_eq!(a.chosen.orders[Tab::Images as usize], (Sort::Name, true));
+    assert_eq!(a.chosen.orders[Tab::Vm as usize], (Sort::Size, false));
   }
 
   #[test]

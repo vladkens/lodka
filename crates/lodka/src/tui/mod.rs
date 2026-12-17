@@ -5,6 +5,7 @@
 //! draws and reads keys. A connection to Docker keeps the VM awake, so the UI holds one only
 //! while something runs or the person is at it (`App::step`).
 
+mod choices;
 mod cleanup;
 mod containers;
 mod docker;
@@ -29,6 +30,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use choices::Choices;
 use docker::{Container, Df, Docker, Image, ImageInspect, Inspect, Prune, Sample, Top, Volume};
 use layers::ImagePage;
 use logs::Logs;
@@ -134,6 +136,17 @@ enum Tab {
   Vm,
 }
 
+impl Tab {
+  /// The columns its table sorts by, left to right.
+  fn columns(self) -> &'static [Sort] {
+    match self {
+      Tab::Containers => &[Sort::Name, Sort::Cpu, Sort::Mem, Sort::Project],
+      Tab::Projects => &[Sort::Name, Sort::Cpu, Sort::Mem],
+      _ => &[Sort::Age, Sort::Size, Sort::Name, Sort::Used],
+    }
+  }
+}
+
 /// The column a table is sorted by.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Sort {
@@ -151,12 +164,7 @@ enum Sort {
 impl Sort {
   /// The next sortable column of `tab`'s table, left to right, from the last to the first.
   fn next(self, tab: Tab) -> Self {
-    let cols: &[Sort] = match tab {
-      Tab::Containers => &[Sort::Name, Sort::Cpu, Sort::Mem, Sort::Project],
-      Tab::Projects => &[Sort::Name, Sort::Cpu, Sort::Mem],
-      _ => &[Sort::Age, Sort::Size, Sort::Name, Sort::Used],
-    };
-
+    let cols = tab.columns();
     let at = cols.iter().position(|&x| x == self).map_or(0, |i| i + 1);
     cols[at % cols.len()]
   }
@@ -403,8 +411,10 @@ pub struct App {
   /// Lines of a project's page under the top line, in the last frame: its volumes and networks
   /// are rows when they fit.
   room: u16,
-  /// Each tab's sorted column, and whether its order is turned from the column's own.
-  orders: [(Sort, bool); 5],
+  /// What the person chose that the next run keeps: the logs' wrap and times, each tab's order.
+  chosen: Choices,
+  /// The file the choices are kept in, with what it has; none in tests.
+  kept: Option<(PathBuf, Choices)>,
   /// The rows a job works on, with what they say meanwhile.
   busy: HashMap<String, &'static str>,
   jobs: usize,
@@ -476,13 +486,8 @@ impl App {
       lists: Default::default(),
       page: 10,
       room: u16::MAX,
-      orders: [
-        (Sort::Name, false),
-        (Sort::Name, false),
-        (Sort::Size, false),
-        (Sort::Size, false),
-        (Sort::Size, false),
-      ],
+      chosen: Choices::default(),
+      kept: None,
       busy: HashMap::new(),
       jobs: 0,
       reading: false,
@@ -507,6 +512,22 @@ impl App {
       find: Default::default(),
       typing: false,
       before: String::new(),
+    }
+  }
+
+  /// Starts with the choices kept in `file`, and keeps there those the person makes next.
+  fn keep_in(&mut self, file: PathBuf) {
+    self.chosen = Choices::load(&file);
+    self.kept = Some((file, self.chosen.clone()));
+  }
+
+  /// Writes the person's choices to their file once they changed. One that can't be written
+  /// stays for this run, and is not tried again until the next change.
+  fn keep(&mut self) {
+    let Some((file, saved)) = &mut self.kept else { return };
+    if *saved != self.chosen {
+      *saved = self.chosen.clone();
+      let _ = saved.save(file);
     }
   }
 
@@ -982,10 +1003,10 @@ impl App {
       KeyCode::Char('r') => self.restart(),
       KeyCode::Char('d') => self.ask(),
       KeyCode::Char('s') if self.sorts() => {
-        let (tab, order) = (self.tab, &mut self.orders[self.tab as usize]);
+        let (tab, order) = (self.tab, &mut self.chosen.orders[self.tab as usize]);
         *order = (order.0.next(tab), false);
       }
-      KeyCode::Char('S') if self.sorts() => self.orders[self.tab as usize].1 ^= true,
+      KeyCode::Char('S') if self.sorts() => self.chosen.orders[self.tab as usize].1 ^= true,
       KeyCode::Char('i') if self.tab == Tab::Containers => self.panel = !self.panel,
       KeyCode::Char('e') => return self.finder(),
       KeyCode::Char('o') => return self.browser(),
@@ -1076,7 +1097,7 @@ impl App {
       }
       // the sorted column again turns its order
       (0, None, Some(sort)) => {
-        let order = &mut self.orders[self.tab as usize];
+        let order = &mut self.chosen.orders[self.tab as usize];
         *order = (sort, sort == order.0 && !order.1);
       }
       _ if self.list().point(&keys, rows, at, wheel) => {
@@ -1132,7 +1153,8 @@ impl App {
     let Some(c) = self.containers.iter().find(|x| x.id == self.sel()) else { return };
     let name = c.name().to_string();
     match Logs::open(&self.docker, &c.id, &name) {
-      Ok(x) => {
+      Ok(mut x) => {
+        (x.wraps, x.times) = (self.chosen.wraps, self.chosen.times);
         (self.logs, self.inside) = (Some(x), Page::default());
         self.inspect_page();
       }
@@ -1645,6 +1667,7 @@ pub fn run() -> io::Result<()> {
   let now = Instant::now();
   let vm = Vm::read();
   let mut app = App::new(Docker::new(dirs::docker_sock()), vm, vm::Info::read(vm), now);
+  app.keep_in(dirs::ui_file());
   ratatui::run(|term| {
     let _input = Input::capture()?;
     let mut read = now;
@@ -1672,6 +1695,8 @@ pub fn run() -> io::Result<()> {
         _ => continue,
       };
 
+      // a choice is kept as it is made: any way out of the UI keeps it, a closed terminal too
+      app.keep();
       match action {
         Action::None => {}
         Action::Quit => return Ok(()),
@@ -1837,8 +1862,8 @@ pub mod tests {
 
   /// The containers by project, the shop's first: most tests pick a row by its place.
   fn by_project(a: &mut App) {
-    assert_eq!(a.orders[Tab::Containers as usize], (Sort::Name, false));
-    a.orders[Tab::Containers as usize] = (Sort::Project, false);
+    assert_eq!(a.chosen.orders[Tab::Containers as usize], (Sort::Name, false));
+    a.chosen.orders[Tab::Containers as usize] = (Sort::Project, false);
   }
 
   /// A Docker for tests that answers `routes` and keeps its streams, with no events of its own.
