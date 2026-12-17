@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Row};
 
 use super::docker::{Container, Prune};
+use super::vm::Vm;
 use super::widgets::{DASH, DIM, dim, faint, fmt_size, plural, text};
 use super::{App, Job, What, Window};
 
@@ -197,8 +198,13 @@ impl App {
       Line::from(vec![right(size), text(GAP), right(frees), text(GAP), goes])
     };
 
+    // a stopped VM's disk is not measured: nothing to say of it
     let mut out = vec![(String::new(), Row::new([Cell::default()]))];
     let all = self.cleans();
+    if all.is_empty() && self.vm == Vm::Stopped {
+      return vec![];
+    }
+
     if all.is_empty() {
       let row = Row::new([Cell::from(Span::styled("DISK", head)), Cell::from(dim("measuring…"))]);
       out.push((String::new(), row));

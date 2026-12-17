@@ -2319,7 +2319,8 @@ pub mod tests {
     let mut a = App::new(nowhere(), Vm::Stopped, vm::Info::sample(), now);
     assert_eq!(a.tab, Tab::Vm);
     assert!(screen(&mut a, 60)[23].starts_with("── ○ stopped ──"));
-    for tab in ['1', '2', '3'] {
+    assert!(!screen(&mut a, 80).concat().contains("measuring"));
+    for tab in ['1', '2', '3', '4'] {
       press(&mut a, &[KeyCode::Char(tab)]);
       assert_eq!(mid(&mut a), "the VM is stopped: lodka start starts it");
       assert!(screen(&mut a, 80)[23].ends_with("──── ? ──"));
