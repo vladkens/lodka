@@ -854,6 +854,7 @@ pub struct ImageInspect {
   pub os: String,
   pub architecture: String,
   pub variant: String,
+  #[serde(deserialize_with = "or_default")]
   pub config: Config,
 }
 
@@ -1276,6 +1277,10 @@ pub mod tests {
     );
     assert!(c.volumes.is_empty() && c.healthcheck.is_none());
     assert_eq!(epoch(&x.created), Some(1_796_851_769));
+
+    // an image with no config, as one built from scratch may be
+    let x: ImageInspect = serde_json::from_str(r#"{"Id":"x","Config":null}"#).unwrap();
+    assert!(x.config.cmd.is_empty());
   }
 
   #[test]
