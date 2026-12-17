@@ -60,6 +60,7 @@ impl App {
       }
     }
 
+    out.retain(|x| self.finds(Tab::Images, &[&x.key, &x.id]));
     let name = |x: &Tag| (!x.tagged, x.key.to_lowercase());
     let (by, rev) = self.orders[Tab::Images as usize];
     match by {

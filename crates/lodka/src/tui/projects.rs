@@ -1,7 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
-//! A Compose project, put together from its containers' labels: after `p` the Containers tab
-//! shows only its containers, and `a` asks what to do to all of them, in the order Compose
-//! would.
+//! A Compose project, put together from its containers' labels: `a` on one of them asks what
+//! to do to all of them, in the order Compose would.
 
 use super::docker::{self, Container};
 use super::widgets::faint;
@@ -18,18 +17,6 @@ impl App {
     let name = c.project()?;
     let all = self.containers.iter().filter(|x| x.project() == Some(name)).collect();
     Some((name.to_string(), all))
-  }
-
-  /// `p`: only the containers of the selected one's project show, or all of them again.
-  pub fn only_project(&mut self) {
-    if self.only.take().is_some() || self.tab != Tab::Containers {
-      return;
-    }
-
-    match self.project() {
-      Some((name, _)) => self.only = Some(name),
-      None => self.msg = faint("Not of a Compose project"),
-    }
   }
 
   /// `a`: what to do to all the containers of the selected one's project: start or stop them,
@@ -79,12 +66,10 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-  use std::time::Instant;
-
   use ratatui::crossterm::event::KeyCode;
 
+  use super::super::Action;
   use super::super::tests::{app, press, row, said, screen};
-  use super::super::{Action, Msg};
   use super::*;
 
   fn job(a: &mut App, keys: &[KeyCode]) -> Job {
@@ -97,42 +82,6 @@ mod tests {
   fn ids(a: &App, names: &[&str]) -> Vec<String> {
     let id = |name: &&str| a.containers.iter().find(|x| x.name() == *name).unwrap().id.clone();
     names.iter().map(id).collect()
-  }
-
-  fn names(a: &App) -> Vec<String> {
-    a.keys()
-      .iter()
-      .map(|id| a.containers.iter().find(|x| x.id == *id).unwrap().name().into())
-      .collect()
-  }
-
-  #[test]
-  fn p_shows_its_project_alone() {
-    let mut a = app();
-    press(&mut a, &[KeyCode::Char('p')]);
-    assert_eq!(names(&a), ["shop-api-1", "shop-db-1", "shop-web-1"]);
-
-    // the top line says which, the column of projects goes, the keys of all of it show
-    let rows = screen(&mut a, 100);
-    assert!(rows[0].ends_with("── shop | esc ──"), "{}", rows[0]);
-    assert!(rows[1].starts_with(" STATE "), "{}", rows[1]);
-    assert!(rows[23].ends_with("── ? | space stop | all | delete ──"), "{}", rows[23]);
-
-    // Esc, q or `p` again show all; q quits no more
-    for back in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('p')] {
-      press(&mut a, &[KeyCode::Char('p')]);
-      assert_eq!(press(&mut a, &[back]), Action::None, "{back:?}");
-      assert!(a.only.is_none() && names(&a).len() == 11, "{back:?}");
-    }
-
-    // of no project: said; its last container gone, the project shows no more
-    press(&mut a, &[KeyCode::Char('G'), KeyCode::Char('p')]);
-    assert!(a.only.is_none());
-    row(&screen(&mut a, 100), "Not of a Compose project");
-    press(&mut a, &[KeyCode::Char('g'), KeyCode::Char('p')]);
-    let others = a.containers.iter().filter(|x| x.project().is_none()).cloned().collect();
-    a.take(Msg::Lists(Ok((others, a.images.clone(), a.volumes.clone()))), Instant::now());
-    assert!(a.only.is_none() && names(&a).len() == 8);
   }
 
   #[test]

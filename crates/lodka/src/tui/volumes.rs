@@ -41,8 +41,15 @@ impl VolumeRow {
 }
 
 impl App {
-  /// The rows in the chosen order: by size the biggest first, by age the newest.
+  /// The rows `/` finds by name, in the chosen order.
   pub fn volume_rows(&self) -> Vec<VolumeRow> {
+    let mut out = self.all_volume_rows();
+    out.retain(|x| self.finds(Tab::Volumes, &[&x.name]));
+    out
+  }
+
+  /// All the rows in the chosen order: by size the biggest first, by age the newest.
+  fn all_volume_rows(&self) -> Vec<VolumeRow> {
     let sized = |name: &str| self.df.as_ref()?.volumes.iter().find(|x| x.name == name);
     let row = |x: &Volume| {
       // each container that mounts it, and where
@@ -95,7 +102,7 @@ impl App {
       project.is_some() && self.volumes.iter().any(|x| x.name == name && made_for(x))
     };
 
-    let mut out: Vec<VolumeRow> = self.volume_rows();
+    let mut out: Vec<VolumeRow> = self.all_volume_rows();
     out.retain(|x| (made(&x.name) || x.used.iter().any(theirs)) && x.used.iter().all(theirs));
     out.sort_by_cached_key(|x| (x.anonymous, x.name.to_lowercase()));
     out
@@ -103,7 +110,7 @@ impl App {
 
   /// The size of the volumes of these names together; empty until dockerd measured them all.
   pub fn volumes_size(&self, names: &[String]) -> String {
-    let rows = self.volume_rows();
+    let rows = self.all_volume_rows();
     let size = |name: &String| rows.iter().find(|x| x.name == *name).and_then(|x| x.size);
     names.iter().map(size).sum::<Option<u64>>().map(fmt_size).unwrap_or_default()
   }

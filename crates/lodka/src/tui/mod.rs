@@ -85,15 +85,18 @@ fn tab_keys(tab: Tab) -> &'static [(&'static str, &'static str)] {
       ("d", "delete"),
       ("o", "the published port in the browser"),
       ("e", "the project's folder in Finder"),
-      ("p", "its project's containers alone, or all"),
       ("a", "start, stop, restart or delete its project"),
+      ("/", "find by name, project or image"),
       ("i", "details"),
       ("c", "copy the name"),
     ],
-    Tab::Images => &[("d", "delete"), ("c", "copy the name")],
-    Tab::Volumes => {
-      &[("x", "shell in a container that has it"), ("d", "delete"), ("c", "copy the name")]
-    }
+    Tab::Images => &[("d", "delete"), ("c", "copy the name"), ("/", "find by name")],
+    Tab::Volumes => &[
+      ("x", "shell in a container that has it"),
+      ("d", "delete"),
+      ("c", "copy the name"),
+      ("/", "find by name"),
+    ],
     Tab::Vm => &[("e", "the folder or file in Finder"), ("enter", "clean what can go of the disk")],
   }
 }
@@ -131,7 +134,7 @@ impl Sort {
   /// The next sortable column of `tab`'s table, left to right, from the last to the first.
   fn next(self, tab: Tab) -> Self {
     let cols: &[Sort] = match tab {
-      Tab::Containers => &[Sort::Project, Sort::Cpu, Sort::Mem, Sort::Name],
+      Tab::Containers => &[Sort::Name, Sort::Cpu, Sort::Mem, Sort::Project],
       _ => &[Sort::Age, Sort::Size, Sort::Name, Sort::Used],
     };
 
@@ -417,8 +420,9 @@ pub struct App {
   /// The container page open over the tabs: its logs, and what else it shows.
   logs: Option<Logs>,
   inside: Page,
-  /// The Compose project whose containers alone the Containers tab shows, after `p`.
-  only: Option<String>,
+  /// What `/` finds on each tab, and whether it is being typed.
+  find: [String; 4],
+  typing: bool,
 }
 
 impl App {
@@ -451,12 +455,7 @@ impl App {
       stats: HashMap::new(),
       lists: [List::new(), List::new(), List::new(), List::new()],
       page: 10,
-      orders: [
-        (Sort::Project, false),
-        (Sort::Size, false),
-        (Sort::Size, false),
-        (Sort::Size, false),
-      ],
+      orders: [(Sort::Name, false), (Sort::Size, false), (Sort::Size, false), (Sort::Size, false)],
       busy: HashMap::new(),
       jobs: 0,
       reading: false,
@@ -476,7 +475,8 @@ impl App {
       help: false,
       logs: None,
       inside: Page::default(),
-      only: None,
+      find: Default::default(),
+      typing: false,
     }
   }
 
@@ -615,12 +615,6 @@ impl App {
   /// when their container runs, the disk usage is measured again.
   fn listed(&mut self, (containers, images, volumes): Lists) {
     (self.containers, self.images, self.volumes) = (containers, images, volumes);
-    // its last container gone, a project shows no more
-    let only = self.only.as_deref();
-    if !self.containers.iter().any(|x| x.project().is_some() && x.project() == only) {
-      self.only = None;
-    }
-
     self.loaded = true;
     self.link.looked &= self.running() == 0;
 
@@ -850,6 +844,14 @@ impl App {
   }
 
   pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+    // what `/` finds takes the keys but the arrows, which still move the selection
+    let arrow =
+      matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown);
+    if self.typing && !arrow {
+      self.touch(now);
+      return self.type_key(key);
+    }
+
     let code = match key.code {
       KeyCode::Char(c) => KeyCode::Char(latin(c)),
       x => x,
@@ -857,8 +859,9 @@ impl App {
 
     // q quits the main screen; over it, in a window, the help or the logs, it is Esc
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let panel = (self.panel || self.only.is_some()) && self.tab == Tab::Containers;
-    let over = self.window.is_some() || self.logs.is_some() || self.help || panel;
+    let panel = self.panel && self.tab == Tab::Containers;
+    let found = !self.find[self.tab as usize].is_empty();
+    let over = self.window.is_some() || self.logs.is_some() || self.help || panel || found;
     let code = match code {
       KeyCode::Char('q') if over => KeyCode::Esc,
       KeyCode::Char('q') => return Action::Quit,
@@ -920,8 +923,8 @@ impl App {
         self.entered = self.window.is_some().then_some(now);
       }
       KeyCode::Esc if self.panel => self.panel = false,
-      KeyCode::Esc => self.only = None,
-      KeyCode::Char('p') => self.only_project(),
+      KeyCode::Esc => self.find[self.tab as usize].clear(),
+      KeyCode::Char('/') if self.sorts() => self.typing = true,
       KeyCode::Char('a') => self.ask_all(),
       KeyCode::Char(' ') => return self.toggle(),
       KeyCode::Char('r') => self.restart(),
@@ -1019,6 +1022,28 @@ impl App {
     }
 
     Action::None
+  }
+
+  /// A key while `/` takes what to find: Enter keeps it, Esc clears it.
+  fn type_key(&mut self, key: KeyEvent) -> Action {
+    let find = &mut self.find[self.tab as usize];
+    let held = key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    match key.code {
+      KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Action::Quit,
+      KeyCode::Char(c) if !held => find.push(c),
+      KeyCode::Backspace => _ = find.pop(),
+      KeyCode::Enter => self.typing = false,
+      KeyCode::Esc => (self.typing, *find) = (false, String::new()),
+      _ => {}
+    }
+
+    Action::None
+  }
+
+  /// Whether one of `texts` has what `/` finds on `tab`, in any case.
+  fn finds(&self, tab: Tab, texts: &[&str]) -> bool {
+    let find = self.find[tab as usize].to_lowercase();
+    texts.iter().any(|x| x.to_lowercase().contains(&find))
   }
 
   /// Whether the tab's rows have an order to choose.
@@ -1236,6 +1261,10 @@ impl App {
   /// The hints of the bottom line: help, then what the keys do to the selected row, the most
   /// used first; the last ones give way on a narrow terminal.
   fn hints(&self) -> Vec<(&'static str, &'static str)> {
+    if self.typing {
+      return vec![("enter", "done"), ("esc", "clear")];
+    }
+
     let mut out = vec![("?", "")];
     if self.blank().is_some() {
       return out;
@@ -1277,13 +1306,8 @@ impl App {
     let up = all.iter().any(|c| c.up());
     let runs = all.iter().any(|c| c.state == "running");
 
-    // after `p`, the keys of its project's
     let mut out = vec![("space", if up { "stop" } else { "start" })];
-    match self.only {
-      Some(_) => out.push(("a", "all")),
-      None => out.extend(runs.then_some(("x", "shell"))),
-    }
-
+    out.extend(runs.then_some(("x", "shell")));
     out.push(("d", "delete"));
     out
   }
@@ -1296,6 +1320,9 @@ impl App {
       Tab::Images => self.images.is_empty().then_some("no images"),
       Tab::Volumes => self.volumes.is_empty().then_some("no volumes"),
     };
+
+    let missed = !self.find[self.tab as usize].is_empty() && self.keys().is_empty();
+    let empty = empty.or(missed.then_some("nothing found"));
 
     let asked = self.reading || self.link.events.is_some() || self.link.wanted;
     match self.vm {
@@ -1332,16 +1359,11 @@ impl App {
     self.list().refresh(&keys);
 
     // top: the tabs left, `lodka vX` right, as dudl and macmon; the version gives way first,
-    // then the names of the other tabs. After `p`, the project shown is there instead, and stays
-    let wide = self.tabs(true).0.iter().map(Span::width).sum::<usize>();
+    // then the names of the other tabs
     let version = format!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-    let corner = match (&self.only, self.tab) {
-      (Some(x), Tab::Containers) => vec![heading(x.clone()), dim(" | "), widgets::key("esc")],
-      _ if 8 + wide + version.len() <= width => vec![text(version)],
-      _ => vec![],
-    };
-
-    let room = width.saturating_sub(8 + corner.iter().map(Span::width).sum::<usize>());
+    let wide = self.tabs(true).0.iter().map(Span::width).sum::<usize>();
+    let version = if 8 + wide + version.len() <= width { version } else { String::new() };
+    let room = width.saturating_sub(8 + version.len());
     let (tabs, places) = self.tabs(wide <= room);
     let tabs = fit(tabs, room);
 
@@ -1360,9 +1382,13 @@ impl App {
 
     let hints = hints(&items);
     let low = width.saturating_sub(9 + hints.iter().map(Span::width).sum::<usize>());
-    let here = match self.msg.content.is_empty() {
-      true => self.vm.spans(),
-      false => vec![self.msg.clone()],
+    // what `/` finds, while typed with a cursor, before a message
+    let find = &self.find[self.tab as usize];
+    let here = match () {
+      _ if self.typing => vec![widgets::key("/"), text(find.clone()), text("▏")],
+      _ if !self.msg.content.is_empty() => vec![self.msg.clone()],
+      _ if !find.is_empty() => vec![widgets::key("/"), text(find.clone())],
+      _ => self.vm.spans(),
     };
 
     let mut block = rule().title(left(tabs)).title_bottom(right(hints));
@@ -1370,8 +1396,8 @@ impl App {
       block = block.title_bottom(left(fit(here, low)));
     }
 
-    if !corner.is_empty() {
-      block = block.title(right(corner));
+    if !version.is_empty() {
+      block = block.title(right(vec![text(version)]));
     }
 
     let inner = block.inner(area);
@@ -1699,7 +1725,14 @@ pub mod tests {
     let (containers, images, volumes, df) = lists();
     (a.containers, a.images, a.volumes, a.df) = (containers, images, volumes, Some(df));
     (a.at, a.loaded, a.link.linked) = (NOW, true, true);
+    by_project(&mut a);
     a
+  }
+
+  /// The containers by project, the shop's first: most tests pick a row by its place.
+  fn by_project(a: &mut App) {
+    assert_eq!(a.orders[Tab::Containers as usize], (Sort::Name, false));
+    a.orders[Tab::Containers as usize] = (Sort::Project, false);
   }
 
   /// A Docker for tests that answers `routes` and keeps its streams, with no events of its own.
@@ -1715,6 +1748,7 @@ pub mod tests {
     let f = quiet(routes);
     let mut a = App::new(f.docker.clone(), Vm::Up, vm::Info::sample(), now);
     a.at = NOW;
+    by_project(&mut a);
     settle(&mut a, now, |a| a.loaded && !a.reads());
     (a, f)
   }
@@ -1875,6 +1909,71 @@ pub mod tests {
     assert_eq!(at(&mut a), "shop-db-1");
     press(&mut a, &[KeyCode::Char('2')]);
     assert_eq!(at(&mut a), "nginx:alpine");
+  }
+
+  #[test]
+  fn slash_finds_by_name_project_or_image() {
+    let mut a = app();
+    let names = |a: &App| -> Vec<String> {
+      let name = |id: &String| a.containers.iter().find(|x| x.id == *id).map(|x| x.name().into());
+      a.keys().iter().filter_map(name).collect()
+    };
+    let typed =
+      |a: &mut App, text: &str| text.chars().for_each(|c| _ = press(a, &[KeyCode::Char(c)]));
+
+    // what is typed finds as it goes, in any case; the bottom line has it and its keys
+    press(&mut a, &[KeyCode::Char('/')]);
+    typed(&mut a, "SHOP");
+    assert_eq!(names(&a), ["shop-api-1", "shop-db-1", "shop-web-1"]);
+    let low = screen(&mut a, 100).remove(23);
+    assert!(
+      low.starts_with("── /SHOP▏ ──") && low.ends_with("── enter done | esc clear ──"),
+      "{low}"
+    );
+
+    // the keys are letters meanwhile, the arrows still move
+    assert_eq!(press(&mut a, &[KeyCode::Char('q'), KeyCode::Char('d')]), Action::None);
+    assert!(a.window.is_none() && a.keys().is_empty());
+    assert_eq!(screen(&mut a, 80)[1..23].concat().trim(), "nothing found");
+    press(&mut a, &[KeyCode::Backspace, KeyCode::Backspace, KeyCode::Down]);
+    assert_eq!(at(&mut a), "shop-db-1");
+
+    // Enter keeps it, and the keys are the list's again
+    press(&mut a, &[KeyCode::Enter]);
+    let low = screen(&mut a, 100).remove(23);
+    assert!(
+      low.starts_with("── /SHOP ──") && low.ends_with("| space stop | x shell | delete ──"),
+      "{low}"
+    );
+    press(&mut a, &[KeyCode::Char('d'), KeyCode::Esc]);
+    assert_eq!(names(&a).len(), 3);
+
+    // by image; Esc, or q, shows all again, and q then quits
+    press(&mut a, &[KeyCode::Esc, KeyCode::Char('/')]);
+    typed(&mut a, "redis");
+    press(&mut a, &[KeyCode::Enter]);
+    assert_eq!(names(&a), ["shop-db-1"]);
+    assert_eq!(press(&mut a, &[KeyCode::Char('q')]), Action::None);
+    assert_eq!(names(&a).len(), 11);
+    assert_eq!(press(&mut a, &[KeyCode::Char('q')]), Action::Quit);
+
+    // Esc while typed clears it; Ctrl+C still quits
+    press(&mut a, &[KeyCode::Char('/'), KeyCode::Char('x'), KeyCode::Esc]);
+    assert!(!a.typing && names(&a).len() == 11);
+    press(&mut a, &[KeyCode::Char('/')]);
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(a.handle_key(ctrl_c, Instant::now()), Action::Quit);
+    press(&mut a, &[KeyCode::Esc]);
+
+    // each tab its own; the VM's has nothing to find
+    press(&mut a, &[KeyCode::Char('2'), KeyCode::Char('/')]);
+    typed(&mut a, "nginx");
+    press(&mut a, &[KeyCode::Enter]);
+    assert_eq!(a.keys(), ["nginx:alpine"]);
+    press(&mut a, &[KeyCode::Char('1')]);
+    assert_eq!(names(&a).len(), 11);
+    press(&mut a, &[KeyCode::Char('4'), KeyCode::Char('/')]);
+    assert!(!a.typing);
   }
 
   #[test]
