@@ -1,8 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! The page Enter opens over the tabs. A container's: its logs, its environment, its processes
-//! and what else Docker says of it; a Compose project's: the logs of all its containers together
-//! and its containers, Enter on one opening its page. Each a part with a number on the top line,
-//! as the tabs have.
+//! and what else Docker says of it, each a part with a number on the top line, as the tabs have;
+//! a Compose project's: the logs of all its containers together.
 
 use std::time::Instant;
 use std::{io, thread};
@@ -29,13 +28,11 @@ pub enum Part {
   Env,
   Processes,
   Info,
-  Containers,
 }
 
 pub const PARTS: [(Part, &str); 4] =
   [(Part::Logs, "Logs"), (Part::Env, "Env"), (Part::Processes, "Processes"), (Part::Info, "Info")];
-pub const PROJECT_PARTS: [(Part, &str); 2] =
-  [(Part::Logs, "Logs"), (Part::Containers, "Containers")];
+pub const PROJECT_PARTS: [(Part, &str); 1] = [(Part::Logs, "Logs")];
 
 /// What a page is of.
 #[derive(Clone, Debug, PartialEq)]
@@ -84,7 +81,7 @@ pub struct Page {
   pub topping: bool,
   pub topped: Option<Instant>,
   /// Each part's rows as a list, as the tabs' are; the logs' is not used.
-  lists: [List; 5],
+  lists: [List; 4],
   /// The part's rows in the last frame: the keys, what `c` and `n` copy, where they are and
   /// the rows a page moves.
   keys: Vec<String>,
@@ -107,17 +104,9 @@ impl Page {
     }
   }
 
-  /// The wheel or a click on the rows of the part shown: whether the click was on the selected
-  /// row.
-  pub fn point(&mut self, at: Position, wheel: isize) -> bool {
-    self.lists[self.part as usize].point(&self.keys, self.rows, at, wheel)
-  }
-
-  /// The key of the selected row of the part shown.
-  fn picked(&mut self) -> Option<String> {
-    let list = &mut self.lists[self.part as usize];
-    list.refresh(&self.keys);
-    self.keys.get(list.pos).cloned()
+  /// The wheel or a click on the rows of the part shown.
+  pub fn point(&mut self, at: Position, wheel: isize) {
+    self.lists[self.part as usize].point(&self.keys, self.rows, at, wheel);
   }
 }
 
@@ -170,27 +159,6 @@ impl App {
     };
 
     all.iter().map(tag).collect()
-  }
-
-  /// Esc on a page: back to the project's page it was opened from, or to the tabs.
-  fn close_page(&mut self) {
-    match self.back.take() {
-      Some((logs, page)) => (self.logs, self.inside) = (Some(logs), page),
-      None => self.logs = None,
-    }
-  }
-
-  /// Enter, or a click on the selected row, on a project's containers: the page of the one
-  /// selected, with the project's to go back to.
-  fn open_picked(&mut self) {
-    let Some(id) = self.inside.picked() else { return };
-    let page = std::mem::take(&mut self.inside);
-    let back = self.logs.take().map(|x| (x, page));
-    self.open_container(&id);
-    match self.logs {
-      Some(_) => self.back = back,
-      None => (self.logs, self.inside) = back.map(|(x, p)| (Some(x), p)).unwrap_or_default(),
-    }
   }
 
   /// Reads Docker's inspect of the page's container on a thread.
@@ -262,14 +230,10 @@ impl App {
         Action::None
       }
       None if code == KeyCode::Esc && !(on_logs && logs.unpick()) => {
-        self.close_page();
+        self.logs = None;
         Action::None
       }
       None if on_logs => logs.handle_key(code, shift),
-      None if code == KeyCode::Enter && self.inside.part == Part::Containers => {
-        self.open_picked();
-        Action::None
-      }
       None => self.page_key(code),
     };
 
@@ -294,11 +258,7 @@ impl App {
       (Part::Logs, MouseEventKind::Drag(_), _) => logs.drag(at),
       (Part::Logs, _, _) => logs.scroll(wheel),
       (_, MouseEventKind::Drag(_), _) => {}
-      (part, ..) => {
-        if self.inside.point(at, wheel) && part == Part::Containers {
-          self.open_picked();
-        }
-      }
+      _ => self.inside.point(at, wheel),
     }
   }
 
@@ -369,7 +329,6 @@ impl App {
     let mut keys = match self.inside.part {
       Part::Env => vec![("c", "copy value"), ("n", "copy name")],
       Part::Info => vec![("c", "copy")],
-      Part::Containers => vec![("enter", "open"), ("c", "copy")],
       _ => vec![],
     };
 
@@ -418,7 +377,6 @@ impl App {
       (Part::Processes, None) if !self.paged().is_some_and(Container::up) => dim("not running"),
       (Part::Processes, None) if self.inside.top.is_none() => dim("reading…"),
       (Part::Processes, None) => dim("no processes"),
-      (Part::Containers, _) => dim("removed"),
       (Part::Env, None) if self.inside.inspect.is_some() => dim("no variables"),
       // the VM stopped, or the container went, as the title says
       (Part::Info, None) if self.inside.inspect.is_some() && self.paged().is_none() => {
@@ -432,10 +390,6 @@ impl App {
   fn sheet(&self, room: usize) -> Sheet {
     let inspect = self.inside.inspect.as_ref().and_then(|x| x.as_ref().ok());
     match (self.inside.part, inspect) {
-      (Part::Containers, _) => match &self.inside.of {
-        Of::Project(name) => self.containers_sheet(name, room),
-        Of::Container(_) => Sheet::default(),
-      },
       (Part::Env, Some(x)) => env_sheet(&x.config.env, room),
       (Part::Processes, _) => match (&self.inside.top, self.paged().is_some_and(Container::up)) {
         (Some(Ok(top)), true) => top_sheet(top, room),
@@ -446,48 +400,6 @@ impl App {
         None => Sheet::default(),
       },
       _ => Sheet::default(),
-    }
-  }
-}
-
-impl App {
-  /// The containers of project `name`, a row each: its tag in the logs, its state, its name
-  /// and image.
-  fn containers_sheet(&self, name: &str, room: usize) -> Sheet {
-    let tags = self.tags(name);
-    let all: Vec<(&Container, &String)> = tags
-      .iter()
-      .filter_map(|(id, tag)| Some((self.containers.iter().find(|x| x.id == *id)?, tag)))
-      .collect();
-    let widest = |of: &dyn Fn(&(&Container, &String)) -> usize, head: &str| {
-      all.iter().map(of).chain([head.len()]).max().unwrap_or(0) as u16
-    };
-
-    let widths = vec![
-      widest(&|x| x.1.chars().count(), "SERVICE"),
-      containers::STATE,
-      widest(&|x| x.0.name().chars().count(), "NAME"),
-    ];
-    let rest = room.saturating_sub(widths.iter().map(|&x| usize::from(x + GAP)).sum());
-    let row = |(c, tag): &(&Container, &String)| {
-      Row::new([
-        Cell::from(text(tag.to_string())),
-        Cell::from(Line::from(containers::state(c, self.at))),
-        Cell::from(text(c.name().to_string())),
-        Cell::from(text(shorten_end(containers::image(c), rest))),
-      ])
-    };
-
-    let head = ["SERVICE", "STATE", "NAME", "IMAGE"].map(|x| head(x.into()));
-    let n = all.len();
-    Sheet {
-      widths,
-      head: Some(head.into()),
-      rows: all.iter().map(row).collect(),
-      keys: all.iter().map(|x| x.0.id.clone()).collect(),
-      values: all.iter().map(|x| x.0.name().to_string()).collect(),
-      count: faint(format!("{n} {}", plural(n, "container"))),
-      ..Sheet::default()
     }
   }
 }
@@ -936,23 +848,13 @@ mod tests {
     press(&mut a, &[KeyCode::Char('1'), KeyCode::Enter]);
     settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.read));
     let rows = screen(&mut a, 100);
-    assert!(rows[0].starts_with("── 1 Logs  2 Containers ──"), "{}", rows[0]);
+    assert!(rows[0].starts_with("── 1 Logs ──"), "{}", rows[0]);
     assert!(rows[0].ends_with("── shop · ● 3 up ──"), "{}", rows[0]);
     row(&rows, " web │ ");
 
-    // its containers, a row each; Enter opens one's page, Esc goes back to the project's
-    press(&mut a, &[KeyCode::Char('2')]);
-    let rows = screen(&mut a, 100);
-    row(&rows, " SERVICE  STATE          NAME        IMAGE");
-    row(&rows, " api      ● up now       shop-api-1  alpine");
-    assert!(rows[23].ends_with("── enter open | copy | esc close ──"), "{}", rows[23]);
-    assert_eq!(press(&mut a, &[KeyCode::Char('c')]), Action::Copy("shop-api-1".into()));
-
-    press(&mut a, &[KeyCode::Enter]);
-    assert!(screen(&mut a, 100)[0].ends_with("── shop-api-1 · ● up now ──"));
-    press(&mut a, &[KeyCode::Esc]);
-    let rows = screen(&mut a, 100);
-    assert!(rows[0].ends_with("── shop · ● 3 up ──") && a.inside.part == Part::Containers);
+    // no other part; Esc goes back to the tabs
+    press(&mut a, &[KeyCode::Char('2'), KeyCode::Tab]);
+    assert_eq!(a.inside.part, Part::Logs);
     press(&mut a, &[KeyCode::Esc]);
     assert!(a.logs.is_none() && a.tab == Tab::Projects);
 

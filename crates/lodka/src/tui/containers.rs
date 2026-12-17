@@ -19,7 +19,7 @@ use super::widgets::{
 use super::{App, Job, Sort, Tab, What, Window, fmt_load, load_color};
 
 /// Cells of STATE (`○ exited 11mo`, `● 10 of 12 up`), and of CPU% and MEM each.
-pub const STATE: u16 = 13;
+const STATE: u16 = 13;
 const LOAD: u16 = 6;
 /// The most cells PROJECT, NAME and IMAGE take: a longer value ends in `…`.
 const PROJECT: u16 = 16;
@@ -87,7 +87,7 @@ pub fn state(c: &Container, now: i64) -> Vec<Span<'static>> {
 }
 
 /// A container's image as its row shows it: a name, or the start of an id.
-pub fn image(c: &Container) -> &str {
+fn image(c: &Container) -> &str {
   match c.image.strip_prefix("sha256:") {
     Some(x) => &x[..x.len().min(12)],
     None => &c.image,

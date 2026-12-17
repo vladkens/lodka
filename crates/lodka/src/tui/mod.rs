@@ -91,7 +91,7 @@ fn tab_keys(tab: Tab) -> &'static [(&'static str, &'static str)] {
       ("c", "copy the name"),
     ],
     Tab::Projects => &[
-      ("enter", "open: the logs of all its containers, them"),
+      ("enter", "the logs of all its containers"),
       ("space", "start or stop its containers"),
       ("r", "restart them"),
       ("d", "delete them and its network"),
@@ -415,8 +415,6 @@ pub struct App {
   /// The container page open over the tabs: its logs, and what else it shows.
   logs: Option<Logs>,
   inside: Page,
-  /// The project's page a container's was opened from: Esc goes back to it.
-  back: Option<(Logs, Page)>,
 }
 
 impl App {
@@ -475,7 +473,6 @@ impl App {
       help: false,
       logs: None,
       inside: Page::default(),
-      back: None,
     }
   }
 
