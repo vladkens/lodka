@@ -87,15 +87,14 @@ The VM's disk, `~/.local/share/lodka/data.img`, stays out of Time Machine, as Do
 
 ## 🖥️ The terminal UI
 
-`lodka` alone on a terminal opens a small UI for what one does in Docker Desktop's or OrbStack's window, with six tabs:
+`lodka` alone on a terminal opens a small UI for what one does in Docker Desktop's or OrbStack's window, with five tabs:
 
 - **Projects**: a compose project a row: how many of its containers run, their CPU and memory together, its services and folder; `Space`, `r` and `d` start or stop, restart and delete all its containers, in the order compose does, `d` with its network. A delete of a project or a container asks whether its volumes go too, those no other container uses
 - **Containers**: a table, a container a row with its compose project in a column; state, CPU, memory, name, image, ports
 - **Images** and **Volumes**: age, size, the containers that use them, where a volume is mounted
-- **Cleanup**: what stopped containers, unused images, anonymous volumes and the build cache take, and what a clean frees
-- **VM**: what `lodka status` shows, with its folders and files a key away in Finder
+- **VM**: what `lodka status` shows, with its folders and files a key away in Finder; under it what stopped containers, unused images, anonymous volumes and the build cache take of the disk, and what a clean frees
 
-`Enter` opens a container's page, its parts numbered as the tabs are: `1` its logs at their end, following them (going up reads the older lines, `t` shows Docker's time of each line, `w` wraps the long lines the screen cuts, the mouse or the arrows select whole lines, Shift with the arrows several, and `c` copies them), `2` its environment (`c` copies a value, `n` a name), `3` its processes, `4` the rest of what Docker says of it, a label a row (`c` copies one). A project's page has `1` the logs of all its containers together, by time, each line after its service, and `2` its containers, `Enter` opening one's page and `Esc` coming back. `Space` starts or stops a container, `r` restarts, `d` deletes, `Enter` on Cleanup cleans; what stops, deletes or cleans asks first. `x` opens a shell in a container or in a volume, `o` the published port in the browser, `e` the folder in Finder, `i` the details. `s` sorts a table by its next column, `S` turns the order. The bottom line shows the main keys of the selected row, `?` all of the screen's; `q` closes what is open and, on the tabs, quits.
+`Enter` opens a container's page, its parts numbered as the tabs are: `1` its logs at their end, following them (going up reads the older lines, `t` shows Docker's time of each line, `w` wraps the long lines the screen cuts, the mouse or the arrows select whole lines, Shift with the arrows several, and `c` copies them), `2` its environment (`c` copies a value, `n` a name), `3` its processes, `4` the rest of what Docker says of it, a label a row (`c` copies one). A project's page has `1` the logs of all its containers together, by time, each line after its service, and `2` its containers, `Enter` opening one's page and `Esc` coming back. `Space` starts or stops a container, `r` restarts, `d` deletes, `Enter` on a row of the disk cleans; what stops, deletes or cleans asks first. `x` opens a shell in a container or in a volume, `o` the published port in the browser, `e` the folder in Finder, `i` the details. `s` sorts a table by its next column, `S` turns the order. The bottom line shows the main keys of the selected row, `?` all of the screen's; `q` closes what is open and, on the tabs, quits.
 
 The UI doesn't keep the VM awake: with no container running it lets go of Docker a minute after the last key, so the VM sleeps as it would without it, and the next key wakes it.
 

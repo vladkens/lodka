@@ -1,11 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
-//! The Cleanup tab: what takes the VM's disk and what can go, a row a kind, cleaned after a
-//! confirmation; the VM's disk file under them.
+//! What takes the VM's disk and what can go, a row a kind under the VM tab's fields, cleaned
+//! after a confirmation.
 
 use std::collections::HashSet;
 
-use ratatui::Frame;
-use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Row};
@@ -14,8 +12,9 @@ use super::docker::{Container, Prune};
 use super::widgets::{DASH, DIM, dim, faint, fmt_size, plural, text};
 use super::{App, Job, What, Window};
 
-/// Cells of SIZE, FREES and WHAT; CAN GO takes the rest.
-const WIDTHS: [u16; 3] = [6, 6, 12];
+/// Cells of SIZE and FREES, the gap after each.
+const SIZE: usize = 6;
+const GAP: &str = "  ";
 const BUILD: &str = "Build cache";
 const ALL: &str = "All of these";
 /// Said instead of a dialog whose numbers Docker has not given yet.
@@ -143,14 +142,14 @@ impl App {
     vec![containers, images(&|_| true), volumes(&|_| true), build, all]
   }
 
-  /// The window before a clean: what goes and how much it frees.
+  /// The window before a clean of the selected row: what goes and how much it frees.
   pub fn ask_clean(&self) -> Option<Window> {
-    if self.df.is_none() || !self.settled() {
+    let all = self.cleans();
+    let x = all.iter().find(|x| x.label == self.sel())?;
+    if !self.settled() {
       return Some(Window::notice("Cannot clean yet", format!("{MEASURING}.")));
     }
 
-    let all = self.cleans();
-    let x = all.iter().find(|x| x.label == self.sel())?;
     if x.goes.is_empty() {
       let why = match x.label {
         ALL => "Docker keeps nothing that can go.".into(),
@@ -189,17 +188,28 @@ impl App {
     Some(Window::ask(&title, text, fmt_size(x.frees), "clean", job))
   }
 
-  pub fn draw_cleanup(&mut self, f: &mut Frame, inner: Rect) {
-    let head =
-      |name: &'static str| Span::styled(name, Style::new().fg(DIM).add_modifier(Modifier::BOLD));
-    let header = vec![
-      Cell::from(Line::from(head("SIZE")).right_aligned()),
-      Cell::from(Line::from(head("FREES")).right_aligned()),
-      Cell::from(head("WHAT")),
-      Cell::from(head("CAN GO")),
-    ];
+  /// The VM tab's rows under its fields, by their keys: a head, then a row a kind with its
+  /// size, what a clean frees and what goes. Before Docker measured the disk, a row says so.
+  pub fn clean_rows(&self) -> Vec<(String, Row<'static>)> {
+    let head = Style::new().fg(DIM).add_modifier(Modifier::BOLD);
+    let cols = |size: Span<'static>, frees: Span<'static>, goes: Span<'static>| {
+      let right = |x: Span<'static>| Span::styled(format!("{:>w$}", x.content, w = SIZE), x.style);
+      Line::from(vec![right(size), text(GAP), right(frees), text(GAP), goes])
+    };
 
-    let rows = self.cleans().into_iter().map(|x| {
+    let mut out = vec![(String::new(), Row::new([Cell::default()]))];
+    let all = self.cleans();
+    if all.is_empty() {
+      let row = Row::new([Cell::from(Span::styled("DISK", head)), Cell::from(dim("measuring…"))]);
+      out.push((String::new(), row));
+      return out;
+    }
+
+    let names =
+      cols(Span::styled("SIZE", head), Span::styled("FREES", head), Span::styled("CAN GO", head));
+    out
+      .push((String::new(), Row::new([Cell::from(Span::styled("DISK", head)), Cell::from(names)])));
+    out.extend(all.into_iter().map(|x| {
       let n = x.goes.len();
       let goes = match (self.busy.get(x.label), n) {
         (Some(doing), _) => faint(*doing),
@@ -209,33 +219,11 @@ impl App {
       };
 
       let frees = if n == 0 { dim(DASH) } else { text(fmt_size(x.frees)) };
-      Row::new(vec![
-        Cell::from(Line::from(text(fmt_size(x.size))).right_aligned()),
-        Cell::from(Line::from(frees).right_aligned()),
-        Cell::from(text(x.label)),
-        Cell::from(goes),
-      ])
-    });
+      let line = cols(text(fmt_size(x.size)), frees, goes);
+      (x.label.to_string(), Row::new([Cell::from(faint(x.label)), Cell::from(line)]))
+    }));
 
-    let rows: Vec<Row> = rows.collect();
-    if rows.is_empty() {
-      let mid = Rect { y: inner.y + inner.height / 2, height: 1.min(inner.height), ..inner };
-      f.render_widget(Line::from(dim("measuring the disk…")).centered(), mid);
-      return;
-    }
-
-    // under the rows, in their columns: the disk's file on the Mac, which only grows, and the
-    // most it grows to
-    let under = inner.y + rows.len() as u16 + 2;
-    let cols = self.draw_rows(f, inner, &WIDTHS, header, rows);
-    if under < inner.bottom() {
-      let most = format!("its file on the Mac, {}G at most", self.info.conf.disk);
-      let cells = [text(fmt_size(self.info.used)), Span::default(), text("VM disk"), text(most)];
-      for (i, (cell, col)) in cells.into_iter().zip(cols).enumerate() {
-        let line = if i == 0 { Line::from(cell).right_aligned() } else { Line::from(cell) };
-        f.render_widget(line, Rect { y: under, height: 1, ..col });
-      }
-    }
+    out
   }
 }
 
@@ -250,29 +238,34 @@ mod tests {
   use super::super::widgets::TEXT;
   use super::*;
 
+  /// The keys from the VM tab's top to the disk's first row, under the VM's fields.
+  const FIRST: [KeyCode; 5] =
+    [KeyCode::Char('G'), KeyCode::Up, KeyCode::Up, KeyCode::Up, KeyCode::Up];
+
   #[test]
   fn shows_what_takes_the_disk_and_what_can_go() {
+    // under the VM's fields, after a blank row
     let mut a = app();
     press(&mut a, &[KeyCode::Char('5')]);
+    press(&mut a, &FIRST);
     let rows = screen(&mut a, 100);
+    let at = rows.iter().position(|x| x.contains("DISK")).unwrap();
     let want = [
-      "   SIZE   FREES  WHAT          CAN GO",
-      "   124K     16K  Containers    3 stopped",
-      "   295M     11M  Images        2 no container uses",
-      "    89B       –  Volumes       –",
-      "    12K     12K  Build cache   5 unused records of docker build",
-      "   295M     11M  All of these",
       "",
-      "   3.2G          VM disk       its file on the Mac, 64G at most",
+      " DISK            SIZE   FREES  CAN GO",
+      " Containers      124K     16K  3 stopped",
+      " Images          295M     11M  2 no container uses",
+      " Volumes          89B       –  –",
+      " Build cache      12K     12K  5 unused records of docker build",
+      " All of these    295M     11M",
     ];
     for (i, x) in want.iter().enumerate() {
-      assert_eq!(rows[1 + i].trim_end(), *x);
+      assert_eq!(rows[at - 1 + i].trim_end(), *x);
     }
 
+    assert!(rows[at - 2].starts_with(" Logs "));
     assert!(rows[23].ends_with("── ? | enter clean ──"));
     for (mark, text, want) in [
-      ("VM disk", "3.2G", TEXT),
-      ("VM disk", "its file on the Mac", TEXT),
       ("2 no container uses", "2 no container uses", TEXT),
       ("    89B", "–", DIM),
       ("CAN GO", "CAN GO", DIM),
@@ -282,13 +275,14 @@ mod tests {
 
     // a volume its container left is anonymous and unused: it can go
     a.containers.retain(|x| x.name() != "old");
-    row(&screen(&mut a, 100), "    89B      0B  Volumes       1 anonymous no container uses");
+    row(&screen(&mut a, 100), " Volumes          89B      0B  1 anonymous no container uses");
 
-    // until Docker has measured the disk
+    // until Docker has measured the disk; Enter on the VM's rows cleans nothing
     a.df = None;
-    assert!(screen(&mut a, 100).concat().contains("measuring the disk…"));
+    let rows = screen(&mut a, 100);
+    row(&rows, " DISK          measuring…");
     press(&mut a, &[KeyCode::Enter]);
-    assert_eq!(said(&a), "Cannot clean yet Docker is still measuring the disk.");
+    assert!(a.window.is_none());
   }
 
   #[test]
@@ -302,7 +296,9 @@ mod tests {
     // the UI let go of Docker a while ago: its lists may be old, Enter only has them read
     let mut a = app();
     a.link.linked = false;
-    press(&mut a, &[KeyCode::Char('5'), KeyCode::Enter]);
+    press(&mut a, &[KeyCode::Char('5')]);
+    press(&mut a, &FIRST);
+    press(&mut a, &[KeyCode::Enter]);
     assert_eq!(said(&a), "Cannot clean yet Docker is still measuring the disk.");
     a.link.linked = true;
     press(&mut a, &[KeyCode::Esc, KeyCode::Enter]);
@@ -345,7 +341,7 @@ mod tests {
   #[test]
   fn a_double_click_cleans_nothing() {
     use ratatui::crossterm::event::{MouseButton, MouseEventKind};
-    use ratatui::layout::Position;
+    use ratatui::layout::{Position, Rect};
 
     use super::super::tests::click;
 
@@ -393,7 +389,8 @@ mod tests {
     };
 
     // Enter asks; the same Enter held answers nothing, a next one on the first button cleans
-    press(&mut a, &[KeyCode::Char('g'), KeyCode::Enter]);
+    press(&mut a, &FIRST);
+    press(&mut a, &[KeyCode::Enter]);
     row(&screen(&mut a, 100), "╭─ Clean containers? ─");
     assert_eq!(press(&mut a, &[KeyCode::Enter]), Action::None);
     assert!(a.window.is_some());
@@ -448,7 +445,8 @@ mod tests {
     assert!(!rows[2].goes.concat().contains("backups") && rows[1].goes.len() == 5);
 
     // more than 3 are named by the first 3
-    press(&mut a, &[KeyCode::Char('g'), KeyCode::Down, KeyCode::Enter]);
+    press(&mut a, &FIRST);
+    press(&mut a, &[KeyCode::Down, KeyCode::Enter]);
     assert_eq!(
       said(&a),
       "Clean images? 5 images will be deleted, freeing 282M: demo/built:1, nginx:alpine, \

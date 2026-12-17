@@ -1,5 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
-//! The VM tab: what `lodka status` shows, a row each, and the VM's state as its files say it.
+//! The VM tab: what `lodka status` shows, a row each, and the VM's state as its files say it;
+//! under them what takes its disk and what can go.
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -17,8 +18,8 @@ use super::widgets::{FOLDER, dim, faint, text, tilde, warn};
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings};
 use crate::{dockerd, proxy, share, ui};
 
-/// Cells of a row's label: with the gap after it, the column of the info panel's values.
-const LABEL: u16 = 8;
+/// Cells of a row's label, the longest the disk's `All of these`.
+const LABEL: u16 = 12;
 
 /// The VM, as its lock and its state file say.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -218,17 +219,22 @@ fn folder(share: &str) -> Option<PathBuf> {
 }
 
 impl App {
-  pub fn draw_vm(&mut self, f: &mut Frame, inner: Rect) {
-    let rows = self.info.fields(self.vm).into_iter().enumerate().map(|(i, x)| {
+  /// The tab's rows by their keys: the fields by their number, then the disk's.
+  pub fn vm_rows(&self) -> Vec<(String, Row<'static>)> {
+    let fields = self.info.fields(self.vm).into_iter().enumerate().map(|(i, x)| {
       let value = match self.busy.get(&i.to_string()) {
         Some(doing) => vec![faint(*doing)],
         None => x.value,
       };
 
-      Row::new(vec![Cell::from(faint(x.label)), Cell::from(Line::from(value))])
+      (i.to_string(), Row::new(vec![Cell::from(faint(x.label)), Cell::from(Line::from(value))]))
     });
 
-    let rows: Vec<Row> = rows.collect();
+    fields.chain(self.clean_rows()).collect()
+  }
+
+  pub fn draw_vm(&mut self, f: &mut Frame, inner: Rect) {
+    let rows = self.vm_rows().into_iter().map(|x| x.1).collect();
     self.draw_rows(f, inner, &[LABEL], vec![], rows);
   }
 }
@@ -267,19 +273,19 @@ mod tests {
   #[test]
   fn shows_what_status_shows() {
     let mut a = app();
-    press(&mut a, &[KeyCode::Char('6')]);
+    press(&mut a, &[KeyCode::Char('5')]);
     let rows = screen(&mut a, 100);
     let want = [
-      " State     ● running  up 3h 12m",
-      " CPUs      2",
-      " Memory    4 GiB",
-      " Disk      64 GiB, 3.2 GiB used",
-      " Rosetta   on",
-      " Proxy     none on the Mac",
-      " Folder    /Users/me, read-write, Library and dot names hidden",
-      " Folder    /private/tmp, read-write",
-      " Settings  /Users/me/.config/lodka/lodka.conf",
-      " Logs      /Users/me/.local/state/lodka/lodka.log",
+      " State         ● running  up 3h 12m",
+      " CPUs          2",
+      " Memory        4 GiB",
+      " Disk          64 GiB, 3.2 GiB used",
+      " Rosetta       on",
+      " Proxy         none on the Mac",
+      " Folder        /Users/me, read-write, Library and dot names hidden",
+      " Folder        /private/tmp, read-write",
+      " Settings      /Users/me/.config/lodka/lodka.conf",
+      " Logs          /Users/me/.local/state/lodka/lodka.log",
     ];
     for (i, x) in want.iter().enumerate() {
       assert_eq!(rows[2 + i].trim_end(), *x);
@@ -287,12 +293,10 @@ mod tests {
 
     assert!(rows[23].ends_with("──── ? ──"), "{}", rows[23]);
 
-    // one hand with the info panel: its labels' case and faint, the column of its values
+    // one hand with the info panel: its labels' case and faint
     press(&mut a, &[KeyCode::Char('2'), KeyCode::Char('i')]);
-    let panel = screen(&mut a, 100);
-    assert_eq!(row(&panel, " Image ").find("alpine"), rows[2].find("● running"));
     let label = cell_of(&mut a, " Image ", "Image").style();
-    press(&mut a, &[KeyCode::Char('6')]);
+    press(&mut a, &[KeyCode::Char('5')]);
     assert_eq!(cell_of(&mut a, "CPUs ", "CPUs").style(), label);
     press(&mut a, &[KeyCode::Down]);
     assert!(cell_of(&mut a, "State ", "State").modifier.contains(Modifier::DIM));
@@ -309,9 +313,9 @@ mod tests {
 
     // asleep, stopped, booting; no Rosetta, a proxy, a lodka.conf that doesn't read
     for (vm, want) in [
-      (Vm::Asleep, " State     ● asleep  for 3h 12m"),
-      (Vm::Stopped, " State     ○ stopped"),
-      (Vm::Starting, " State     ● starting"),
+      (Vm::Asleep, " State         ● asleep  for 3h 12m"),
+      (Vm::Stopped, " State         ○ stopped"),
+      (Vm::Starting, " State         ● starting"),
     ] {
       a.vm = vm;
       assert_eq!(screen(&mut a, 100)[2].trim_end(), want);
@@ -329,13 +333,13 @@ mod tests {
     );
     assert_eq!(color_of(&mut a, "Proxy ", "the Mac's, HTTP proxy.corp:3128"), TEXT);
     assert_eq!(color_of(&mut a, "Settings ", "lodka.conf: not a positive number"), Color::Red);
-    assert_eq!(row(&rows, " Folder ").trim_end(), " Folder    none");
+    assert_eq!(row(&rows, " Folder ").trim_end(), " Folder        none");
   }
 
   #[test]
   fn neither_starts_nor_stops_the_vm() {
     let mut a = app();
-    press(&mut a, &[KeyCode::Char('6')]);
+    press(&mut a, &[KeyCode::Char('5')]);
 
     // the VM sleeps by itself and goes with `lodka stop`: no key here stops or starts it
     for vm in [Vm::Up, Vm::Asleep, Vm::Starting, Vm::Stopped] {
@@ -361,7 +365,7 @@ mod tests {
     let mut a = app();
     a.info.shares = vec![format!("{}, read-only", dir.display()), "share x: no such folder".into()];
     a.info.files = [dir.join("data.img"), dir.join("lodka.conf"), dir.join("lodka.log")];
-    press(&mut a, &[KeyCode::Char('6')]);
+    press(&mut a, &[KeyCode::Char('5')]);
 
     // the state, a size and a folder that isn't one have nothing to show
     let rows = [

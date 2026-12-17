@@ -301,13 +301,11 @@ mod tests {
     assert_eq!(names(&a)[1..3], ["redis:alpine", "nginx:alpine"]);
     assert_eq!(head(&mut a), "AGE SIZE NAME ↓ USED BY");
 
-    // each tab has its own order; Cleanup and the VM none
+    // each tab has its own order; the VM none
     press(&mut a, &[KeyCode::Char('4')]);
     assert_eq!(head(&mut a), "AGE SIZE ↓ NAME USED BY MOUNTED AT");
-    let keys = [KeyCode::Char('5'), KeyCode::Char('s'), KeyCode::Char('6'), KeyCode::Char('S')];
-    press(&mut a, &keys);
+    press(&mut a, &[KeyCode::Char('5'), KeyCode::Char('s'), KeyCode::Char('S')]);
     assert_eq!(a.orders[Tab::Images as usize], (Sort::Name, true));
-    assert_eq!(a.orders[Tab::Cleanup as usize], (Sort::Size, false));
     assert_eq!(a.orders[Tab::Vm as usize], (Sort::Size, false));
   }
 
