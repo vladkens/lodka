@@ -195,8 +195,8 @@ enum What {
   /// In the waves to stop them, as Compose does: what depends on a service before it.
   Stop(Vec<Vec<String>>),
   Restart(Vec<String>),
-  /// Containers in such waves, and the networks of their project.
-  Remove(Vec<Vec<String>>, Option<String>),
+  /// Containers in such waves, the networks of their project, and volumes by name.
+  Remove(Vec<Vec<String>>, Option<String>, Vec<String>),
   /// A tag, or the id of an image without one.
   RemoveImage(String),
   RemoveVolume(String),
@@ -225,10 +225,14 @@ impl Job {
         waves.iter().try_for_each(|x| d.each(x, Docker::stop)).map(|()| String::new())
       }
       What::Restart(ids) => ids.iter().try_for_each(|x| d.restart(x)).map(|()| String::new()),
-      What::Remove(waves, project) => {
+      What::Remove(waves, project, volumes) => {
         waves.iter().try_for_each(|x| d.each(x, Docker::remove))?;
         project.iter().try_for_each(|x| d.remove_networks(x))?;
-        Ok(format!("Deleted {name}"))
+        volumes.iter().try_for_each(|x| d.remove_volume(x))?;
+        Ok(match volumes.len() {
+          0 => format!("Deleted {name}"),
+          n => format!("Deleted {name} with {n} {}", widgets::plural(n, "volume")),
+        })
       }
       What::RemoveImage(x) => d.remove_image(x).map(|()| format!("Deleted {name}")),
       What::RemoveVolume(x) => d.remove_volume(x).map(|()| format!("Deleted {name}")),
@@ -308,8 +312,8 @@ struct Hits {
   parts: Vec<(Part, Rect)>,
   heads: Vec<(Sort, Rect)>,
   rows: Rect,
-  /// The open window's buttons, which a click presses: the action's, then No's.
-  answers: [Rect; 2],
+  /// The open window's buttons, which a click presses: the jobs', then No's.
+  answers: Vec<Rect>,
   /// The open window, or the help.
   window: Rect,
 }
@@ -319,12 +323,14 @@ struct Hits {
 pub struct Window {
   /// What it asks, `Delete container?`, or what was not done, `Cannot delete`: no name in it.
   title: String,
-  /// What to know, in words; `{size}` in it is the size, lit.
+  /// What to know, in words; `{size}` and `{data}` in it are the sizes, lit.
   text: String,
   /// The size of what goes; empty until Docker measured it.
   size: String,
-  /// What its first button does, as the button says it; none in a notice.
-  job: Option<(&'static str, Job)>,
+  /// The size of what the second button deletes besides, as `size`.
+  data: String,
+  /// What its buttons do before No, as they say it; none in a notice.
+  jobs: Vec<(&'static str, Job)>,
   /// The selected button: the first, which does it, when it opens.
   button: usize,
 }
@@ -332,18 +338,30 @@ pub struct Window {
 impl Window {
   /// The question before `job`, which the button `verb` answers.
   pub fn ask(title: &str, text: String, size: String, verb: &'static str, job: Job) -> Window {
-    Window { title: title.into(), text, size, job: Some((verb, job)), button: 0 }
+    let (title, jobs) = (title.into(), vec![(verb, job)]);
+    Window { title, text, size, data: String::new(), jobs, button: 0 }
   }
 
   /// Why what a key asked for was not done.
   pub fn notice(title: &str, text: String) -> Window {
-    let size = String::new();
-    Window { title: title.into(), text, size, job: None, button: 0 }
+    let (size, data) = (String::new(), String::new());
+    Window { title: title.into(), text, size, data, jobs: vec![], button: 0 }
   }
 
-  /// The job it asks about.
+  /// Another button before No, `verb`, that does `job` instead.
+  pub fn or(mut self, verb: &'static str, job: Job) -> Window {
+    self.jobs.push((verb, job));
+    self
+  }
+
+  /// The job its first button does.
   fn what(&self) -> Option<&What> {
-    self.job.as_ref().map(|x| &x.1.what)
+    self.jobs.first().map(|x| &x.1.what)
+  }
+
+  /// The last button: No, or a notice's OK.
+  fn last(&self) -> usize {
+    self.jobs.len()
   }
 }
 
@@ -645,8 +663,13 @@ impl App {
 
   /// A window asked before the disk usage was read says the size now, of what it names.
   fn fill_size(&mut self) {
+    let data = match self.window.as_ref().and_then(|x| x.jobs.get(1)).map(|x| &x.1.what) {
+      Some(What::Remove(_, _, volumes)) => self.volumes_size(volumes),
+      _ => String::new(),
+    };
+
     let size = match self.window.as_ref().and_then(Window::what) {
-      Some(What::Remove(waves, _)) => containers::written(self.df.as_ref(), &waves.concat()),
+      Some(What::Remove(waves, ..)) => containers::written(self.df.as_ref(), &waves.concat()),
       Some(What::RemoveVolume(name)) => {
         let row = self.volume_rows().into_iter().find(|x| x.name == *name);
         row.and_then(|x| x.size).map(fmt_size).unwrap_or_default()
@@ -655,7 +678,7 @@ impl App {
     };
 
     if let Some(x) = &mut self.window {
-      x.size = size;
+      (x.size, x.data) = (size, data);
     }
   }
 
@@ -663,7 +686,7 @@ impl App {
   fn renew(&mut self) {
     if self.cleaning() && self.settled() {
       let button = self.window.as_ref().map_or(0, |x| x.button);
-      let keep = |x: Window| Window { button: button.min(usize::from(x.job.is_some())), ..x };
+      let keep = |x: Window| Window { button: button.min(x.last()), ..x };
       self.window = self.ask_clean().map(keep);
     }
   }
@@ -845,13 +868,13 @@ impl App {
 
     self.touch(now);
     if let Some(w) = &mut self.window {
-      let last = usize::from(w.job.is_some());
+      let last = w.last();
       match code {
         // each repeat of a held Enter holds the window again
         KeyCode::Enter if self.entered.is_some_and(|t| now.duration_since(t) < HELD) => {
           self.entered = Some(now)
         }
-        KeyCode::Enter if w.button == 0 => return self.answer(),
+        KeyCode::Enter if w.button < last => return self.answer(),
         KeyCode::Enter | KeyCode::Esc => self.window = None,
         KeyCode::Left => w.button = w.button.saturating_sub(1),
         KeyCode::Right => w.button = (w.button + 1).min(last),
@@ -933,8 +956,15 @@ impl App {
         return Action::None;
       }
 
+      let last = self.window.as_ref().map_or(0, Window::last);
       return match self.hits.answers.iter().position(|x| x.contains(at)) {
-        Some(0) => self.answer(),
+        Some(i) if i < last => {
+          if let Some(w) = &mut self.window {
+            w.button = i;
+          }
+
+          self.answer()
+        }
         None if self.hits.window.contains(at) => Action::None,
         _ => {
           self.window = None;
@@ -1095,9 +1125,9 @@ impl App {
 
   /// Opens a window, unless a job works on the rows it asks about already.
   fn open_window(&mut self, x: Option<Window>) {
-    let busy = |x: &Window| match &x.job {
-      Some((_, job)) => job.rows.iter().any(|row| self.busy.contains_key(row)),
-      None => false,
+    let busy = |x: &Window| {
+      let mut rows = x.jobs.iter().flat_map(|(_, job)| &job.rows);
+      rows.any(|row| self.busy.contains_key(row))
     };
 
     if let Some(x) = x.filter(|x| !busy(x)) {
@@ -1105,14 +1135,15 @@ impl App {
     }
   }
 
-  /// Enter in a window: does what it asks about, or closes a notice.
+  /// Enter in a window: does what its selected button says, or closes a notice.
   fn answer(&mut self) -> Action {
     if self.cleaning() && !self.settled() {
       self.msg = faint(cleanup::MEASURING);
       return Action::None;
     }
 
-    match self.window.take().and_then(|x| x.job) {
+    let picked = self.window.take().and_then(|x| x.jobs.into_iter().nth(x.button));
+    match picked {
       Some((_, job)) => Action::Job(job),
       None => Action::None,
     }
@@ -1407,21 +1438,18 @@ fn draw_help(f: &mut Frame, title: &str, keys: &[(&str, &str)]) -> Rect {
 
 /// A window, as dudl's dialog: a plain title, what to know in words with the size lit, the
 /// names it is about, the buttons. Returns where it is, and where its buttons are.
-fn draw_window(f: &mut Frame, x: &Window) -> (Rect, [Rect; 2]) {
+fn draw_window(f: &mut Frame, x: &Window) -> (Rect, Vec<Rect>) {
   let w = 60.min(f.area().width.saturating_sub(4));
   let room = usize::from(w).saturating_sub(6);
-  let size = if x.size.is_empty() { "…" } else { x.size.as_str() };
-  let sized = x.text.contains("{size}");
-  let lit = |row: String| match row.find(size).filter(|_| sized) {
-    Some(at) => Line::from(vec![
-      text(row[..at].to_string()),
-      Span::styled(size.to_string(), SIZE),
-      text(row[at + size.len()..].to_string()),
-    ]),
-    None => Line::from(text(row)),
-  };
-  let lines: Vec<Line> =
-    wrapped(&x.text.replace("{size}", size), room, 6).into_iter().map(lit).collect();
+  let shown = |x: &str| if x.is_empty() { "…".to_string() } else { x.to_string() };
+  let sizes: Vec<String> = [("{size}", &x.size), ("{data}", &x.data)]
+    .into_iter()
+    .filter(|(key, _)| x.text.contains(key))
+    .map(|(_, size)| shown(size))
+    .collect();
+
+  let said = x.text.replace("{size}", &shown(&x.size)).replace("{data}", &shown(&x.data));
+  let lines: Vec<Line> = wrapped(&said, room, 6).into_iter().map(|row| lit(&row, &sizes)).collect();
 
   let block = frame().title(left(vec![heading(x.title.clone())])).padding(Padding::new(2, 2, 1, 1));
   let n = lines.len() as u16;
@@ -1433,28 +1461,43 @@ fn draw_window(f: &mut Frame, x: &Window) -> (Rect, [Rect; 2]) {
 
   // as dudl's: centred below a blank row, 3 apart; the selected one a gray bar, the others
   // with dim brackets
-  let verb = x.job.as_ref().map(|j| j.0);
-  let labels: Vec<String> = match verb {
-    Some(v) => vec![format!("{}{}", v[..1].to_uppercase(), &v[1..]), "No".into()],
-    None => vec!["OK".into()],
-  };
+  let mut labels: Vec<String> =
+    x.jobs.iter().map(|(v, _)| format!("{}{}", v[..1].to_uppercase(), &v[1..])).collect();
+  labels.push(if x.jobs.is_empty() { "OK" } else { "No" }.into());
 
   let y = inner.y + n + 1;
   let wide = labels.iter().map(|x| x.len() as u16 + 7).sum::<u16>() - 3;
   let mut at = inner.x + inner.width.saturating_sub(wide) / 2;
-  let mut rects = [Rect::default(); 2];
+  let mut rects = vec![];
   for (i, label) in labels.iter().enumerate() {
     let line = match i {
       _ if i == x.button => Line::from(Span::styled(format!("[ {label} ]"), SELECTED)),
       _ => Line::from(vec![dim("[ "), faint(label.clone()), dim(" ]")]),
     };
 
-    rects[i] = Rect::new(at, y, label.len() as u16 + 4, 1).intersection(inner);
-    f.render_widget(line, rects[i]);
+    let rect = Rect::new(at, y, label.len() as u16 + 4, 1).intersection(inner);
+    f.render_widget(line, rect);
+    rects.push(rect);
     at += label.len() as u16 + 7;
   }
 
   (area, rects)
+}
+
+/// A row of a window's text with its sizes lit.
+fn lit(row: &str, sizes: &[String]) -> Line<'static> {
+  let mut spans = vec![];
+  let mut rest = row;
+  while let Some((at, size)) =
+    sizes.iter().filter_map(|x| Some((rest.find(x.as_str())?, x))).min_by_key(|x| x.0)
+  {
+    spans.push(text(rest[..at].to_string()));
+    spans.push(Span::styled(size.clone(), SIZE));
+    rest = &rest[at + size.len()..];
+  }
+
+  spans.push(text(rest.to_string()));
+  Line::from(spans)
 }
 
 // MARK: The loop
@@ -1742,8 +1785,9 @@ pub mod tests {
   /// What the open window says: its title, then its words.
   pub fn said(a: &App) -> String {
     let Some(x) = &a.window else { return String::new() };
-    let size = if x.size.is_empty() { "…" } else { x.size.as_str() };
-    format!("{} {}", x.title, x.text.replace("{size}", size))
+    let shown = |x: &str| if x.is_empty() { "…".to_string() } else { x.to_string() };
+    let text = x.text.replace("{size}", &shown(&x.size)).replace("{data}", &shown(&x.data));
+    format!("{} {text}", x.title)
   }
 
   /// The name of the selected row.
@@ -2624,7 +2668,7 @@ pub mod tests {
     assert_eq!(said, "");
 
     // a delete says what went; a project's networks go after its containers
-    let (n, said) = run(job(What::Remove(vec![ids(&["a"])], None), "old"));
+    let (n, said) = run(job(What::Remove(vec![ids(&["a"])], None, vec![]), "old"));
     assert_eq!(
       (said.as_str(), since(n)),
       (
@@ -2632,7 +2676,7 @@ pub mod tests {
         ["POST /containers/a/stop", "DELETE /containers/a"].map(String::from).to_vec()
       )
     );
-    let (n, said) = run(job(What::Remove(vec![ids(&["a"])], Some("shop".into())), "shop"));
+    let (n, said) = run(job(What::Remove(vec![ids(&["a"])], Some("shop".into()), vec![]), "shop"));
     let asked = since(n);
     assert_eq!((said.as_str(), asked.len()), ("Deleted shop", 4));
     assert!(
@@ -2669,7 +2713,7 @@ pub mod tests {
     let (oops, stopped) = (b"HTTP/1.1 500 Oops\r\n\r\n".to_vec(), empty("304 Not Modified"));
     let f =
       fake(vec![("DELETE /containers/", no), ("POST /containers/c/", oops), ("POST ", stopped)]);
-    let x = job(What::Remove(vec![ids(&["a", "b"])], Some("shop".into())), "shop");
+    let x = job(What::Remove(vec![ids(&["a", "b"])], Some("shop".into()), vec![]), "shop");
     let e = x.run(&f.docker).unwrap_err();
     assert_eq!(
       (x.verb(), e.to_string().as_str()),

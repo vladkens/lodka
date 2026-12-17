@@ -120,7 +120,8 @@ impl App {
     (Some(stats.iter().map(|x| x.0.mem).sum()), cpu)
   }
 
-  /// The window before the selected project's containers and network go; its volumes stay.
+  /// The window before the selected project's containers and network go, and its volumes if
+  /// asked.
   pub fn ask_project(&self) -> Option<Window> {
     let (name, all) = self.picked()?;
     let ids: Vec<String> = all.iter().map(|x| x.id.clone()).collect();
@@ -129,12 +130,13 @@ impl App {
     let them = if n == 1 { "its container".to_string() } else { format!("its {n} containers") };
     let stopped = if all.iter().any(|x| x.up()) { "stopped and " } else { "" };
     let text = format!(
-      "{name}: {them} will be {stopped}deleted with the {{size}} they wrote, and its network. Its volumes stay."
+      "{name}: {them} will be {stopped}deleted with the {{size}} they wrote, and its network."
     );
 
     let waves = docker::waves(&all).into_iter().rev().collect();
-    let job = self.job(What::Remove(waves, Some(name.clone())), &name)?;
-    Some(Window::ask("Delete project?", text, size, "delete", job))
+    let job = self.job(What::Remove(waves, Some(name.clone()), vec![]), &name)?;
+    let x = Window::ask("Delete project?", text, size, "delete", job);
+    Some(self.with_volumes(x, &all, Some(&name)))
   }
 
   pub fn draw_projects(&mut self, f: &mut Frame, inner: Rect) {
@@ -284,7 +286,7 @@ mod tests {
     let order = ids(&a, &["shop-db-1", "shop-api-1", "shop-web-1"]);
     assert_eq!(job(&mut a, &[KeyCode::Enter]).what, What::Restart(order.clone()));
 
-    // `d` deletes them and the project's network, its volumes stay
+    // `d` deletes them and the project's network; its volumes too on the second button
     press(&mut a, &[KeyCode::Char('d')]);
     let asked = said(&a);
     assert!(
@@ -293,9 +295,14 @@ mod tests {
       ),
       "{asked}"
     );
-    assert!(asked.ends_with(" they wrote, and its network. Its volumes stay."), "{asked}");
+    let volumes = " they wrote, and its network. With volumes, shop_dbdata goes too, freeing ";
+    assert!(asked.contains(volumes), "{asked}");
     let x = job(&mut a, &[KeyCode::Enter]);
-    assert_eq!(x.what, What::Remove(waves, Some("shop".into())));
+    assert_eq!(x.what, What::Remove(waves.clone(), Some("shop".into()), vec![]));
+    let x = job(&mut a, &[KeyCode::Char('d'), KeyCode::Right, KeyCode::Enter]);
+    let dbdata = vec!["shop_dbdata".to_string()];
+    assert_eq!(x.what, What::Remove(waves, Some("shop".into()), dbdata));
+    assert!(x.rows.ends_with(&["shop".into(), "shop_dbdata".into()]));
 
     // stopped, space starts them without asking; `c` copies the name
     for c in a.containers.iter_mut() {

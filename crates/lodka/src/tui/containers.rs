@@ -127,9 +127,10 @@ impl App {
     rows.push(self.sel().to_string());
     rows.dedup();
     let waves = docker::waves(&all).into_iter().rev().collect();
-    let job = What::Remove(waves, None);
+    let job = What::Remove(waves, None, vec![]);
     let job = Job { what: job, name: name.clone(), rows };
-    Some(Window::ask("Delete container?", text, size, "delete", job))
+    let x = Window::ask("Delete container?", text, size, "delete", job);
+    Some(self.with_volumes(x, &all, None))
   }
 
   /// The selected row's folder on the Mac: its project's, else the first folder mounted in the
@@ -656,12 +657,17 @@ mod tests {
     press(&mut a, &[KeyCode::Char('G'), KeyCode::Up]);
     press(&mut a, &[KeyCode::Char('d')]);
     assert!(a.sized());
-    assert_eq!(said(&a), "Delete container? old will be deleted with the 8K it wrote.");
+    assert_eq!(
+      said(&a),
+      "Delete container? old will be deleted with the 8K it wrote. With volumes, fbffef0b363d \
+       goes too, freeing 0B."
+    );
     let rows = screen(&mut a, 100);
     for x in [
       "╭─ Delete container? ─",
-      "│  old will be deleted with the 8K it wrote. ",
-      "│                   [ Delete ]   [ No ]                    │",
+      "│  old will be deleted with the 8K it wrote. With ",
+      "│  volumes, fbffef0b363d goes too, freeing 0B. ",
+      "│          [ Delete ]   [ With volumes ]   [ No ]          │",
     ] {
       row(&rows, x);
     }
@@ -685,21 +691,36 @@ mod tests {
     assert_eq!(press(&mut a, &[KeyCode::Down, KeyCode::Up, KeyCode::Tab]), Action::None);
     assert!(a.window.is_some() && !a.help && a.picked().unwrap().0 == "old");
 
-    // yes: Enter on the first button
+    // yes: Enter on the first button; its volume stays
     let old = a.picked().unwrap().1[0].id.clone();
     let (what, name, rows) = job(&mut a, &[KeyCode::Enter]);
     assert_eq!(
       (what, name.as_str(), rows),
-      (What::Remove(vec![vec![old]], None), "old", vec!["old".to_string()])
+      (What::Remove(vec![vec![old.clone()]], None, vec![]), "old", vec!["old".to_string()])
     );
     assert!(a.window.is_none());
 
-    // one that runs is stopped first, which the window says
+    // the second deletes the volume too, the third nothing
+    let volume = a.volumes.iter().find(|x| x.name.starts_with("fbffef")).unwrap().name.clone();
+    press(&mut a, &[KeyCode::Char('d'), KeyCode::Right]);
+    let (what, _, rows) = job(&mut a, &[KeyCode::Enter]);
+    let with = What::Remove(vec![vec![old]], None, vec![volume.clone()]);
+    assert_eq!((&what, rows), (&with, vec!["old".to_string(), volume]));
+    press(&mut a, &[KeyCode::Char('d')]);
+    screen(&mut a, 100);
+    let at = a.hits.answers[1].as_position();
+    assert!(matches!(click(&mut a, LEFT, at), Action::Job(x) if x.what == with));
+    press(&mut a, &[KeyCode::Char('d'), KeyCode::Right, KeyCode::Right, KeyCode::Right]);
+    assert_eq!(press(&mut a, &[KeyCode::Enter]), Action::None);
+    assert!(a.window.is_none());
+
+    // one that runs is stopped first, which the window says; with no volume, two buttons
     press(&mut a, &[KeyCode::Down, KeyCode::Char('d')]);
     assert_eq!(
       said(&a),
       "Delete container? sick will be stopped and deleted with the 4K it wrote."
     );
+    row(&screen(&mut a, 100), "[ Delete ]   [ No ]");
   }
 
   #[test]
@@ -707,7 +728,7 @@ mod tests {
     let mut a = app();
     press(&mut a, &[KeyCode::Char('G'), KeyCode::Char('d')]);
     let rows = screen(&mut a, 100);
-    let [yes, no] = a.hits.answers.map(|x| x.as_position());
+    let [yes, no] = [0, 1].map(|i| a.hits.answers[i].as_position());
     let at = |x: Position, n: usize| -> String {
       rows[usize::from(x.y)].chars().skip(usize::from(x.x)).take(n).collect()
     };

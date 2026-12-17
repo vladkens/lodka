@@ -7,7 +7,7 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::{Cell, Row};
 
-use super::docker::{Container, Volume};
+use super::docker::{Container, PROJECT, Volume};
 use super::images::{AGE, LONG, SIZE, USED, in_use};
 use super::widgets::{
   DASH, GAP, dim, faint, fmt_age, fmt_size, several, shorten, shorten_end, text,
@@ -84,6 +84,47 @@ impl App {
     }
 
     out
+  }
+
+  /// The volumes that can go with `all`, as no other container uses them: those they mount, and
+  /// those Compose made for `project`. By name.
+  pub fn their_volumes(&self, all: &[&Container], project: Option<&str>) -> Vec<VolumeRow> {
+    let theirs = |name: &String| all.iter().any(|c| c.name() == name);
+    let made = |name: &str| {
+      let made_for = |x: &Volume| x.labels.get(PROJECT).map(String::as_str) == project;
+      project.is_some() && self.volumes.iter().any(|x| x.name == name && made_for(x))
+    };
+
+    let mut out: Vec<VolumeRow> = self.volume_rows();
+    out.retain(|x| (made(&x.name) || x.used.iter().any(theirs)) && x.used.iter().all(theirs));
+    out.sort_by_cached_key(|x| (x.anonymous, x.name.to_lowercase()));
+    out
+  }
+
+  /// The size of the volumes of these names together; empty until dockerd measured them all.
+  pub fn volumes_size(&self, names: &[String]) -> String {
+    let rows = self.volume_rows();
+    let size = |name: &String| rows.iter().find(|x| x.name == *name).and_then(|x| x.size);
+    names.iter().map(size).sum::<Option<u64>>().map(fmt_size).unwrap_or_default()
+  }
+
+  /// A delete's window with a second button that deletes the volumes of `all` too, when they
+  /// have some no other container uses.
+  pub fn with_volumes(&self, x: Window, all: &[&Container], project: Option<&str>) -> Window {
+    let volumes = self.their_volumes(all, project);
+    let Some((_, job)) = x.jobs.first().filter(|_| !volumes.is_empty()) else { return x };
+
+    let names: Vec<String> = volumes.iter().map(|x| x.name.clone()).collect();
+    let mut job = job.clone();
+    if let What::Remove(_, _, x) = &mut job.what {
+      x.clone_from(&names);
+    }
+
+    job.rows.extend(names.iter().cloned());
+    let labels: Vec<&str> = volumes.iter().map(VolumeRow::label).collect();
+    let text = format!("{} {}", x.text, going(&labels));
+    let data = self.volumes_size(&names);
+    Window { text, data, ..x }.or("with volumes", job)
   }
 
   /// The window before a volume goes with its data; one a container uses says which instead.
@@ -171,6 +212,20 @@ impl App {
     let sorts = sorts.into_iter().zip(shown).filter(|x| x.1).map(|x| x.0);
     self.hits.heads = sorts.zip(cols).filter_map(|(x, r)| Some((x?, r))).collect();
   }
+}
+
+/// What a delete's second button deletes besides: `With volumes, shop_dbdata goes too, freeing
+/// {data}.`
+fn going(names: &[&str]) -> String {
+  let list = match names {
+    [] => String::new(),
+    [one] => one.to_string(),
+    [rest @ .., last] if rest.len() < 3 => format!("{} and {last}", rest.join(", ")),
+    [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
+  };
+
+  let go = if names.len() == 1 { "goes" } else { "go" };
+  format!("With volumes, {list} {go} too, freeing {{data}}.")
 }
 
 #[cfg(test)]
@@ -303,5 +358,43 @@ mod tests {
     let What::RemoveVolume(name) = job.what else { panic!() };
     assert!(name.len() == 64 && name.starts_with("fbffef0b363d") && job.name == "fbffef0b363d");
     assert_eq!(press(&mut a, &[KeyCode::Char('c')]), Action::Copy(name));
+  }
+
+  #[test]
+  fn a_delete_takes_the_volumes_no_one_else_uses() {
+    let mut a = app();
+    let mut spare = a.volumes.iter().find(|x| x.name == "shop_dbdata").unwrap().clone();
+    spare.name = "shop_spare".into();
+    a.volumes.push(spare);
+    let names = |a: &App, of: &[&str], project| {
+      let all: Vec<&Container> = a.containers.iter().filter(|c| of.contains(&c.name())).collect();
+      a.their_volumes(&all, project).into_iter().map(|x| x.name).collect::<Vec<_>>()
+    };
+
+    // those it mounts, a folder not; a project's own Compose made even if none mounts them
+    let shop = ["shop-web-1", "shop-db-1", "shop-api-1"];
+    assert_eq!(names(&a, &["shop-db-1"], None), ["shop_dbdata"]);
+    assert!(names(&a, &["shop-web-1"], None).is_empty());
+    assert_eq!(names(&a, &shop, Some("shop")), ["shop_dbdata", "shop_spare"]);
+    assert_eq!(names(&a, &shop, Some("other")), ["shop_dbdata"]);
+
+    // not one another container uses too
+    let mounts = a.containers.iter().find(|c| c.name() == "shop-db-1").unwrap().mounts.clone();
+    a.containers.iter_mut().find(|c| c.name() == "notes").unwrap().mounts = mounts;
+    assert!(names(&a, &["shop-db-1"], None).is_empty());
+    assert_eq!(names(&a, &shop, Some("shop")), ["shop_spare"]);
+
+    // the text names a few, then counts
+    let all = ["a", "b", "c", "d", "e"];
+    let said: Vec<String> = [1, 2, 3, 5].map(|n| going(&all[..n])).into();
+    assert_eq!(
+      said,
+      [
+        "With volumes, a goes too, freeing {data}.",
+        "With volumes, a and b go too, freeing {data}.",
+        "With volumes, a, b and c go too, freeing {data}.",
+        "With volumes, a, b and 3 more go too, freeing {data}.",
+      ]
+    );
   }
 }
