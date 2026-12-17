@@ -128,8 +128,8 @@ impl App {
   }
 
   /// A key on the page: a number, Tab or Back Tab shows a part; Esc lets go of the logs'
-  /// selection, then closes the page; the rest go to the part shown.
-  pub fn page_keys(&mut self, code: KeyCode) -> Action {
+  /// selection, then closes the page; the rest go to the part shown, with Shift held or not.
+  pub fn page_keys(&mut self, code: KeyCode, shift: bool) -> Action {
     self.msg = Span::default();
     let at = PARTS.iter().position(|x| x.0 == self.inside.part).unwrap_or(0);
     let part = match code {
@@ -150,7 +150,7 @@ impl App {
         self.logs = None;
         Action::None
       }
-      None if on_logs => logs.handle_key(code),
+      None if on_logs => logs.handle_key(code, shift),
       None => self.page_key(code),
     };
 
@@ -454,7 +454,7 @@ fn info_sheet(c: &Container, x: &Inspect, room: usize) -> Sheet {
 mod tests {
   use std::time::{Duration, Instant};
 
-  use ratatui::crossterm::event::{KeyCode, MouseButton, MouseEventKind};
+  use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
   use ratatui::layout::Position;
 
   use super::super::docker::tests::recorded;
@@ -668,6 +668,38 @@ mod tests {
     assert_eq!(press(&mut a, &[KeyCode::Char('c')]), Action::None);
     press(&mut a, &[KeyCode::Esc]);
     assert!(a.logs.is_none());
+  }
+
+  #[test]
+  fn logs_lines_are_selected_with_the_keys() {
+    let (mut a, _f, t) = opened();
+    settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.read));
+    let rows = screen_of_height(&mut a, 200, 12);
+    let line = |rows: &[String], y: usize| rows[y].trim().to_string();
+    let copy = |a: &mut App| press(a, &[KeyCode::Char('c')]);
+
+    // the first arrow selects the last line on screen, the next ones move it
+    press(&mut a, &[KeyCode::Up]);
+    assert_eq!(copy(&mut a), Action::Copy(line(&rows, 10)));
+    press(&mut a, &[KeyCode::Up, KeyCode::Up, KeyCode::Down]);
+    assert_eq!(copy(&mut a), Action::Copy(line(&rows, 9)));
+
+    // with Shift they take the selection on from where it started; without, it is a line again
+    let shift = |a: &mut App, code| a.handle_key(KeyEvent::new(code, KeyModifiers::SHIFT), t);
+    shift(&mut a, KeyCode::Up);
+    shift(&mut a, KeyCode::Up);
+    let three = [7, 8, 9].map(|y| line(&rows, y)).join("\n");
+    assert_eq!(copy(&mut a), Action::Copy(three));
+    press(&mut a, &[KeyCode::Down]);
+    assert_eq!(copy(&mut a), Action::Copy(line(&rows, 8)));
+
+    // past the screen's edge the view goes with it; `g` and `G` take it to the first and last
+    press(&mut a, &[KeyCode::Up; 30]);
+    let rows = screen_of_height(&mut a, 200, 12);
+    assert_eq!(copy(&mut a), Action::Copy(line(&rows, 1)));
+    press(&mut a, &[KeyCode::Char('G')]);
+    let rows = screen_of_height(&mut a, 200, 12);
+    assert_eq!(copy(&mut a), Action::Copy(line(&rows, 10)));
   }
 
   #[test]

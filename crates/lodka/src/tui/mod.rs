@@ -848,7 +848,7 @@ impl App {
     }
 
     if self.logs.is_some() {
-      let action = self.page_keys(code);
+      let action = self.page_keys(code, key.modifiers.contains(KeyModifiers::SHIFT));
       // back at the end of logs that ended above: their container may run again
       self.follow_logs();
       return action;

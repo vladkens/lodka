@@ -502,6 +502,43 @@ impl Logs {
     }
   }
 
+  /// Moves the selected line by `by` lines, and the view to it; with `extend` the selection's
+  /// start stays. With none, the last line on screen is selected first.
+  fn step(&mut self, by: isize, extend: bool) {
+    self.settle();
+    let Some(last) = self.text.rows.len().checked_sub(1) else { return };
+    let Some((from, to)) = self.picked else {
+      self.picked = self.screen().2.checked_sub(1).map(|x| (x, x));
+      return;
+    };
+
+    let to = to.saturating_add_signed(by).min(last);
+    self.picked = Some((if extend { from } else { to }, to));
+    self.reveal(to);
+  }
+
+  /// Moves the view the least that shows line `i` whole: from its start when it is above the
+  /// view or longer than the screen, else to its end on the last row.
+  fn reveal(&mut self, i: usize) {
+    let (view, h) = ((self.top, self.sub), self.height(i));
+    (self.top, self.sub) = if (i, 0) < view {
+      (i, 0)
+    } else if h >= self.page {
+      view.max((i, 0))
+    } else {
+      let (mut top, mut rows) = (i, h);
+      while rows < self.page && top > 0 {
+        top -= 1;
+        rows += self.height(top);
+      }
+
+      view.max((top, rows.saturating_sub(self.page)))
+    };
+
+    self.clamp();
+    self.follow = (self.top, self.sub) == self.last();
+  }
+
   /// Lets go of the selection; whether there was one.
   pub fn unpick(&mut self) -> bool {
     self.picked.take().is_some()
@@ -533,17 +570,24 @@ impl Logs {
     }
   }
 
-  /// Moves through the logs on a key; `true` when the key goes back to the list.
-  pub fn handle_key(&mut self, code: KeyCode) -> Action {
+  /// A key on the logs. The arrows move the selected line, the first time from the last one on
+  /// screen; with Shift they take the selection on from where it started. While a line is
+  /// selected, a page and `g`/`G` move it too; else they move the view.
+  pub fn handle_key(&mut self, code: KeyCode, shift: bool) -> Action {
     let page = self.page.max(1) as isize;
+    let picked = self.picked.is_some();
     self.moved();
     match code {
       KeyCode::Char('c') => return self.copied().map_or(Action::None, Action::Copy),
       // the rows change: the view stays on its line
       KeyCode::Char('w') => (self.wraps, self.wide, self.sub) = (!self.wraps, usize::MAX, 0),
       KeyCode::Char('t') => (self.times, self.wide, self.sub) = (!self.times, usize::MAX, 0),
-      KeyCode::Up | KeyCode::Char('k') => self.scroll(-1),
-      KeyCode::Down | KeyCode::Char('j') => self.scroll(1),
+      KeyCode::Up | KeyCode::Char('k') => self.step(-1, shift),
+      KeyCode::Down | KeyCode::Char('j') => self.step(1, shift),
+      KeyCode::PageUp if picked => self.step(-page, shift),
+      KeyCode::PageDown if picked => self.step(page, shift),
+      KeyCode::Char('g') if picked => self.step(isize::MIN, false),
+      KeyCode::Char('G') if picked => self.step(isize::MAX, false),
       KeyCode::PageUp => self.scroll(-page),
       KeyCode::PageDown => self.scroll(page),
       KeyCode::Char('g') => {
@@ -1175,7 +1219,7 @@ mod tests {
     x.pump();
     assert!(matches!(x.older, Older::Asked(_)));
     failed(&mut x);
-    x.handle_key(KeyCode::Char('g'));
+    x.handle_key(KeyCode::Char('g'), false);
     assert!(matches!(x.older, Older::Maybe));
   }
 
@@ -1200,21 +1244,20 @@ mod tests {
     assert!(shown(&mut x, 60, 12)[10].starts_with(" line 101 "));
 
     // a move up stops it; the lines that come wait below, `G` is the way back to them
-    assert!(x.handle_key(KeyCode::Up) == Action::None && !x.follow);
+    x.scroll(-1);
+    assert!(!x.follow);
     feed(&mut x, b"line 102\nline 103\n");
     let rows = shown(&mut x, 60, 12);
     assert!(rows[1].starts_with(" line 91 ") && rows[11].starts_with("── lines 91–100 of 103 ──"));
     assert!(rows[11].ends_with("── time | wrap | G end | esc close ──"), "{}", rows[11]);
+    // nothing selected, a page and `g` move the view
     for (key, top) in [
-      (KeyCode::Char('k'), 90),
-      (KeyCode::PageUp, 80),
-      (KeyCode::PageDown, 90),
-      (KeyCode::Char('j'), 91),
+      (KeyCode::PageUp, 81),
+      (KeyCode::PageDown, 91),
       (KeyCode::Char('g'), 1),
-      (KeyCode::Up, 1),
-      (KeyCode::Down, 2),
+      (KeyCode::PageDown, 11),
     ] {
-      assert_eq!(x.handle_key(key), Action::None);
+      assert_eq!(x.handle_key(key, false), Action::None);
       assert!(
         shown(&mut x, 60, 12)[1].starts_with(&format!(" line {top} ")) && !x.follow,
         "{key:?}"
@@ -1222,7 +1265,7 @@ mod tests {
     }
 
     // `G`, or a move down to the end, follows again
-    x.handle_key(KeyCode::Char('G'));
+    x.handle_key(KeyCode::Char('G'), false);
     feed(&mut x, b"line 104\n");
     assert!(shown(&mut x, 60, 12)[10].starts_with(" line 104 ") && x.follow);
     x.scroll(-3);
@@ -1230,7 +1273,7 @@ mod tests {
     x.scroll(3);
     feed(&mut x, b"line 105\n");
     assert!(shown(&mut x, 60, 12)[10].starts_with(" line 105 ") && x.follow);
-    x.handle_key(KeyCode::PageDown);
+    x.handle_key(KeyCode::PageDown, false);
     assert!(x.follow);
 
     // nothing is selected: `c` copies nothing, and the other keys do nothing
@@ -1245,7 +1288,7 @@ mod tests {
       KeyCode::Char(' '),
       KeyCode::Char('?'),
     ] {
-      assert_eq!(x.handle_key(key), Action::None, "{key:?}");
+      assert_eq!(x.handle_key(key, false), Action::None, "{key:?}");
     }
   }
 
@@ -1258,13 +1301,13 @@ mod tests {
     assert_eq!((rows[1].trim_end(), rows[2].trim_end()), (" one", " two"));
 
     // `t`: the time Docker took each line at, dim, to the millisecond, in the Mac's zone
-    x.handle_key(KeyCode::Char('t'));
+    x.handle_key(KeyCode::Char('t'), false);
     let rows = shown(&mut x, 40, 6);
     assert_eq!(rows[1].trim_end(), format!(" {}.005 one", fmt_time(one, true)));
     assert_eq!(rows[2].trim_end(), format!(" {}.000 two", fmt_time(two, true)));
     let buf = drawn(&mut x, 40, 6);
     assert_eq!((buf[(1, 1)].fg, buf[(25, 1)].fg), (DIM, Color::Reset));
-    x.handle_key(KeyCode::Char('t'));
+    x.handle_key(KeyCode::Char('t'), false);
     assert_eq!(shown(&mut x, 40, 6)[1].trim_end(), " one");
 
     // `w`: a long line is cut at the edge instead of wrapped, and again
@@ -1275,9 +1318,9 @@ mod tests {
       rows[1..4].iter().map(|x| x.trim_end_matches([' ', '┃']).to_string()).collect()
     };
     assert_eq!(lines(&mut x), [" took a long while to", " answer", " last"]);
-    x.handle_key(KeyCode::Char('w'));
+    x.handle_key(KeyCode::Char('w'), false);
     assert_eq!(lines(&mut x), [" short", " GET /orders/1 200 too", " last"]);
-    x.handle_key(KeyCode::Char('w'));
+    x.handle_key(KeyCode::Char('w'), false);
     assert_eq!(lines(&mut x), [" took a long while to", " answer", " last"]);
   }
 
@@ -1304,13 +1347,13 @@ mod tests {
     // rows scroll one by one into a wrapped line; the end stays at the bottom
     let rows = shown(&mut x, 23, 4);
     assert!(rows[1].starts_with(" answer ") && rows[2].starts_with(" last "), "{rows:#?}");
-    x.handle_key(KeyCode::Up);
+    x.scroll(-1);
     let rows = shown(&mut x, 23, 4);
     assert!(
       rows[1].starts_with(" took a long while to") && rows[2].starts_with(" answer "),
       "{rows:#?}"
     );
-    x.handle_key(KeyCode::Char('g'));
+    x.handle_key(KeyCode::Char('g'), false);
     assert!(shown(&mut x, 23, 4)[1].starts_with(" short "));
 
     // tiny and empty, nothing breaks
@@ -1417,7 +1460,7 @@ mod tests {
     assert!(!x.follow && text(&x)[0] == "line 501" && text(&x)[1999] == "line 2500");
 
     // `g` goes to the first line Docker has, through those that come meanwhile
-    x.handle_key(KeyCode::Char('g'));
+    x.handle_key(KeyCode::Char('g'), false);
     assert!(shown(&mut x, 60, 12)[1].starts_with(" line 501 "));
     pump(&mut x, 2500);
     let rows = shown(&mut x, 60, 12);
@@ -1546,13 +1589,13 @@ mod tests {
     assert_eq!(a.logs.as_ref().map(|x| x.text.rows.len()), Some(12));
 
     // one who reads above the end keeps the place, whatever the container does meanwhile
-    press(&mut a, &[KeyCode::Up, KeyCode::Up]);
+    press(&mut a, &[KeyCode::PageUp]);
     let place = |a: &App| a.logs.as_ref().map(|x| (x.follow, x.top, x.text.rows.len()));
     let before = place(&a);
     let same = (a.containers.clone(), a.images.clone(), a.volumes.clone());
     a.take(Msg::Lists(Ok(same)), t);
     assert_eq!((streams(&f), place(&a)), (2, before));
-    assert_eq!(before, Some((false, 9, 12)));
+    assert_eq!(before, Some((false, 10, 12)));
 
     // and reads on with `G`
     press(&mut a, &[KeyCode::Char('G')]);
