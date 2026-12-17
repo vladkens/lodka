@@ -1,7 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! What the person chose in the UI that its next run keeps: the logs' wrap and times, each
-//! tab's sorted column and order. Kept in a file of the state folder, `key = value` lines as
-//! lodka.conf has, of what differs from the defaults.
+//! tab's sorted column and order. Kept in `ui.conf` beside lodka.conf, `key = value` lines as
+//! it has, of what differs from the defaults.
 
 use std::path::Path;
 use std::{fs, io};
@@ -270,7 +270,7 @@ mod tests {
     assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
 
     // a folder that can't be made
-    assert!(x.save(Path::new("/dev/null/lodka/ui")).is_err());
+    assert!(x.save(Path::new("/dev/null/lodka/ui.conf")).is_err());
     fs::remove_dir_all(&dir).unwrap();
   }
 

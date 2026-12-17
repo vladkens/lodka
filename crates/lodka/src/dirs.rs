@@ -25,8 +25,7 @@ pub fn data_dir() -> PathBuf {
   xdg("XDG_DATA_HOME", ".local/share")
 }
 
-/// What the running VM writes: logs, its lock, its address, the Docker socket; and what the
-/// terminal UI keeps of the person's choices.
+/// What the running VM writes: logs, its lock, its address, the Docker socket.
 pub fn state_dir() -> PathBuf {
   xdg("XDG_STATE_HOME", ".local/state")
 }
@@ -176,9 +175,10 @@ pub fn docker_sock() -> PathBuf {
   state_dir().join("docker.sock")
 }
 
-/// What the person chose in the terminal UI that its next run keeps (tui/choices.rs).
+/// What the person chose in the terminal UI that its next run keeps (tui/choices.rs), beside
+/// lodka.conf: the UI writes it, lodka.conf is the person's.
 pub fn ui_file() -> PathBuf {
-  state_dir().join("ui")
+  config_dir().join("ui.conf")
 }
 
 /// The Mac's SSH agent that containers get: the `SSH_AUTH_SOCK` of the last `lodka start`, as its
