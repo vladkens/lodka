@@ -696,7 +696,7 @@ impl App {
     let size = match self.window.as_ref().and_then(Window::what) {
       Some(What::Remove(waves, ..)) => containers::written(self.df.as_ref(), &waves.concat()),
       Some(What::RemoveVolume(name)) => {
-        let row = self.volume_rows().into_iter().find(|x| x.name == *name);
+        let row = self.all_volume_rows().into_iter().find(|x| x.name == *name);
         row.and_then(|x| x.size).map(fmt_size).unwrap_or_default()
       }
       _ => return,
