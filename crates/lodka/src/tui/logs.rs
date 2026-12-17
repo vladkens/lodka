@@ -1,9 +1,9 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! A container's logs over the screen: the last lines at once, new ones following while the view
 //! is at the end, older ones read as the view nears the first one it has; the colors a program
-//! wrote are kept in the terminal's own palette. The view, its keys and its wrapping are those
-//! of the file viewer of vladkens/dudl (MIT License),
-//! https://github.com/vladkens/dudl/blob/main/src/view.rs.
+//! wrote are kept in the terminal's own palette. A text that is all there at once, as a step of
+//! an image, shows in the same view. The view, its keys and its wrapping are those of the file
+//! viewer of vladkens/dudl (MIT License), https://github.com/vladkens/dudl/blob/main/src/view.rs.
 
 use std::collections::VecDeque;
 use std::io::{self, Read};
@@ -203,8 +203,8 @@ pub struct Logs {
   /// What the stream's thread read.
   rx: Receiver<Got>,
   /// The stream's connection, shut when it ends or the view closes: an open one keeps the VM
-  /// awake.
-  stream: UnixStream,
+  /// awake. None for a text read at once.
+  stream: Option<UnixStream>,
   /// Docker closed the stream: the container stopped, or was stopped all along.
   ended: bool,
   failed: Option<String>,
@@ -230,8 +230,9 @@ pub struct Logs {
   /// is at first: one line a row reads down faster.
   wraps: bool,
   /// Each line starts with the time Docker took it: a program's own time, if it writes one,
-  /// may be another.
+  /// may be another. `timed`: the lines have times.
   times: bool,
+  timed: bool,
   /// The lines selected: the one a click started on, and the one the mouse took it to.
   picked: Option<(usize, usize)>,
   /// The line on each row of the screen, and where the rows are, in the last frame.
@@ -332,10 +333,20 @@ impl Logs {
     let s = d.dial()?;
     let stream = s.try_clone()?;
     let rx = read(d.clone(), s, id.to_string(), None);
-    Ok(Logs::new(d, id, name, rx, stream))
+    Ok(Logs::new(d, id, name, rx, Some(stream)))
   }
 
-  fn new(d: &Docker, id: &str, name: &str, rx: Receiver<Got>, stream: UnixStream) -> Logs {
+  /// A text that is all there is, from its first line: no times, nothing to read on.
+  pub fn fixed(d: &Docker, name: &str, text: &str) -> Logs {
+    let (_, rx) = mpsc::sync_channel(0);
+    let mut x = Logs::new(d, "", name, rx, None);
+    x.text.feed(&(None, format!("{text}\n").into_bytes()));
+    (x.read, x.ended, x.older) = (true, true, Older::None);
+    (x.follow, x.timed) = (false, false);
+    x
+  }
+
+  fn new(d: &Docker, id: &str, name: &str, rx: Receiver<Got>, stream: Option<UnixStream>) -> Logs {
     Logs {
       id: id.into(),
       name: name.into(),
@@ -357,6 +368,7 @@ impl Logs {
       home: false,
       wraps: false,
       times: false,
+      timed: true,
       picked: None,
       shown: vec![],
       rows: Rect::default(),
@@ -373,7 +385,7 @@ impl Logs {
   /// Reads on after the last line held, on a stream of its own again.
   pub fn resume(&mut self) -> io::Result<()> {
     let s = self.docker.dial()?;
-    self.stream = s.try_clone()?;
+    self.stream = Some(s.try_clone()?);
     let rx = read(self.docker.clone(), s, self.id.clone(), self.seen);
     (self.rx, self.ended) = (rx, false);
     Ok(())
@@ -394,7 +406,10 @@ impl Logs {
         Err(TryRecvError::Empty) => break,
         Err(TryRecvError::Disconnected) => {
           // Docker keeps a connection after its answer ended, and the view may stay for long
-          let _ = self.stream.shutdown(Shutdown::Both);
+          if let Some(s) = &self.stream {
+            let _ = s.shutdown(Shutdown::Both);
+          }
+
           self.ended = true;
           break;
         }
@@ -598,7 +613,9 @@ impl Logs {
       KeyCode::Char('c') => return self.copied().map_or(Action::None, Action::Copy),
       // the rows change: the view stays on its line
       KeyCode::Char('w') => (self.wraps, self.wide, self.sub) = (!self.wraps, usize::MAX, 0),
-      KeyCode::Char('t') => (self.times, self.wide, self.sub) = (!self.times, usize::MAX, 0),
+      KeyCode::Char('t') if self.timed => {
+        (self.times, self.wide, self.sub) = (!self.times, usize::MAX, 0)
+      }
       KeyCode::Up | KeyCode::Char('k') => self.step(-1, shift),
       KeyCode::Down | KeyCode::Char('j') => self.step(1, shift),
       KeyCode::PageUp if picked => self.step(-page, shift),
@@ -780,7 +797,9 @@ impl Logs {
 
     // narrow, the keys but the last give way to where the view is, then that to the last key
     let mut keys = vec![("t", "time"), ("w", "wrap")];
-    keys.extend((!self.follow).then_some(("G", "end")));
+    keys.retain(|x| self.timed || x.0 != "t");
+    let end = self.last() != (self.top, self.sub);
+    keys.extend((!self.follow && end).then_some(("G", "end")));
     keys.extend(self.picked.map(|_| ("c", "copy")));
     keys.push(("esc", "close"));
 
@@ -843,7 +862,9 @@ impl Logs {
 
 impl Drop for Logs {
   fn drop(&mut self) {
-    let _ = self.stream.shutdown(Shutdown::Both);
+    if let Some(s) = &self.stream {
+      let _ = s.shutdown(Shutdown::Both);
+    }
   }
 }
 
@@ -999,7 +1020,7 @@ mod tests {
   /// A view on `rx` with no Docker behind, its last lines read.
   fn view(rx: Receiver<Got>) -> Logs {
     let d = Docker::new(PathBuf::from("/nowhere"));
-    let mut x = Logs::new(&d, "0a1b", "web", rx, UnixStream::pair().unwrap().0);
+    let mut x = Logs::new(&d, "0a1b", "web", rx, Some(UnixStream::pair().unwrap().0));
     (x.read, x.older) = (true, Older::None);
     x
   }
@@ -1523,7 +1544,7 @@ mod tests {
     let (ours, mut theirs) = UnixStream::pair().unwrap();
     let (tx, rx) = mpsc::sync_channel(1);
     let mut x = view(rx);
-    x.stream = ours;
+    x.stream = Some(ours);
     theirs.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
     x.pump();
     assert!(!x.ended && theirs.read(&mut [0; 1]).is_err());

@@ -9,6 +9,7 @@ mod cleanup;
 mod containers;
 mod docker;
 mod images;
+mod layers;
 mod line;
 mod logs;
 mod page;
@@ -28,7 +29,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use docker::{Container, Df, Docker, Image, Inspect, Prune, Sample, Top, Volume};
+use docker::{Container, Df, Docker, Image, ImageInspect, Inspect, Prune, Sample, Top, Volume};
+use layers::ImagePage;
 use logs::Logs;
 use page::{Page, Part};
 use ratatui::crossterm::cursor::Show;
@@ -100,7 +102,12 @@ fn tab_keys(tab: Tab) -> &'static [(&'static str, &'static str)] {
       ("/", "find by name"),
       ("c", "copy the name"),
     ],
-    Tab::Images => &[("d", "delete"), ("c", "copy the name"), ("/", "find by name")],
+    Tab::Images => &[
+      ("enter", "open: layers, env, info"),
+      ("d", "delete"),
+      ("c", "copy the name"),
+      ("/", "find by name"),
+    ],
     Tab::Volumes => &[
       ("x", "shell in a container that has it"),
       ("d", "delete"),
@@ -276,6 +283,8 @@ enum Msg {
   /// What Docker says of the container of id, for its page.
   Inspect(String, io::Result<Inspect>),
   Top(String, io::Result<Top>),
+  /// The steps of the image of id, the last first, and what else Docker says of it.
+  Image(String, io::Result<(Vec<docker::Step>, ImageInspect)>),
   Done(Job, io::Result<String>),
 }
 
@@ -311,7 +320,7 @@ struct Link {
 #[derive(Default)]
 struct Hits {
   tabs: Vec<(Tab, Rect)>,
-  /// The parts of the container page.
+  /// The parts of a page.
   parts: Vec<(Part, Rect)>,
   heads: Vec<(Sort, Rect)>,
   rows: Rect,
@@ -427,6 +436,8 @@ pub struct App {
   /// back when it closes.
   project: Option<(String, List)>,
   inside: Page,
+  /// The image page open over the Images tab: its layers, environment and details.
+  image: Option<ImagePage>,
   /// What `/` finds on each tab, whether it is being typed, and what it found before: Esc
   /// while typing goes back to that.
   find: [String; 5],
@@ -492,6 +503,7 @@ impl App {
       logs: None,
       project: None,
       inside: Page::default(),
+      image: None,
       find: Default::default(),
       typing: false,
       before: String::new(),
@@ -782,6 +794,7 @@ impl App {
       }
       Msg::Inspect(id, x) => self.inspected(&id, x),
       Msg::Top(id, x) => self.topped(&id, x),
+      Msg::Image(id, x) => self.described(&id, x),
       Msg::Stats(samples) => {
         self.sampling = false;
 
@@ -833,8 +846,8 @@ impl App {
       self.measure();
     }
 
-    // CPU and memory of what runs, while the bottom line shows them: not under the logs
-    let shown = self.logs.is_none();
+    // CPU and memory of what runs, while the bottom line shows them: not under a page
+    let shown = self.logs.is_none() && self.image.is_none();
     let due = now.saturating_duration_since(self.sampled) >= STATS;
     if held && shown && self.running() > 0 && !self.sampling && due {
       self.sample(now);
@@ -843,7 +856,8 @@ impl App {
 
   /// Whether a thread may have something for the next frame soon.
   fn live(&self) -> bool {
-    self.link.events.is_some() || self.jobs > 0 || self.reads() || self.logs.is_some()
+    let image = self.image.as_ref().is_some_and(|x| x.read.is_none());
+    self.link.events.is_some() || self.jobs > 0 || self.reads() || self.logs.is_some() || image
   }
 
   // MARK: Keys
@@ -883,11 +897,11 @@ impl App {
       x => x,
     };
 
-    // q quits the main screen; over it, in a window, the help or the logs, it is Esc
+    // q quits the main screen; over it, in a window, the help or a page, it is Esc
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let panel = self.panel && self.tab == Tab::Containers;
     let found = !self.find[self.tab as usize].is_empty();
-    let page = self.project.is_some();
+    let page = self.project.is_some() || self.image.is_some();
     let over = self.window.is_some() || self.logs.is_some() || self.help || panel || found || page;
     let code = match code {
       KeyCode::Char('q') if over => KeyCode::Esc,
@@ -924,6 +938,10 @@ impl App {
       // back at the end of logs that ended above: their container may run again
       self.follow_logs();
       return action;
+    }
+
+    if self.image.is_some() {
+      return self.image_keys(code, key.modifiers.contains(KeyModifiers::SHIFT));
     }
 
     // the help lets the keys it lists through: it closes, the key does what it says
@@ -1028,6 +1046,11 @@ impl App {
       return Action::None;
     }
 
+    if self.image.is_some() {
+      self.image_mouse(m, wheel);
+      return Action::None;
+    }
+
     if drag {
       return Action::None;
     }
@@ -1094,11 +1117,12 @@ impl App {
     lists && self.project.is_none()
   }
 
-  /// Enter on the selected row: a container's logs, a project's page, a clean.
+  /// Enter on the selected row: a container's logs, a project's or an image's page, a clean.
   fn open(&mut self) {
     match self.tab {
       Tab::Containers => self.open_logs(),
       Tab::Projects => self.open_project(),
+      Tab::Images => self.open_image(),
       Tab::Vm => self.ask(),
       _ => {}
     }
@@ -1395,9 +1419,10 @@ impl App {
 
   pub fn draw(&mut self, f: &mut Frame) {
     self.hits = Hits::default();
-    match self.logs {
-      Some(_) => self.draw_page(f),
-      None => self.draw_tab(f),
+    match (&self.logs, &self.image) {
+      (Some(_), _) => self.draw_page(f),
+      (None, Some(_)) => self.draw_image(f),
+      (None, None) => self.draw_tab(f),
     }
 
     // windows over the list, the panel and the logs

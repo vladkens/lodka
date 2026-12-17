@@ -26,13 +26,15 @@ pub enum Part {
   Env,
   Processes,
   Info,
+  /// An image's: the steps it was built with.
+  Layers,
 }
 
 pub const PARTS: [(Part, &str); 4] =
   [(Part::Logs, "Logs"), (Part::Env, "Env"), (Part::Processes, "Processes"), (Part::Info, "Info")];
 
-/// The top line: the parts with where each is, and the container with its state.
-type Title = (Vec<Span<'static>>, Vec<(Part, u16, u16)>, Vec<Span<'static>>);
+/// The top line: the parts with where each is, and what the page is about with its state.
+pub type Title = (Vec<Span<'static>>, Vec<(Part, u16, u16)>, Vec<Span<'static>>);
 
 /// The width of the labels on the Info part.
 const LABEL: u16 = 11;
@@ -40,15 +42,15 @@ const LABEL: u16 = 11;
 /// A part's rows as a table: the widths of the columns but the last, which takes the rest, the
 /// header, the rows with the key of each, what `c` and `n` copy of each, and how many there are.
 #[derive(Default)]
-struct Sheet {
-  widths: Vec<u16>,
-  head: Option<Vec<Cell<'static>>>,
-  rows: Vec<Row<'static>>,
-  keys: Vec<String>,
+pub struct Sheet {
+  pub widths: Vec<u16>,
+  pub head: Option<Vec<Cell<'static>>>,
+  pub rows: Vec<Row<'static>>,
+  pub keys: Vec<String>,
   /// None in a part that copies nothing.
-  values: Vec<String>,
-  names: Vec<String>,
-  count: Span<'static>,
+  pub values: Vec<String>,
+  pub names: Vec<String>,
+  pub count: Span<'static>,
 }
 
 /// What the page shows besides the logs: Docker's inspect, read as it opens and as the
@@ -62,7 +64,7 @@ pub struct Page {
   pub topping: bool,
   pub topped: Option<Instant>,
   /// Each part's rows as a list, as the tabs' are; the logs' is not used.
-  lists: [List; 4],
+  lists: [List; 5],
   /// The part's rows in the last frame: the keys, what `c` and `n` copy, where they are and
   /// the rows a page moves.
   keys: Vec<String>,
@@ -77,9 +79,15 @@ impl Page {
     self.part = part;
   }
 
-  /// The wheel or a click on the rows of the part shown.
-  pub fn point(&mut self, at: Position, wheel: isize) {
-    self.lists[self.part as usize].point(&self.keys, self.rows, at, wheel);
+  /// The wheel or a click on the rows of the part shown; whether the click was on the selected
+  /// row.
+  pub fn point(&mut self, at: Position, wheel: isize) -> bool {
+    self.lists[self.part as usize].point(&self.keys, self.rows, at, wheel)
+  }
+
+  /// The key of the selected row of the part shown.
+  pub fn sel(&self) -> &str {
+    &self.lists[self.part as usize].sel
   }
 }
 
@@ -175,13 +183,13 @@ impl App {
       (Part::Logs, MouseEventKind::Drag(_), _) => logs.drag(at),
       (Part::Logs, _, _) => logs.scroll(wheel),
       (_, MouseEventKind::Drag(_), _) => {}
-      _ => self.inside.point(at, wheel),
+      _ => _ = self.inside.point(at, wheel),
     }
   }
 
   /// A key on a part but the logs: it moves the selection as on the tabs, or copies the
   /// selected row's value (`c`) or name (`n`).
-  fn page_key(&mut self, code: KeyCode) -> Action {
+  pub fn page_key(&mut self, code: KeyCode) -> Action {
     let Page { part, lists, keys, values, names, page, .. } = &mut self.inside;
     let list = &mut lists[*part as usize];
     let copies = match code {
@@ -197,8 +205,7 @@ impl App {
     copies.get(list.pos).cloned().map_or(Action::None, Action::Copy)
   }
 
-  /// The top line: the parts left, the container with its state right; its name gives way
-  /// first, then the names of the other parts.
+  /// The top line: the parts left, the container with its state right.
   fn page_title(&self, width: usize) -> Title {
     let state = match self.paged() {
       Some(c) => containers::state(c, self.at),
@@ -206,27 +213,21 @@ impl App {
     };
 
     let name = self.logs.as_ref().map_or("", |x| x.name.as_str());
-    let wide = tabs(&PARTS, self.inside.part, true).0.iter().map(Span::width).sum::<usize>();
-    let (parts, places) = tabs(&PARTS, self.inside.part, 8 + wide <= width);
-    let taken = 8 + parts.iter().map(Span::width).sum::<usize>();
-    let state_w = 3 + state.iter().map(Span::width).sum::<usize>();
-    let room = width.saturating_sub(taken + state_w);
-    let mut about = vec![];
-    if room >= 4 {
-      about.extend([text(shorten_end(name, room)), dim(" · ")]);
-      about.extend(state);
-    }
+    titled(&PARTS, self.inside.part, name, state, width)
+  }
 
-    (parts, places, about)
+  /// Where the frame put the parts of the top line, for a click.
+  pub fn place_parts(&mut self, area: Rect, places: &[(Part, u16, u16)]) {
+    // a part starts after the corner and `─ `
+    let place = |&(part, x, w): &(Part, u16, u16)| (part, Rect::new(area.x + 3 + x, area.y, w, 1));
+    self.hits.parts = places.iter().map(place).collect();
   }
 
   /// The page: the logs, or another part's rows under the same top line.
   pub fn draw_page(&mut self, f: &mut Frame) {
     let area = f.area();
     let (parts, places, about) = self.page_title(usize::from(area.width));
-    // a part starts after the corner and `─ `
-    let place = |&(part, x, w): &(Part, u16, u16)| (part, Rect::new(area.x + 3 + x, area.y, w, 1));
-    self.hits.parts = places.iter().map(place).collect();
+    self.place_parts(area, &places);
     if self.inside.part == Part::Logs {
       if let Some(logs) = &mut self.logs {
         logs.draw(f, parts, about, self.msg.clone());
@@ -243,6 +244,22 @@ impl App {
     };
 
     keys.retain(|_| !sheet.values.is_empty());
+    let why = self.part_blank();
+    self.draw_sheet(f, (parts, about), sheet, keys, why);
+  }
+
+  /// A part's rows under the page's top line, its parts left and what it is about right; on the
+  /// bottom line the part's count, or a message, and its `keys` with Esc's; `why` in the rows'
+  /// place when there are none. Where the columns are.
+  pub fn draw_sheet(
+    &mut self,
+    f: &mut Frame,
+    (parts, about): (Vec<Span<'static>>, Vec<Span<'static>>),
+    sheet: Sheet,
+    mut keys: Vec<(&'static str, &'static str)>,
+    why: Span<'static>,
+  ) -> Vec<Rect> {
+    let area = f.area();
     keys.push(("esc", "close"));
     let keys = hints(&keys);
     let low =
@@ -260,7 +277,6 @@ impl App {
     let inner = block.inner(area);
     f.render_widget(block, area);
     if sheet.rows.is_empty() {
-      let why = self.part_blank();
       let [mid] = Layout::vertical([Constraint::Length(1)]).flex(Flex::Center).areas(inner);
       f.render_widget(Line::from(why).centered(), mid);
     }
@@ -268,11 +284,15 @@ impl App {
     let page = &mut self.inside;
     (page.keys, page.values, page.names) = (sheet.keys, sheet.values, sheet.names);
     page.rows = Rect::default();
-    if !sheet.rows.is_empty() {
-      let list = &mut page.lists[page.part as usize];
-      list.refresh(&page.keys);
-      (_, page.rows, page.page) = table(f, inner, &sheet.widths, sheet.head, sheet.rows, list);
+    if sheet.rows.is_empty() {
+      return vec![];
     }
+
+    let list = &mut page.lists[page.part as usize];
+    list.refresh(&page.keys);
+    let cols;
+    (cols, page.rows, page.page) = table(f, inner, &sheet.widths, sheet.head, sheet.rows, list);
+    cols
   }
 
   /// What a part says with no rows: why there are none.
@@ -320,7 +340,7 @@ fn head(name: String) -> Cell<'static> {
 }
 
 /// The environment, a variable a row: its name, then its value cut to the screen.
-fn env_sheet(env: &[String], room: usize) -> Sheet {
+pub fn env_sheet(env: &[String], room: usize) -> Sheet {
   let pairs: Vec<(&str, &str)> = env.iter().map(|x| x.split_once('=').unwrap_or((x, ""))).collect();
   let w = pairs.iter().map(|x| x.0.chars().count()).max().unwrap_or(0).clamp(4, 40);
   let rest = room.saturating_sub(w + usize::from(GAP));
@@ -390,7 +410,6 @@ fn top_sheet(top: &Top, room: usize) -> Sheet {
 /// What Docker says of a container that its row and panel don't: a label, then the value, one
 /// a row for what has several, so each is selected and copied alone.
 fn info_sheet(c: &Container, x: &Inspect, room: usize) -> Sheet {
-  let rest = room.saturating_sub(usize::from(LABEL + GAP));
   let or_dash = |x: String| if x.is_empty() { DASH.to_string() } else { x };
   let time =
     |t: &str| docker::epoch(t).filter(|&x| x > 0).map_or(DASH.to_string(), |x| fmt_time(x, true));
@@ -444,8 +463,15 @@ fn info_sheet(c: &Container, x: &Inspect, room: usize) -> Sheet {
     ("ID", vec![c.id.clone()]),
   ];
 
+  labeled(one, room)
+}
+
+/// A label, then its value cut to the screen: one a row for what has several, so each is
+/// selected and copied alone; a dash for none.
+pub fn labeled(all: Vec<(&'static str, Vec<String>)>, room: usize) -> Sheet {
+  let rest = room.saturating_sub(usize::from(LABEL + GAP));
   let mut out = Sheet { widths: vec![LABEL], ..Sheet::default() };
-  for (label, values) in one {
+  for (label, values) in all {
     let values = if values.is_empty() { vec![DASH.to_string()] } else { values };
     for (i, v) in values.into_iter().enumerate() {
       let shown = if i == 0 { label } else { "" };
@@ -457,6 +483,29 @@ fn info_sheet(c: &Container, x: &Inspect, room: usize) -> Sheet {
   }
 
   out
+}
+
+/// A page's top line: its parts left, `name` and its `state` right; the name gives way first,
+/// then the names of the other parts.
+pub fn titled(
+  all: &[(Part, &str)],
+  part: Part,
+  name: &str,
+  state: Vec<Span<'static>>,
+  width: usize,
+) -> Title {
+  let wide = tabs(all, part, true).0.iter().map(Span::width).sum::<usize>();
+  let (parts, places) = tabs(all, part, 8 + wide <= width);
+  let taken = 8 + parts.iter().map(Span::width).sum::<usize>();
+  let state_w = 3 + state.iter().map(Span::width).sum::<usize>();
+  let room = width.saturating_sub(taken + state_w);
+  let mut about = vec![];
+  if room >= 4 {
+    about.extend([text(shorten_end(name, room)), dim(" · ")]);
+    about.extend(state);
+  }
+
+  (parts, places, about)
 }
 
 #[cfg(test)]
