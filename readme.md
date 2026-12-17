@@ -36,6 +36,7 @@ docker run --rm hello-world   # then the docker commands you know
 - 🪶 A small guest: a kernel with only what Docker needs and a read-only erofs root
 - 🦀 One Rust binary with its own VMM on Hypervisor.framework, no QEMU
 - 🔑 `lodka ssh` into the VM as root, with a key lodka makes
+- 🖥️ A terminal UI on `lodka` alone: containers and their logs, images, volumes, cleanup
 
 Requires a Mac with Apple silicon on macOS 26 or later.
 
@@ -70,6 +71,7 @@ lodka ssh -- uname -a              # a command there
 lodka status
 lodka stop
 lodka delete                       # the disk with all images, containers and volumes; sizes too
+lodka                              # the terminal UI
 ```
 
 `lodka help` lists the commands. `lodka start` makes `lodka` Docker's current context, so
@@ -82,6 +84,19 @@ A tool that reads no Docker context and looks for `/var/run/docker.sock` (an IDE
 After a minute with nothing running (no container, `docker` command or `lodka ssh` session), the VM sleeps: a few MB on the Mac until the next `docker` command or `lodka ssh` wakes it, in about a second. `sleep = 5m` or `sleep = off` in `~/.config/lodka/lodka.conf` changes that, from the next `lodka start`.
 
 The VM's disk, `~/.local/share/lodka/data.img`, stays out of Time Machine, as Docker Desktop's does: `tmutil removeexclusion ~/.local/share/lodka/data.img` takes it into backups for good.
+
+## 🖥️ The terminal UI
+
+`lodka` alone on a terminal opens a small UI for what one does in Docker Desktop's or OrbStack's window, with five tabs:
+
+- **Containers**: a table, a container a row with its compose project in a column; state, CPU, memory, name, image, ports
+- **Images** and **Volumes**: age, size, the containers that use them, where a volume is mounted
+- **Cleanup**: what stopped containers, unused images, anonymous volumes and the build cache take, and what a clean frees
+- **VM**: what `lodka status` shows, with its folders and files a key away in Finder
+
+`Enter` opens a container's logs at their end and follows them: going up reads the older lines, `t` shows Docker's time of each line, `w` turns wrapping off, and the mouse selects text as anywhere in the terminal. `Space` starts or stops a container, `r` restarts, `d` deletes, `Enter` on Cleanup cleans; what stops, deletes or cleans asks first. `x` opens a shell in a container or in a volume, `o` the published port in the browser, `e` the folder in Finder, `i` the details. `s` sorts a table by its next column, `S` turns the order. The bottom line shows the main keys of the selected row, `?` all of the screen's; `q` closes what is open and, on the tabs, quits.
+
+The UI doesn't keep the VM awake: with no container running it lets go of Docker a minute after the last key, so the VM sleeps as it would without it, and the next key wakes it.
 
 ## 🔑 The SSH agent in containers
 

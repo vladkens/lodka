@@ -20,8 +20,8 @@ pub fn help() -> String {
     cmds.iter().map(|(name, what)| format!("  {} {what}", c(&format!("{name:<8}")))).collect();
 
   format!(
-    "{} {}: a small, fast Docker VM for Apple silicon Macs\n\n{} lodka <command>\n\n{}\n{}\n\n\
-     Docs: {}",
+    "{} {}: a small, fast Docker VM for Apple silicon Macs\n\n{} lodka <command>, or lodka alone \
+     for its terminal UI\n\n{}\n{}\n\nDocs: {}",
     b("lodka"),
     env!("CARGO_PKG_VERSION"),
     b("Usage:"),
@@ -38,6 +38,8 @@ const DOCKER: &str = "attach build buildx compose container cp create exec image
 
 #[derive(Debug, PartialEq)]
 pub enum Cmd {
+  /// `lodka` alone: the terminal UI, or the help where the output is no terminal.
+  Ui,
   Help,
   Version,
   Start {
@@ -62,7 +64,7 @@ pub enum Cmd {
 impl Cmd {
   pub fn parse(args: impl IntoIterator<Item = String>) -> io::Result<Cmd> {
     let mut args = args.into_iter();
-    let Some(cmd) = args.next() else { return Ok(Cmd::Help) };
+    let Some(cmd) = args.next() else { return Ok(Cmd::Ui) };
     let mut rest: Vec<String> = args.collect();
 
     if DOCKER.split_whitespace().any(|x| x == cmd) {
@@ -133,7 +135,8 @@ mod tests {
 
   #[test]
   fn commands() {
-    assert_eq!(args("").unwrap(), Cmd::Help);
+    assert_eq!(args("").unwrap(), Cmd::Ui);
+    assert_eq!(args("help").unwrap(), Cmd::Help);
     assert_eq!(args("start --help").unwrap(), Cmd::Help);
     assert_eq!(args("--version").unwrap(), Cmd::Version);
     assert_eq!(args("start").unwrap(), Cmd::Start { cpus: None, memory: None, disk: None });

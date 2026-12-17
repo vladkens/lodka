@@ -13,13 +13,14 @@ mod exe;
 mod ports;
 mod proxy;
 mod share;
+mod tui;
 mod ui;
 mod vm;
 
 #[cfg(test)]
 mod tests;
 
-use std::io;
+use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 
 use args::Cmd;
@@ -37,7 +38,8 @@ fn main() -> ExitCode {
 
 fn run(cmd: Cmd) -> io::Result<()> {
   match cmd {
-    Cmd::Help => ui::outln!("{}", args::help()),
+    Cmd::Ui if io::stdout().is_terminal() && io::stdin().is_terminal() => tui::run()?,
+    Cmd::Ui | Cmd::Help => ui::outln!("{}", args::help()),
     Cmd::Version => ui::outln!("lodka {}", env!("CARGO_PKG_VERSION")),
     Cmd::Start { cpus, memory, disk } => cli::start(cpus, memory, disk)?,
     Cmd::Stop { force } => cli::stop(force)?,
