@@ -994,7 +994,12 @@ impl App {
 
     let drag = matches!(m.kind, MouseEventKind::Drag(_));
 
+    // a click ends what `/` takes, as Enter does: the keys after it are the list's again
     self.touch(now);
+    if wheel == 0 {
+      self.typing = false;
+    }
+
     if self.window.is_some() {
       // a click where one opened the window is the rest of a double click, not an answer
       if wheel != 0 || drag || self.opened == Some(at) {
@@ -2054,6 +2059,15 @@ pub mod tests {
     assert_eq!(names(&a).len(), 11);
     press(&mut a, &[KeyCode::Char('5'), KeyCode::Char('/')]);
     assert!(!a.typing);
+
+    // a click ends the typing, as Enter: a tab clicked meanwhile gets its keys, not its find
+    press(&mut a, &[KeyCode::Char('1'), KeyCode::Char('/'), KeyCode::Char('w')]);
+    let top = screen(&mut a, 100).remove(0);
+    let x = top[..top.find("Images").unwrap()].chars().count() as u16;
+    click(&mut a, LEFT, Position::new(x, 0));
+    assert!(!a.typing && a.tab == Tab::Images && a.find[0] == "w");
+    press(&mut a, &[KeyCode::Char('q')]);
+    assert!(a.find[Tab::Images as usize].is_empty());
   }
 
   #[test]
