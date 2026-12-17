@@ -16,13 +16,16 @@ use std::thread;
 
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyCode;
-use ratatui::layout::{Constraint, Flex, Layout, Rect};
+use ratatui::layout::{Constraint, Flex, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, StyledGrapheme};
 use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 
+use super::Action;
 use super::docker::{self, Docker, Entries, Entry, Stamp};
-use super::widgets::{BORDER, TEXT, dim, faint, fit, fmt_time, hints, left, right, rule, warn};
+use super::widgets::{
+  BORDER, SELECTED, TEXT, dim, faint, fit, fmt_time, hints, left, right, rule, warn,
+};
 
 /// Lines asked of Docker when the logs open.
 const TAIL: usize = 1000;
@@ -206,7 +209,7 @@ pub struct Logs {
   ended: bool,
   failed: Option<String>,
   /// The last lines came: before them there is nothing to show yet.
-  read: bool,
+  pub read: bool,
   text: Text,
   /// What a stream goes on after.
   seen: Option<Seen>,
@@ -228,6 +231,11 @@ pub struct Logs {
   /// Each line starts with the time Docker took it: a program's own time, if it writes one,
   /// may be another.
   times: bool,
+  /// The lines selected: the one a click started on, and the one the mouse took it to.
+  picked: Option<(usize, usize)>,
+  /// The line on each row of the screen, and where the rows are, in the last frame.
+  shown: Vec<usize>,
+  rows: Rect,
 }
 
 /// The last `tail` entries Docker has of the logs of container `id`.
@@ -348,6 +356,9 @@ impl Logs {
       home: false,
       wraps: true,
       times: false,
+      picked: None,
+      shown: vec![],
+      rows: Rect::default(),
     }
   }
 
@@ -395,7 +406,7 @@ impl Logs {
   /// Starts anew from what the stream brings next: no line held, the view at the end.
   fn anew(&mut self) {
     (self.text, self.seen, self.older) = (Text::default(), None, Older::Maybe);
-    (self.top, self.sub, self.follow) = (0, 0, true);
+    (self.top, self.sub, self.follow, self.picked) = (0, 0, true, None);
   }
 
   /// Adds what the stream brought. The oldest lines go past the most kept: fewer while the view
@@ -449,6 +460,68 @@ impl Logs {
   /// The view stays on its line, or goes to the first when that one went.
   fn shift(&mut self, by: isize) {
     (self.top, self.sub) = self.top.checked_add_signed(by).map_or((0, 0), |x| (x, self.sub));
+
+    // the selection goes with its lines, as far as they are kept
+    let moved = |x: usize| x.checked_add_signed(by);
+    self.picked = match self.picked.map(|(a, b)| (moved(a), moved(b))) {
+      Some((Some(a), Some(b))) => Some((a, b)),
+      Some((Some(x), None) | (None, Some(x))) => Some((0, x)),
+      _ => None,
+    };
+  }
+
+  /// A click on a line selects it; with Shift, the lines from the selection's start to it.
+  pub fn press(&mut self, at: Position, shift: bool) {
+    if !self.rows.contains(at) {
+      return;
+    }
+
+    let Some(line) = self.line_at(at.y) else { return };
+    self.picked = match (self.picked, shift) {
+      (Some((from, _)), true) => Some((from, line)),
+      _ => Some((line, line)),
+    };
+  }
+
+  /// The mouse held down takes the selection to the line under it; above or below the rows it
+  /// moves the view a row that way, and the selection to the line that comes.
+  pub fn drag(&mut self, at: Position) {
+    let Some((from, _)) = self.picked else { return };
+    let line = if at.y < self.rows.y {
+      self.scroll(-1);
+      Some(self.top)
+    } else if at.y >= self.rows.bottom() {
+      self.scroll(1);
+      self.screen().2.checked_sub(1)
+    } else {
+      self.line_at(at.y)
+    };
+
+    if let Some(line) = line {
+      self.picked = Some((from, line));
+    }
+  }
+
+  /// Lets go of the selection; whether there was one.
+  pub fn unpick(&mut self) -> bool {
+    self.picked.take().is_some()
+  }
+
+  /// The line on the screen's row `y`.
+  fn line_at(&self, y: u16) -> Option<usize> {
+    self.shown.get(usize::from(y.checked_sub(self.rows.y)?)).copied()
+  }
+
+  /// The lines selected, whole, as the screen shows them: with their times when it does.
+  fn copied(&self) -> Option<String> {
+    let (a, b) = self.picked?;
+    let last = self.text.rows.len().checked_sub(1)?;
+    let lines = (a.min(b)..=a.max(b).min(last)).map(|i| {
+      let line = self.line(i);
+      line.spans.iter().map(|x| x.content.as_ref()).collect::<String>()
+    });
+
+    Some(lines.collect::<Vec<_>>().join("\n"))
   }
 
   /// The view moves: it is not on its way to the first line any more, and a read of older
@@ -461,11 +534,11 @@ impl Logs {
   }
 
   /// Moves through the logs on a key; `true` when the key goes back to the list.
-  pub fn handle_key(&mut self, code: KeyCode) -> bool {
+  pub fn handle_key(&mut self, code: KeyCode) -> Action {
     let page = self.page.max(1) as isize;
     self.moved();
     match code {
-      KeyCode::Esc => return true,
+      KeyCode::Char('c') => return self.copied().map_or(Action::None, Action::Copy),
       // the rows change: the view stays on its line
       KeyCode::Char('w') => (self.wraps, self.wide, self.sub) = (!self.wraps, usize::MAX, 0),
       KeyCode::Char('t') => (self.times, self.wide, self.sub) = (!self.times, usize::MAX, 0),
@@ -481,7 +554,7 @@ impl Logs {
       _ => {}
     }
 
-    false
+    Action::None
   }
 
   /// Moves by `by` rows on screen: into a wrapped line, then on to the next. A move up stops
@@ -580,9 +653,10 @@ impl Logs {
     Line::from(spans)
   }
 
-  /// The rows from row `sub` of line `top` on, a page at most, and the line after the last.
-  fn screen(&self) -> (Vec<Line<'static>>, usize) {
-    let (mut out, mut i) = (vec![], self.top);
+  /// The rows from row `sub` of line `top` on, a page at most, the line of each, and the line
+  /// after the last.
+  fn screen(&self) -> (Vec<Line<'static>>, Vec<usize>, usize) {
+    let (mut out, mut lines, mut i) = (vec![], vec![], self.top);
     while out.len() < self.page && i < self.text.rows.len() {
       let skip = if i == self.top { self.sub } else { 0 };
       let line = self.line(i);
@@ -595,14 +669,22 @@ impl Logs {
         false => out.push(line),
       }
 
+      lines.resize(out.len(), i);
       i += 1;
     }
 
-    (out, i)
+    (out, lines, i)
   }
 
-  /// Draws the logs under the page's top line: `parts` left, `about` right.
-  pub fn draw(&mut self, f: &mut Frame, parts: Vec<Span<'static>>, about: Vec<Span<'static>>) {
+  /// Draws the logs under the page's top line: `parts` left, `about` right, and `note` in the
+  /// place of where the view is when there is one.
+  pub fn draw(
+    &mut self,
+    f: &mut Frame,
+    parts: Vec<Span<'static>>,
+    about: Vec<Span<'static>>,
+    note: Span<'static>,
+  ) {
     let area = f.area();
     let full = usize::from(area.width);
     let block = rule();
@@ -610,7 +692,9 @@ impl Logs {
     self.page = usize::from(inner.height).max(1);
     self.room = usize::from(inner.width);
     self.settle();
-    let (rows, end) = self.screen();
+    let (rows, shown, end) = self.screen();
+    // the rows from edge to edge, as a table's
+    (self.shown, self.rows) = (shown, Rect { x: area.x, width: area.width, ..inner });
 
     // the lines are counted from the first one held: Docker doesn't say how many it has
     let more = if matches!(self.older, Older::None) { "" } else { "+" };
@@ -621,9 +705,12 @@ impl Logs {
       (None, n) => faint(format!("lines {}–{end} of {n}{more}", self.top + 1)),
     };
 
+    let at = if note.content.is_empty() { at } else { note };
+
     // narrow, the keys but the last give way to where the view is, then that to the last key
     let mut keys = vec![("t", "time"), ("w", "wrap")];
     keys.extend((!self.follow).then_some(("G", "end")));
+    keys.extend(self.picked.map(|_| ("c", "copy")));
     keys.push(("esc", "close"));
 
     let room = |keys: &[(&'static str, &'static str)]| {
@@ -646,6 +733,15 @@ impl Logs {
 
     f.render_widget(block, area);
     f.render_widget(Paragraph::new(rows), inner);
+    if let Some((a, b)) = self.picked {
+      for (y, line) in self.shown.iter().enumerate() {
+        if (a.min(b)..=a.max(b)).contains(line) {
+          let row = Rect { y: self.rows.y + y as u16, height: 1, ..self.rows };
+          f.buffer_mut().set_style(row.intersection(area), SELECTED);
+        }
+      }
+    }
+
     if self.text.rows.is_empty() && self.failed.is_none() {
       let why = match (self.read, self.ended) {
         (false, _) => "reading…",
@@ -822,7 +918,6 @@ mod tests {
   use ratatui::backend::TestBackend;
   use ratatui::buffer::Buffer;
   use ratatui::crossterm::event::{MouseButton, MouseEventKind};
-  use ratatui::layout::Position;
 
   use super::super::docker::tests::{Fake, fake, json, logged, recorded};
   use super::super::tests::{click, color_of, linked, press, screen, settle};
@@ -856,7 +951,7 @@ mod tests {
   fn drawn(x: &mut Logs, width: u16, height: u16) -> Buffer {
     let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
     let about = vec![Span::raw(x.name.clone()), dim(" · "), dim("○ exited 3d")];
-    term.draw(|f| x.draw(f, vec![Span::raw("1 Logs")], about)).unwrap();
+    term.draw(|f| x.draw(f, vec![Span::raw("1 Logs")], about, Span::default())).unwrap();
     term.backend().buffer().clone()
   }
 
@@ -1105,7 +1200,7 @@ mod tests {
     assert!(shown(&mut x, 60, 12)[10].starts_with(" line 101 "));
 
     // a move up stops it; the lines that come wait below, `G` is the way back to them
-    assert!(!x.handle_key(KeyCode::Up) && !x.follow);
+    assert!(x.handle_key(KeyCode::Up) == Action::None && !x.follow);
     feed(&mut x, b"line 102\nline 103\n");
     let rows = shown(&mut x, 60, 12);
     assert!(rows[1].starts_with(" line 91 ") && rows[11].starts_with("── lines 91–100 of 103 ──"));
@@ -1119,7 +1214,7 @@ mod tests {
       (KeyCode::Up, 1),
       (KeyCode::Down, 2),
     ] {
-      assert!(!x.handle_key(key));
+      assert_eq!(x.handle_key(key), Action::None);
       assert!(
         shown(&mut x, 60, 12)[1].starts_with(&format!(" line {top} ")) && !x.follow,
         "{key:?}"
@@ -1138,9 +1233,9 @@ mod tests {
     x.handle_key(KeyCode::PageDown);
     assert!(x.follow);
 
-    // back to the list with Esc alone, which `q` is here
-    assert!(x.handle_key(KeyCode::Esc));
+    // nothing is selected: `c` copies nothing, and the other keys do nothing
     for key in [
+      KeyCode::Char('c'),
       KeyCode::Left,
       KeyCode::Char('h'),
       KeyCode::Right,
@@ -1150,7 +1245,7 @@ mod tests {
       KeyCode::Char(' '),
       KeyCode::Char('?'),
     ] {
-      assert!(!x.handle_key(key), "{key:?}");
+      assert_eq!(x.handle_key(key), Action::None, "{key:?}");
     }
   }
 
@@ -1395,27 +1490,18 @@ mod tests {
     assert_eq!(press(&mut a, &keys), Action::None);
     assert!(a.logs.is_some() && a.window.is_none() && !a.help && a.tab == Tab::Containers);
 
-    // the mouse is the terminal's there, which selects text as anywhere: a button that still
-    // comes does nothing. A window over the logs takes its clicks
-    assert!(a.lends());
-    let (down, at) = (MouseEventKind::Down(MouseButton::Left), Position::new(5, 1));
-    for kind in
-      [down, MouseEventKind::Drag(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)]
-    {
-      assert_eq!(click(&mut a, kind, at), Action::None);
-    }
-
+    // a window over the logs takes their clicks
+    let down = MouseEventKind::Down(MouseButton::Left);
     a.refuse("Cannot stop", "shop-web-1: no".into());
-    assert!(!a.lends());
     screen(&mut a, 100);
     let ok = a.hits.answers[0].as_position();
     assert_eq!(click(&mut a, down, ok), Action::None);
-    assert!(a.window.is_none() && a.lends());
+    assert!(a.window.is_none() && a.logs.is_some());
 
     // Esc or `q` closes it, and its connection: only the events hold Docker
     for close in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('й')] {
       assert_eq!(press(&mut a, &[close]), Action::None);
-      assert!(a.logs.is_none() && !a.lends(), "{close:?}");
+      assert!(a.logs.is_none(), "{close:?}");
       f.wait_open(1);
       press(&mut a, &[KeyCode::Enter]);
       settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.read));

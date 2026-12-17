@@ -9,8 +9,10 @@ use ratatui::widgets::{Cell, Row};
 
 use super::docker::{Container, Volume};
 use super::images::{AGE, LONG, SIZE, USED, in_use};
-use super::widgets::{DASH, dim, faint, fmt_age, fmt_size, several, shorten, shorten_end, text};
-use super::{App, GAP, Job, Sort, Tab, What, Window};
+use super::widgets::{
+  DASH, GAP, dim, faint, fmt_age, fmt_size, several, shorten, shorten_end, text,
+};
+use super::{App, Job, Sort, Tab, What, Window};
 
 /// The cells MOUNTED AT needs to show; last, it takes what is left.
 const AT: u16 = 12;

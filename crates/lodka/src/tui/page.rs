@@ -6,18 +6,18 @@ use std::time::Instant;
 use std::{io, thread};
 
 use ratatui::Frame;
-use ratatui::crossterm::event::KeyCode;
-use ratatui::layout::{Constraint, Flex, Layout, Rect};
+use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::layout::{Constraint, Flex, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Cell, Row};
 
 use super::docker::{self, Container, Inspect, Top};
 use super::widgets::{
-  DASH, DIM, dim, faint, fit, fmt_size, fmt_time, hints, left, right, rule, scrollbar, shorten_end,
-  text, warn,
+  DASH, DIM, GAP, List, dim, faint, fit, fmt_size, fmt_time, hints, left, plural, right, rule,
+  shorten_end, table, tabs, text, warn,
 };
-use super::{App, Msg, STATS, containers, numbered};
+use super::{Action, App, Msg, STATS, containers};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Part {
@@ -31,13 +31,25 @@ pub enum Part {
 pub const PARTS: [(Part, &str); 4] =
   [(Part::Logs, "Logs"), (Part::Env, "Env"), (Part::Processes, "Processes"), (Part::Info, "Info")];
 
-/// A part's rows: a table's header, the rows, and how many there are for the bottom line.
-type Rows = (Option<Line<'static>>, Vec<Line<'static>>, Span<'static>);
 /// The top line: the parts with where each is, and the container with its state.
 type Title = (Vec<Span<'static>>, Vec<(Part, u16, u16)>, Vec<Span<'static>>);
 
 /// The width of the labels on the Info part.
-const LABEL: usize = 13;
+const LABEL: u16 = 11;
+
+/// A part's rows as a table: the widths of the columns but the last, which takes the rest, the
+/// header, the rows with the key of each, what `c` and `n` copy of each, and how many there are.
+#[derive(Default)]
+struct Sheet {
+  widths: Vec<u16>,
+  head: Option<Vec<Cell<'static>>>,
+  rows: Vec<Row<'static>>,
+  keys: Vec<String>,
+  /// None in a part that copies nothing.
+  values: Vec<String>,
+  names: Vec<String>,
+  count: Span<'static>,
+}
 
 /// What the page shows besides the logs: Docker's inspect, read as it opens and as the
 /// container changes, and its processes, read every 2 s while their part is shown.
@@ -49,39 +61,25 @@ pub struct Page {
   /// The processes are being read; when they were last asked for.
   pub topping: bool,
   pub topped: Option<Instant>,
-  /// The first row on screen of the part shown, the rows it has and the rows the screen holds.
-  offset: usize,
-  len: usize,
-  height: usize,
+  /// Each part's rows as a list, as the tabs' are; the logs' is not used.
+  lists: [List; 4],
+  /// The part's rows in the last frame: the keys, what `c` and `n` copy, where they are and
+  /// the rows a page moves.
+  keys: Vec<String>,
+  values: Vec<String>,
+  names: Vec<String>,
+  rows: Rect,
+  page: usize,
 }
 
 impl Page {
-  /// Moves the part shown, as the logs move: by a row, a page, to the first or last row.
-  /// Esc closes the page.
-  pub fn handle_key(&mut self, code: KeyCode) -> bool {
-    let page = self.height.max(1);
-    let last = self.len.saturating_sub(self.height);
-    self.offset = match code {
-      KeyCode::Esc => return true,
-      KeyCode::Up | KeyCode::Char('k') => self.offset.saturating_sub(1),
-      KeyCode::Down | KeyCode::Char('j') => self.offset + 1,
-      KeyCode::PageUp => self.offset.saturating_sub(page),
-      KeyCode::PageDown => self.offset + page,
-      KeyCode::Char('g') => 0,
-      KeyCode::Char('G') => last,
-      _ => self.offset,
-    }
-    .min(last);
-    false
-  }
-
-  pub fn scroll(&mut self, by: isize) {
-    let last = self.len.saturating_sub(self.height);
-    self.offset = self.offset.saturating_add_signed(by).min(last);
-  }
-
   pub fn show(&mut self, part: Part) {
-    (self.part, self.offset) = (part, 0);
+    self.part = part;
+  }
+
+  /// The wheel or a click on the rows of the part shown.
+  pub fn point(&mut self, at: Position, wheel: isize) {
+    self.lists[self.part as usize].point(&self.keys, self.rows, at, wheel);
   }
 }
 
@@ -129,6 +127,75 @@ impl App {
     thread::spawn(move || _ = tx.send(Msg::Top(id.clone(), d.top(&id))));
   }
 
+  /// A key on the page: a number, Tab or Back Tab shows a part; Esc lets go of the logs'
+  /// selection, then closes the page; the rest go to the part shown.
+  pub fn page_keys(&mut self, code: KeyCode) -> Action {
+    self.msg = Span::default();
+    let at = PARTS.iter().position(|x| x.0 == self.inside.part).unwrap_or(0);
+    let part = match code {
+      KeyCode::Char(c @ '1'..='4') => Some(PARTS[c as usize - '1' as usize].0),
+      KeyCode::Tab => Some(PARTS[(at + 1) % PARTS.len()].0),
+      KeyCode::BackTab => Some(PARTS[(at + PARTS.len() - 1) % PARTS.len()].0),
+      _ => None,
+    };
+
+    let Some(logs) = &mut self.logs else { return Action::None };
+    let on_logs = self.inside.part == Part::Logs;
+    let action = match part {
+      Some(x) => {
+        self.inside.show(x);
+        Action::None
+      }
+      None if code == KeyCode::Esc && !(on_logs && logs.unpick()) => {
+        self.logs = None;
+        Action::None
+      }
+      None if on_logs => logs.handle_key(code),
+      None => self.page_key(code),
+    };
+
+    if matches!(action, Action::Copy(_)) {
+      self.msg = faint("Copied");
+    }
+
+    action
+  }
+
+  /// A click on a part shows it; on the logs the mouse selects lines, on another part rows, as
+  /// on the tabs; the wheel moves the logs, or the selection.
+  pub fn page_mouse(&mut self, m: MouseEvent, wheel: isize) {
+    let at = Position::new(m.column, m.row);
+    let part = self.hits.parts.iter().find(|x| x.1.contains(at)).map(|x| x.0);
+    let Some(logs) = &mut self.logs else { return };
+    let shift = m.modifiers.contains(KeyModifiers::SHIFT);
+    match (self.inside.part, m.kind, part) {
+      (_, MouseEventKind::Down(_), Some(part)) => self.inside.show(part),
+      (Part::Logs, MouseEventKind::Down(_), _) => logs.press(at, shift),
+      (Part::Logs, MouseEventKind::Drag(_), _) => logs.drag(at),
+      (Part::Logs, _, _) => logs.scroll(wheel),
+      (_, MouseEventKind::Drag(_), _) => {}
+      _ => self.inside.point(at, wheel),
+    }
+  }
+
+  /// A key on a part but the logs: it moves the selection as on the tabs, or copies the
+  /// selected row's value (`c`) or name (`n`).
+  fn page_key(&mut self, code: KeyCode) -> Action {
+    let Page { part, lists, keys, values, names, page, .. } = &mut self.inside;
+    let list = &mut lists[*part as usize];
+    let copies = match code {
+      KeyCode::Char('c') => values,
+      KeyCode::Char('n') => names,
+      _ => {
+        list.step(keys, code, *page);
+        return Action::None;
+      }
+    };
+
+    list.refresh(keys);
+    copies.get(list.pos).cloned().map_or(Action::None, Action::Copy)
+  }
+
   /// The top line: the parts left, the container with its state right; its name gives way
   /// first, then the names of the other parts.
   fn page_title(&self, width: usize) -> Title {
@@ -138,8 +205,8 @@ impl App {
     };
 
     let name = self.logs.as_ref().map_or("", |x| x.name.as_str());
-    let wide = numbered(&PARTS, self.inside.part, true).0.iter().map(Span::width).sum::<usize>();
-    let (parts, places) = numbered(&PARTS, self.inside.part, 8 + wide <= width);
+    let wide = tabs(&PARTS, self.inside.part, true).0.iter().map(Span::width).sum::<usize>();
+    let (parts, places) = tabs(&PARTS, self.inside.part, 8 + wide <= width);
     let taken = 8 + parts.iter().map(Span::width).sum::<usize>();
     let state_w = 3 + state.iter().map(Span::width).sum::<usize>();
     let room = width.saturating_sub(taken + state_w);
@@ -161,48 +228,50 @@ impl App {
     self.hits.parts = places.iter().map(place).collect();
     if self.inside.part == Part::Logs {
       if let Some(logs) = &mut self.logs {
-        logs.draw(f, parts, about);
+        logs.draw(f, parts, about, self.msg.clone());
       }
 
       return;
     }
 
-    let (head, rows, count) = self.part_rows(usize::from(area.width).saturating_sub(2));
-    let keys = hints(&[("esc", "close")]);
+    let sheet = self.sheet(usize::from(area.width).saturating_sub(2));
+    let mut keys = match self.inside.part {
+      Part::Env => vec![("c", "copy value"), ("n", "copy name")],
+      Part::Info => vec![("c", "copy")],
+      _ => vec![],
+    };
+
+    keys.retain(|_| !sheet.values.is_empty());
+    keys.push(("esc", "close"));
+    let keys = hints(&keys);
     let low =
       usize::from(area.width).saturating_sub(9 + keys.iter().map(Span::width).sum::<usize>());
+    let note = if self.msg.content.is_empty() { sheet.count } else { self.msg.clone() };
     let mut block = rule().title(left(parts)).title_bottom(right(keys));
     if !about.is_empty() {
       block = block.title(right(about));
     }
 
-    if low >= 8 && !count.content.is_empty() {
-      block = block.title_bottom(left(fit(vec![count], low)));
+    if low >= 8 && !note.content.is_empty() {
+      block = block.title_bottom(left(fit(vec![note], low)));
     }
 
     let inner = block.inner(area);
     f.render_widget(block, area);
-    let body = match head {
-      Some(head) => {
-        f.render_widget(Paragraph::new(head), Rect { height: 1, ..inner });
-        Rect { y: inner.y + 1, height: inner.height.saturating_sub(1), ..inner }
-      }
-      None => inner,
-    };
-
-    let page = &mut self.inside;
-    (page.len, page.height) = (rows.len(), usize::from(body.height));
-    page.offset = page.offset.min(page.len.saturating_sub(page.height));
-    let shown: Vec<Line> = rows.into_iter().skip(page.offset).take(page.height).collect();
-    if shown.is_empty() {
+    if sheet.rows.is_empty() {
       let why = self.part_blank();
-      let [mid] = Layout::vertical([Constraint::Length(1)]).flex(Flex::Center).areas(body);
+      let [mid] = Layout::vertical([Constraint::Length(1)]).flex(Flex::Center).areas(inner);
       f.render_widget(Line::from(why).centered(), mid);
     }
 
-    f.render_widget(Paragraph::new(shown), body);
-    let bar = Rect { x: area.x, width: area.width, ..body };
-    scrollbar(f, bar, self.inside.len, self.inside.offset);
+    let page = &mut self.inside;
+    (page.keys, page.values, page.names) = (sheet.keys, sheet.values, sheet.names);
+    page.rows = Rect::default();
+    if !sheet.rows.is_empty() {
+      let list = &mut page.lists[page.part as usize];
+      list.refresh(&page.keys);
+      (_, page.rows, page.page) = table(f, inner, &sheet.widths, sheet.head, sheet.rows, list);
+    }
   }
 
   /// What a part says with no rows: why there are none.
@@ -222,52 +291,51 @@ impl App {
     }
   }
 
-  /// The rows of the part shown in `room` columns: a header for a table, the rows, and how
-  /// many there are for the bottom line.
-  fn part_rows(&self, room: usize) -> Rows {
+  /// The rows of the part shown in `room` columns.
+  fn sheet(&self, room: usize) -> Sheet {
     let inspect = self.inside.inspect.as_ref().and_then(|x| x.as_ref().ok());
-    match self.inside.part {
-      Part::Env => {
-        let Some(x) = inspect else { return (None, vec![], Span::default()) };
-        env_rows(&x.config.env, room)
-      }
-      Part::Processes => match (&self.inside.top, self.paged().is_some_and(Container::up)) {
-        (Some(Ok(top)), true) => top_rows(top, room),
-        _ => (None, vec![], Span::default()),
+    match (self.inside.part, inspect) {
+      (Part::Env, Some(x)) => env_sheet(&x.config.env, room),
+      (Part::Processes, _) => match (&self.inside.top, self.paged().is_some_and(Container::up)) {
+        (Some(Ok(top)), true) => top_sheet(top, room),
+        _ => Sheet::default(),
       },
-      Part::Info => match (self.paged(), inspect) {
-        (Some(c), Some(x)) => (None, info_rows(c, x, room), Span::default()),
-        _ => (None, vec![], Span::default()),
+      (Part::Info, Some(x)) => match self.paged() {
+        Some(c) => info_sheet(c, x, room),
+        None => Sheet::default(),
       },
-      Part::Logs => (None, vec![], Span::default()),
+      _ => Sheet::default(),
     }
   }
 }
 
-/// A table's header: bold dim names, as the tabs' headers.
-fn head(cells: Vec<String>) -> Line<'static> {
-  let style = Style::new().fg(DIM).add_modifier(Modifier::BOLD);
-  Line::from(cells.into_iter().map(|x| Span::styled(x, style)).collect::<Vec<_>>())
+/// A header's cell: a bold dim name, as the tabs' headers.
+fn head(name: String) -> Cell<'static> {
+  Cell::from(Span::styled(name, Style::new().fg(DIM).add_modifier(Modifier::BOLD)))
 }
 
 /// The environment, a variable a row: its name, then its value cut to the screen.
-fn env_rows(env: &[String], room: usize) -> Rows {
+fn env_sheet(env: &[String], room: usize) -> Sheet {
   let pairs: Vec<(&str, &str)> = env.iter().map(|x| x.split_once('=').unwrap_or((x, ""))).collect();
   let w = pairs.iter().map(|x| x.0.chars().count()).max().unwrap_or(0).clamp(4, 40);
-  let rest = room.saturating_sub(w + 2);
-  let rows = pairs
-    .iter()
-    .map(|(k, v)| {
-      Line::from(vec![text(format!("{:<w$}  ", shorten_end(k, w))), text(shorten_end(v, rest))])
-    })
-    .collect();
-  let n = pairs.len();
-  let count = faint(format!("{n} {}", if n == 1 { "variable" } else { "variables" }));
-  (Some(head(vec![format!("{:<w$}  ", "NAME"), "VALUE".into()])), rows, count)
+  let rest = room.saturating_sub(w + usize::from(GAP));
+  let rows = pairs.iter().map(|(k, v)| {
+    Row::new([Cell::from(text(shorten_end(k, w))), Cell::from(text(shorten_end(v, rest)))])
+  });
+
+  Sheet {
+    widths: vec![w as u16],
+    head: Some(vec![head("NAME".into()), head("VALUE".into())]),
+    rows: rows.collect(),
+    keys: pairs.iter().map(|x| x.0.to_string()).collect(),
+    values: pairs.iter().map(|x| x.1.to_string()).collect(),
+    names: pairs.iter().map(|x| x.0.to_string()).collect(),
+    count: faint(format!("{} {}", pairs.len(), plural(pairs.len(), "variable"))),
+  }
 }
 
 /// The processes, one a row: pid, user, memory, how long it runs, its command line.
-fn top_rows(top: &Top, room: usize) -> Rows {
+fn top_sheet(top: &Top, room: usize) -> Sheet {
   let rows: Vec<[String; 5]> = top
     .processes
     .iter()
@@ -277,29 +345,43 @@ fn top_rows(top: &Top, room: usize) -> Rows {
       [x[0].clone(), x[1].clone(), mem, x[3].clone(), x[4..].join(" ")]
     })
     .collect();
-  let widest = |i: usize, name: &str| {
-    rows.iter().map(|x| x[i].chars().count()).chain([name.len()]).max().unwrap_or(0)
-  };
-  let (pid, user, mem, up) =
-    (widest(0, "PID"), widest(1, "USER"), widest(2, "MEM"), widest(3, "UP"));
-  let rest = room.saturating_sub(pid + user + mem + up + 8);
-  let lines = rows
-    .iter()
-    .map(|x| {
-      let cells = format!("{:>pid$}  {:<user$}  {:>mem$}  {:>up$}  ", x[0], x[1], x[2], x[3]);
-      Line::from(vec![text(cells), text(shorten_end(&x[4], rest))])
-    })
+  let names = ["PID", "USER", "MEM", "UP"];
+  let widths: Vec<usize> = (0..4)
+    .map(|i| rows.iter().map(|x| x[i].chars().count()).chain([names[i].len()]).max().unwrap_or(0))
     .collect();
-  let header = format!("{:>pid$}  {:<user$}  {:>mem$}  {:>up$}  ", "PID", "USER", "MEM", "UP");
-  let n = rows.len();
-  let count = faint(format!("{n} {}", if n == 1 { "process" } else { "processes" }));
-  (Some(head(vec![header, "COMMAND".into()])), lines, count)
+  // the numbers to the right of their column, the user to the left
+  let cells = |x: [&str; 4]| {
+    let pad = |i: usize| match i {
+      1 => format!("{:<w$}", x[i], w = widths[i]),
+      _ => format!("{:>w$}", x[i], w = widths[i]),
+    };
+    (0..4).map(pad).collect::<Vec<_>>()
+  };
+
+  let rest = room.saturating_sub(widths.iter().sum::<usize>() + 4 * usize::from(GAP));
+  let lines = rows.iter().map(|x| {
+    let mut row: Vec<Cell> =
+      cells([&x[0], &x[1], &x[2], &x[3]]).into_iter().map(|x| Cell::from(text(x))).collect();
+    row.push(Cell::from(text(shorten_end(&x[4], rest))));
+    Row::new(row)
+  });
+
+  let mut header: Vec<Cell> = cells(names).into_iter().map(head).collect();
+  header.push(head("COMMAND".into()));
+  Sheet {
+    widths: widths.iter().map(|&x| x as u16).collect(),
+    head: Some(header),
+    rows: lines.collect(),
+    keys: rows.iter().map(|x| x[0].clone()).collect(),
+    count: faint(format!("{} {}", rows.len(), plural(rows.len(), "process").replace("ss", "sse"))),
+    ..Sheet::default()
+  }
 }
 
-/// What Docker says of a container that its row and panel don't: a label, then the value,
-/// one a row for what has several.
-fn info_rows(c: &Container, x: &Inspect, room: usize) -> Vec<Line<'static>> {
-  let rest = room.saturating_sub(LABEL);
+/// What Docker says of a container that its row and panel don't: a label, then the value, one
+/// a row for what has several, so each is selected and copied alone.
+fn info_sheet(c: &Container, x: &Inspect, room: usize) -> Sheet {
+  let rest = room.saturating_sub(usize::from(LABEL + GAP));
   let or_dash = |x: String| if x.is_empty() { DASH.to_string() } else { x };
   let time =
     |t: &str| docker::epoch(t).filter(|&x| x > 0).map_or(DASH.to_string(), |x| fmt_time(x, true));
@@ -315,7 +397,7 @@ fn info_rows(c: &Container, x: &Inspect, room: usize) -> Vec<Line<'static>> {
   };
   let restart = match x.restart_count {
     0 => restart,
-    n => format!("{restart}, restarted {n} {}", if n == 1 { "time" } else { "times" }),
+    n => format!("{restart}, restarted {n} {}", plural(n as usize, "time")),
   };
 
   let health = x.state.health.as_ref().map(|h| match h.failing_streak {
@@ -331,19 +413,10 @@ fn info_rows(c: &Container, x: &Inspect, room: usize) -> Vec<Line<'static>> {
     state.push_str(", killed out of memory");
   }
 
-  let mounts: Vec<String> = c.mounts.iter().map(containers::mount).collect();
-
-  let networks: Vec<String> = x
-    .network_settings
-    .networks
-    .iter()
-    .map(|(name, e)| match e.ip.as_str() {
-      "" => name.clone(),
-      ip => format!("{name}  {ip}"),
-    })
-    .collect();
-  let labels: Vec<String> = x.config.labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
-
+  let networks = x.network_settings.networks.iter().map(|(name, e)| match e.ip.as_str() {
+    "" => name.clone(),
+    ip => format!("{name}  {ip}"),
+  });
   let one = vec![
     ("Image", vec![c.image.clone()]),
     ("Command", vec![or_dash(command)]),
@@ -356,18 +429,21 @@ fn info_rows(c: &Container, x: &Inspect, room: usize) -> Vec<Line<'static>> {
     // a running one's is of the run before
     ("Finished", vec![if c.up() { DASH.to_string() } else { time(&x.state.finished_at) }]),
     ("Ports", c.published()),
-    ("Mounts", mounts),
-    ("Networks", networks),
-    ("Labels", labels),
+    ("Mounts", c.mounts.iter().map(containers::mount).collect()),
+    ("Networks", networks.collect()),
+    ("Labels", x.config.labels.iter().map(|(k, v)| format!("{k}={v}")).collect()),
     ("ID", vec![c.id.clone()]),
   ];
 
-  let mut out = vec![];
+  let mut out = Sheet { widths: vec![LABEL], ..Sheet::default() };
   for (label, values) in one {
     let values = if values.is_empty() { vec![DASH.to_string()] } else { values };
-    for (i, v) in values.iter().enumerate() {
-      let label = if i == 0 { label } else { "" };
-      out.push(Line::from(vec![faint(format!("{label:<LABEL$}")), text(shorten_end(v, rest))]));
+    for (i, v) in values.into_iter().enumerate() {
+      let shown = if i == 0 { label } else { "" };
+      let cells = [Cell::from(faint(shown)), Cell::from(text(shorten_end(&v, rest)))];
+      out.rows.push(Row::new(cells));
+      out.keys.push(format!("{label} {i}"));
+      out.values.push(v);
     }
   }
 
@@ -398,7 +474,7 @@ mod tests {
   #[test]
   fn opens_on_the_logs_with_the_parts_above() {
     let (mut a, _f, _) = opened();
-    assert!(a.logs.is_some() && a.inside.part == Part::Logs && a.lends());
+    assert!(a.logs.is_some() && a.inside.part == Part::Logs);
     let rows = screen(&mut a, 100);
     assert!(rows[0].starts_with("── 1 Logs  2 Env  3 Processes  4 Info ──"), "{}", rows[0]);
     assert!(rows[0].ends_with("── shop-api-1 · ● up now ──"), "{}", rows[0]);
@@ -427,13 +503,14 @@ mod tests {
       assert_eq!(a.inside.part, part, "{key:?}");
     }
 
-    // off the logs the mouse is the UI's: a click on a part shows it
-    press(&mut a, &[KeyCode::Char('3')]);
-    assert!(!a.lends());
+    // a click on a part shows it, from the logs as from the others
     let top = screen(&mut a, 100).remove(0);
-    let x = top[..top.find("2 Env").unwrap()].chars().count() as u16;
-    click(&mut a, MouseEventKind::Down(MouseButton::Left), Position::new(x, 0));
-    assert_eq!(a.inside.part, Part::Env);
+    let x = |name: &str| top[..top.find(name).unwrap()].chars().count() as u16;
+    for (name, part) in [("2 Env", Part::Env), ("1 Logs", Part::Logs), ("4 Info", Part::Info)] {
+      screen(&mut a, 100);
+      click(&mut a, MouseEventKind::Down(MouseButton::Left), Position::new(x(name), 0));
+      assert_eq!(a.inside.part, part, "{name}");
+    }
 
     // the tabs stay as they were; Esc or q goes back to them, and opens on the logs again
     for close in [KeyCode::Esc, KeyCode::Char('q')] {
@@ -457,7 +534,21 @@ mod tests {
     assert_eq!(rows[3].trim_end(), " SHOP_MODE  dev");
     assert_eq!(rows[4].trim_end(), " EMPTY");
     assert!(rows[23].starts_with("── 3 variables ──"), "{}", rows[23]);
-    assert!(rows[23].ends_with("── esc close ──"), "{}", rows[23]);
+    assert!(rows[23].ends_with("── copy value | copy name | esc close ──"), "{}", rows[23]);
+
+    // a list as the tabs' are: `c` copies the selected value, `n` its name
+    let copy = |a: &mut App, keys: &[KeyCode]| press(a, keys);
+    assert_eq!(copy(&mut a, &[KeyCode::Char('c')]), Action::Copy("/usr/local/bin:/usr/bin".into()));
+    assert!(screen(&mut a, 60)[23].starts_with("── Copied ──"));
+    assert_eq!(copy(&mut a, &[KeyCode::Down, KeyCode::Char('c')]), Action::Copy("dev".into()));
+    assert_eq!(copy(&mut a, &[KeyCode::Char('n')]), Action::Copy("SHOP_MODE".into()));
+    press(&mut a, &[KeyCode::Down]);
+    assert!(screen(&mut a, 60)[23].starts_with("── 3 variables ──"));
+    let down = MouseEventKind::Down(MouseButton::Left);
+    click(&mut a, down, Position::new(20, 4));
+    assert_eq!(copy(&mut a, &[KeyCode::Char('n')]), Action::Copy("EMPTY".into()));
+    click(&mut a, MouseEventKind::ScrollUp, Position::new(20, 4));
+    assert_eq!(copy(&mut a, &[KeyCode::Char('n')]), Action::Copy("PATH".into()));
 
     // a long value is cut at the screen's edge
     let rows = screen(&mut a, 30);
@@ -484,6 +575,9 @@ mod tests {
     );
     assert_eq!(rows[3].trim_end(), " 4250  101    7M  1h02  nginx: worker process");
     assert!(rows[23].starts_with("── 2 processes ──"), "{}", rows[23]);
+    assert!(rows[23].ends_with("── esc close ──"), "{}", rows[23]);
+    assert_eq!(press(&mut a, &[KeyCode::Char('c')]), Action::None);
+
     idle(&mut a, t + Duration::from_secs(1));
     assert_eq!(tops(&f), 1);
     settle(&mut a, t + Duration::from_secs(3), |a| !a.inside.topping);
@@ -521,15 +615,59 @@ mod tests {
       row(&rows, x);
     }
 
-    // longer than the screen, it moves as the logs do
+    // longer than the screen, a list as the tabs' are, whose rows `c` copies whole: a label
+    // alone, an id in full
     let rows = screen_of_height(&mut a, 80, 8);
     assert_eq!(rows[1].trim_end(), " Image        alpine");
-    press(&mut a, &[KeyCode::Char('G')]);
+    assert!(rows[7].ends_with("── copy | esc close ──"), "{}", rows[7]);
+    let copied = press(&mut a, &[KeyCode::Char('G'), KeyCode::Char('c')]);
+    let id = a.paged().unwrap().id.clone();
+    assert_eq!(copied, Action::Copy(id));
     let rows = screen_of_height(&mut a, 80, 8);
     assert!(rows[6].starts_with(" ID "), "{}", rows[6]);
-    press(&mut a, &[KeyCode::Char('g'), KeyCode::Down]);
-    let rows = screen_of_height(&mut a, 80, 8);
-    assert!(rows[1].starts_with(" Command "), "{}", rows[1]);
+
+    let label = rows.iter().position(|x| x.contains("com.docker.compose.project=shop")).unwrap();
+    click(&mut a, MouseEventKind::Down(MouseButton::Left), Position::new(20, label as u16));
+    let copied = press(&mut a, &[KeyCode::Char('c')]);
+    assert_eq!(copied, Action::Copy("com.docker.compose.project=shop".into()));
+    let copied = press(&mut a, &[KeyCode::Char('g'), KeyCode::Down, KeyCode::Char('c')]);
+    assert_eq!(copied, Action::Copy("/docker-entrypoint.sh nginx -g daemon off;".into()));
+    assert_eq!(press(&mut a, &[KeyCode::Char('n')]), Action::None);
+  }
+
+  #[test]
+  fn logs_lines_are_selected_and_copied_whole() {
+    let (mut a, _f, t) = opened();
+    settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.read));
+    let rows = screen_of_height(&mut a, 200, 12);
+    let line = |y: usize| rows[y].trim().to_string();
+    let (down, drag) =
+      (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Drag(MouseButton::Left));
+
+    // nothing selected, `c` copies nothing; a click selects a line, a drag the lines to it
+    assert_eq!(press(&mut a, &[KeyCode::Char('c')]), Action::None);
+    click(&mut a, down, Position::new(10, 2));
+    assert_eq!(press(&mut a, &[KeyCode::Char('c')]), Action::Copy(line(2)));
+    click(&mut a, down, Position::new(10, 4));
+    click(&mut a, drag, Position::new(3, 3));
+    click(&mut a, drag, Position::new(3, 2));
+    let copied = press(&mut a, &[KeyCode::Char('c')]);
+    assert_eq!(copied, Action::Copy([line(2), line(3), line(4)].join("\n")));
+    let rows = screen_of_height(&mut a, 200, 12);
+    assert!(rows[11].starts_with("── Copied ──"), "{}", rows[11]);
+    assert!(rows[11].ends_with("── time | wrap | copy | esc close ──"), "{}", rows[11]);
+
+    // with the times shown, the lines are copied with them
+    press(&mut a, &[KeyCode::Char('t')]);
+    let Action::Copy(timed) = press(&mut a, &[KeyCode::Char('c')]) else { panic!() };
+    assert!(timed.lines().all(|x| x.chars().nth(4) == Some('-')), "{timed}");
+
+    // Esc lets go of the selection first, then closes the page
+    press(&mut a, &[KeyCode::Esc]);
+    assert!(a.logs.is_some());
+    assert_eq!(press(&mut a, &[KeyCode::Char('c')]), Action::None);
+    press(&mut a, &[KeyCode::Esc]);
+    assert!(a.logs.is_none());
   }
 
   #[test]

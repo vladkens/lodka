@@ -13,10 +13,10 @@ use ratatui::widgets::{Cell, Paragraph, Row as Cells};
 
 use super::docker::{self, Container, Df, WORKDIR};
 use super::widgets::{
-  BORDER, DASH, DIM, dim, faint, fmt_age, fmt_size, fmt_time, heading, hints, left, right, several,
-  shorten, shorten_end, text, tilde,
+  BORDER, DASH, DIM, GAP, dim, faint, fmt_age, fmt_size, fmt_time, heading, hints, left, right,
+  several, shorten, shorten_end, text, tilde,
 };
-use super::{App, GAP, Job, Sort, Tab, What, Window, fmt_load, load_color};
+use super::{App, Job, Sort, Tab, What, Window, fmt_load, load_color};
 
 /// Cells of STATE (`○ exited 11mo`, `● 10 of 12 up`), and of CPU% and MEM each.
 const STATE: u16 = 13;

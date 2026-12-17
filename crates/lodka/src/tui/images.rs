@@ -6,8 +6,8 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::{Cell, Row};
 
-use super::widgets::{DASH, dim, faint, fmt_age, fmt_size, several, shorten_end, text};
-use super::{App, GAP, Job, Sort, Tab, What, Window};
+use super::widgets::{DASH, GAP, dim, faint, fmt_age, fmt_size, several, shorten_end, text};
+use super::{App, Job, Sort, Tab, What, Window};
 
 /// Cells of AGE and SIZE, each with room for the mark of its order.
 pub const AGE: u16 = 5;
