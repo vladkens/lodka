@@ -288,7 +288,7 @@ mod tests {
     assert!(rows[23].ends_with("──── ? ──"), "{}", rows[23]);
 
     // one hand with the info panel: its labels' case and faint, the column of its values
-    press(&mut a, &[KeyCode::Char('1'), KeyCode::Char('i')]);
+    press(&mut a, &[KeyCode::Char('2'), KeyCode::Char('i')]);
     let panel = screen(&mut a, 100);
     assert_eq!(row(&panel, " Image ").find("alpine"), rows[2].find("● running"));
     let label = cell_of(&mut a, " Image ", "Image").style();

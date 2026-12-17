@@ -233,9 +233,9 @@ mod tests {
   #[test]
   fn a_project_a_row_from_its_containers() {
     let mut a = app();
-    press(&mut a, &[KeyCode::Char('2')]);
+    press(&mut a, &[KeyCode::Char('1')]);
     let rows = screen(&mut a, 100);
-    assert!(rows[0].starts_with("── 1 Containers  2 Projects  3 Images"), "{}", rows[0]);
+    assert!(rows[0].starts_with("── 1 Projects  2 Containers  3 Images"), "{}", rows[0]);
     assert_eq!(words(&rows[1]), "PROJECT ↑ STATE CPU% MEM SERVICES FOLDER");
     assert_eq!(words(&rows[2]), "shop ● 3 up – – api, db, web /private/tmp/lodka-tui/demo/shop");
     assert_eq!(rows[3].trim(), "");
@@ -266,7 +266,7 @@ mod tests {
   #[test]
   fn its_keys_act_on_all_its_containers() {
     let mut a = app();
-    press(&mut a, &[KeyCode::Char('2')]);
+    press(&mut a, &[KeyCode::Char('1')]);
     let all = ids(&a, &["shop-web-1", "shop-db-1", "shop-api-1"]);
     let mut rows = all.clone();
     rows.push("shop".into());

@@ -68,9 +68,10 @@ const WHEEL: usize = 3;
 const HELD: Duration = Duration::from_millis(1100);
 /// What a shell in a container runs: bash where the image has it.
 const SHELL: &str = "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi";
+/// Projects first, above their containers; the UI opens on Containers.
 const TABS: [(Tab, &str); 6] = [
-  (Tab::Containers, "Containers"),
   (Tab::Projects, "Projects"),
+  (Tab::Containers, "Containers"),
   (Tab::Images, "Images"),
   (Tab::Volumes, "Volumes"),
   (Tab::Cleanup, "Cleanup"),
@@ -115,8 +116,8 @@ const EVERY_TAB: &[(&str, &str)] = &[
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Tab {
-  Containers,
   Projects,
+  Containers,
   Images,
   Volumes,
   Cleanup,
@@ -431,8 +432,8 @@ impl App {
       lists: [List::new(), List::new(), List::new(), List::new(), List::new(), List::new()],
       page: 10,
       orders: [
-        (Sort::Project, false),
         (Sort::Name, false),
+        (Sort::Project, false),
         (Sort::Size, false),
         (Sort::Size, false),
         (Sort::Size, false),
@@ -1820,7 +1821,7 @@ pub mod tests {
 
     // each tab keeps its own
     let mut a = app();
-    press(&mut a, &[KeyCode::Down, KeyCode::Char('3'), KeyCode::Down, KeyCode::Char('1')]);
+    press(&mut a, &[KeyCode::Down, KeyCode::Char('3'), KeyCode::Down, KeyCode::Char('2')]);
     assert_eq!(at(&mut a), "shop-db-1");
     press(&mut a, &[KeyCode::Char('3')]);
     assert_eq!(at(&mut a), "nginx:alpine");
@@ -1833,14 +1834,14 @@ pub mod tests {
     for (key, want) in [
       (KeyCode::Char('4'), Tab::Volumes),
       (KeyCode::Char('6'), Tab::Vm),
-      (KeyCode::Tab, Tab::Containers),
       (KeyCode::Tab, Tab::Projects),
-      (KeyCode::BackTab, Tab::Containers),
+      (KeyCode::Tab, Tab::Containers),
+      (KeyCode::BackTab, Tab::Projects),
       (KeyCode::BackTab, Tab::Vm),
       (KeyCode::Char('5'), Tab::Cleanup),
       (KeyCode::Char('7'), Tab::Cleanup),
-      (KeyCode::Char('2'), Tab::Projects),
-      (KeyCode::Char('1'), Tab::Containers),
+      (KeyCode::Char('1'), Tab::Projects),
+      (KeyCode::Char('2'), Tab::Containers),
     ] {
       press(&mut a, &[key]);
       assert_eq!(a.tab, want, "{key:?}");
@@ -1865,7 +1866,7 @@ pub mod tests {
     let rows = screen(&mut a, 120);
     let (top, low) = (&rows[0], &rows[23]);
     assert!(
-      top.starts_with("── 1 Containers  2 Projects  3 Images  4 Volumes  5 Cleanup  6 VM ──"),
+      top.starts_with("── 1 Projects  2 Containers  3 Images  4 Volumes  5 Cleanup  6 VM ──"),
       "{top}"
     );
     assert!(top.ends_with(&version), "{top}");
@@ -1878,12 +1879,12 @@ pub mod tests {
     assert!(rows[0].ends_with(&version) && rows[0].contains("6 VM ──"), "{}", rows[0]);
     let rows = screen(&mut a, 72);
     assert!(
-      rows[0].starts_with("── 1 Containers  2 Projects  3 Images  4 Volumes  5 Cleanup  6 VM ──")
+      rows[0].starts_with("── 1 Projects  2 Containers  3 Images  4 Volumes  5 Cleanup  6 VM ──")
     );
     assert!(!rows[0].contains("lodka"), "{}", rows[0]);
 
     let rows = screen(&mut a, 44);
-    assert!(rows[0].starts_with("── 1 Containers  2  3  4  5  6 ──"), "{}", rows[0]);
+    assert!(rows[0].starts_with("── 1  2 Containers  3  4  5  6 ──"), "{}", rows[0]);
     assert!(rows[23].ends_with("──── ? | space stop | x shell | delete ──"), "{}", rows[23]);
     assert!(!rows[23].contains("running"), "{}", rows[23]);
     assert_eq!(screen(&mut a, 24)[23], "────── ? | space stop ──");
@@ -1906,11 +1907,11 @@ pub mod tests {
   fn colors_of_the_frame() {
     let mut a = app();
     let bold = |x: Shown| x.modifier.contains(Modifier::BOLD);
-    assert_eq!(color_of(&mut a, "1 Containers", "1 Containers"), widgets::KEY);
-    assert!(bold(cell_of(&mut a, "1 Containers", "Containers")));
-    let other = cell_of(&mut a, "1 Containers", "Images");
+    assert_eq!(color_of(&mut a, "2 Containers", "2 Containers"), widgets::KEY);
+    assert!(bold(cell_of(&mut a, "2 Containers", "Containers")));
+    let other = cell_of(&mut a, "2 Containers", "Images");
     assert!(!bold(other.clone()) && other.modifier.contains(Modifier::DIM));
-    assert_eq!(color_of(&mut a, "1 Containers", "──"), widgets::BORDER);
+    assert_eq!(color_of(&mut a, "2 Containers", "──"), widgets::BORDER);
 
     // a hint's key is lit, alone or inside its word
     assert_eq!(color_of(&mut a, "| x shell", "?"), widgets::KEY);
@@ -1980,7 +1981,7 @@ pub mod tests {
 
     // each tab's own
     for (tab, title, keys) in [
-      ('2', "╭─ Projects ─", "space   start or stop its containers"),
+      ('1', "╭─ Projects ─", "space   start or stop its containers"),
       ('3', "╭─ Images ─", "d       delete"),
       ('4', "╭─ Volumes ─", "x       shell in a container that has it"),
       ('5', "╭─ Cleanup ─", "enter   clean"),
@@ -1990,7 +1991,7 @@ pub mod tests {
       let rows = screen(&mut a, 80);
       row(&rows, title);
       row(&rows, keys);
-      assert!(tab == '2' || !rows.concat().contains("restart"), "{tab}");
+      assert!(tab == '1' || !rows.concat().contains("restart"), "{tab}");
       press(&mut a, &[KeyCode::Esc]);
     }
   }
@@ -2110,7 +2111,7 @@ pub mod tests {
     // and lists with nothing in them
     let mut a = app();
     (a.containers, a.images, a.volumes) = (vec![], vec![], vec![]);
-    let empty = [('1', "no containers"), ('2', "no Compose projects"), ('3', "no images")];
+    let empty = [('2', "no containers"), ('1', "no Compose projects"), ('3', "no images")];
     for (tab, want) in empty.into_iter().chain([('4', "no volumes")]) {
       press(&mut a, &[KeyCode::Char(tab)]);
       assert_eq!(mid(&mut a), want);
@@ -2144,7 +2145,7 @@ pub mod tests {
     press(&mut a, &[KeyCode::Esc]);
 
     // not the lines, an empty row or a move
-    for (x, y) in [(5, 0), (5, 23), (5, 20)] {
+    for (x, y) in [(17, 0), (5, 23), (5, 20)] {
       click(&mut a, LEFT, Position::new(x, y));
     }
 
@@ -2444,7 +2445,7 @@ pub mod tests {
     press(&mut a, &[KeyCode::Char('3')]);
     a.tick(after(36_010));
     assert!(!a.sampling);
-    press(&mut a, &[KeyCode::Char('1'), KeyCode::Enter]);
+    press(&mut a, &[KeyCode::Char('2'), KeyCode::Enter]);
     assert!(a.logs.is_some());
     a.tick(after(36_020));
     assert!(!a.sampling);
@@ -2508,7 +2509,7 @@ pub mod tests {
     assert_eq!(measured(&f), 3);
     press(&mut a, &[KeyCode::Char('4')]);
     settle(&mut a, t, |a| measured(&f) == 4 && !a.reads());
-    press(&mut a, &[KeyCode::Char('1'), KeyCode::Char('i')]);
+    press(&mut a, &[KeyCode::Char('2'), KeyCode::Char('i')]);
     change(&mut a, 7);
     assert_eq!(measured(&f), 4);
 

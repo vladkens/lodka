@@ -6,7 +6,7 @@ A project is what its containers' labels say: `com.docker.compose.project`, its 
 
 ## Tasks
 
-- [x] The tab, second after Containers: a project a row with how many of its containers run, their CPU and memory together, its services and folder; sorted by name, CPU or memory
+- [x] The tab, first, above Containers, which the UI still opens on: a project a row with how many of its containers run, their CPU and memory together, its services and folder; sorted by name, CPU or memory
 - [x] Its keys on all its containers, in Compose's order: `Space` starts or stops, `r` restarts, `d` deletes them with the project's network, its volumes kept; `e` its folder in Finder, `c` copies the name
 - [ ] Enter opens the project's page as a container's: the logs of all its services together, a line each with its service, and its containers
 - [ ] From a container's page to its project's containers, once the filter is there

@@ -469,7 +469,7 @@ mod tests {
     }
 
     // each tab has its own order
-    press(&mut a, &[KeyCode::Char('3'), KeyCode::Char('s'), KeyCode::Char('1')]);
+    press(&mut a, &[KeyCode::Char('3'), KeyCode::Char('s'), KeyCode::Char('2')]);
     assert_eq!(a.orders[Tab::Containers as usize], (Sort::Project, false));
   }
 
