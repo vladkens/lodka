@@ -88,7 +88,7 @@ impl App {
     }
 
     out.retain(|p| self.finds(Tab::Projects, &[p.name]));
-    let (by, rev) = self.orders[Tab::Projects as usize];
+    let (by, rev) = self.chosen.orders[Tab::Projects as usize];
     let cpu = |p: &Project| self.project_load(p).1.unwrap_or(-1.0);
     let mem = |p: &Project| self.project_load(p).0;
     out.sort_by(|a, b| {
@@ -254,7 +254,7 @@ impl App {
     let widths = [w_name, STATE, LOAD, LOAD, SIZE];
     let widths: Vec<u16> = widths.into_iter().zip(shown).filter(|x| x.1).map(|x| x.0).collect();
 
-    let (sort, rev) = self.orders[Tab::Projects as usize];
+    let (sort, rev) = self.chosen.orders[Tab::Projects as usize];
     let head = |of: Option<Sort>, name: &str| sort.head(rev, of, name);
     let header = only([
       Cell::from(head(Some(Sort::Name), "NAME")),

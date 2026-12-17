@@ -175,6 +175,12 @@ pub fn docker_sock() -> PathBuf {
   state_dir().join("docker.sock")
 }
 
+/// What the person chose in the terminal UI that its next run keeps (tui/choices.rs), beside
+/// lodka.conf: the UI writes it, lodka.conf is the person's.
+pub fn ui_file() -> PathBuf {
+  config_dir().join("ui.conf")
+}
+
 /// The Mac's SSH agent that containers get: the `SSH_AUTH_SOCK` of the last `lodka start`, as its
 /// bytes. The VM reads it at each connection to the agent, so it holds across a sleep, a wake
 /// and a reboot, and a `lodka start` while the VM runs gives the VM that shell's agent.
@@ -399,7 +405,7 @@ pub fn with_sizes(text: &str, sizes: [Option<u32>; 3]) -> String {
 }
 
 /// A `key = value` line's key and value; None for a comment or a blank line.
-fn entry(line: &str) -> Option<(&str, &str)> {
+pub fn entry(line: &str) -> Option<(&str, &str)> {
   let line = line.trim();
   if line.starts_with('#') {
     return None;

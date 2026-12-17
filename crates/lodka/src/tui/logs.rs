@@ -228,10 +228,10 @@ pub struct Logs {
   home: bool,
   /// A line longer than the screen goes on in the rows under it, else it is cut there, as it
   /// is at first: one line a row reads down faster.
-  wraps: bool,
+  pub wraps: bool,
   /// Each line starts with the time Docker took it: a program's own time, if it writes one,
   /// may be another. `timed`: the lines have times.
-  times: bool,
+  pub times: bool,
   timed: bool,
   /// The lines selected: the one a click started on, and the one the mouse took it to.
   picked: Option<(usize, usize)>,

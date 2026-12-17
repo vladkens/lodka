@@ -158,7 +158,11 @@ impl App {
         self.logs = None;
         Action::None
       }
-      None if on_logs => logs.handle_key(code, shift),
+      None if on_logs => {
+        let action = logs.handle_key(code, shift);
+        (self.chosen.wraps, self.chosen.times) = (logs.wraps, logs.times);
+        action
+      }
       None => self.page_key(code),
     };
 
