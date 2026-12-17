@@ -1,3 +1,5 @@
+Done: 2026-12-17
+
 # Compose projects in the terminal UI
 
 What users of a project ask for first is to start, stop, restart or delete all of it at once, and to see what it is made of: its containers, volumes and networks. A project's containers can have any names (`container_name`), so a flat, sorted list of containers cannot show a project together: projects have a tab of their own, and a page each. The list of containers stays flat, by name, the project a column. A tab of projects, rows of projects above their containers and a filter of its own for a project came first and were dropped: they showed the same containers again, and the logs of a project together were not wanted.
@@ -15,3 +17,7 @@ A project is what its containers' labels say: `com.docker.compose.project`, its 
 - [x] The line starts with `/ search`, the sums on its right; what runs takes on the bottom line
 - [x] A Projects tab: a project a row; space, r and d act on all its containers; Enter opens its page: its containers, volumes and networks
 - [x] No folder in the project's row or page: a long path that says little; its volumes and networks are rows of the page
+
+## Result
+
+Projects have a tab of their own: a row each with how many of its containers run, what they take and its volumes' size. Space, `r` and `d` act on all its containers in Compose's order, the delete with its network and, on its second button, the volumes no other container uses. Enter opens a project's page: its containers in the order they start, as the Containers tab shows them, then its volumes and networks, rows of the same list with their own keys. Every list has a line on top, `/ search` and its sums, where `/` types what it finds without moving the rows; the bottom line has what the running containers take. Cleanup is a part of the VM tab. A project's folder is not shown, only opened with `e`: its path says little.
