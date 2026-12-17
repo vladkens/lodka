@@ -392,7 +392,8 @@ mod tests {
     // a container a row, its project in a column, a dash for none; over them how many in
     // each state
     let rows = screen(&mut a, 100);
-    assert!(rows[1].starts_with(" 11 containers   ● 5 up   ● 1 unhealthy   ● 1 restarting"));
+    assert!(rows[1].starts_with(" / search "));
+    assert!(rows[1].contains("   11 containers   ● 5 up   ● 1 unhealthy   ● 1 restarting"));
     let want = [
       " NAME        STATE            CPU%     MEM  PROJECT ↑  IMAGE         PORTS",
       " shop-api-1  ● up now            –       –  shop       alpine        –",

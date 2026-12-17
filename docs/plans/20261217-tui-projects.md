@@ -12,3 +12,4 @@ A project is what its containers' labels say: `com.docker.compose.project`, its 
 - [x] A delete, of a project or a container, can take its volumes: a second button, `With volumes`, names those no other container uses and their size
 - [x] Merge Cleanup into the VM tab: its state, then what takes its disk and what can go
 - [x] A line over each list: its sums, and what `/` finds in their place, so the rows never move
+- [x] The line starts with `/ search`, the sums on its right; what runs takes on the bottom line

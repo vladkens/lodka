@@ -812,8 +812,8 @@ impl App {
       self.measure();
     }
 
-    // CPU and memory of what runs, while the Containers tab shows them
-    let shown = self.tab == Tab::Containers && self.logs.is_none();
+    // CPU and memory of what runs, while the bottom line shows them: not under the logs
+    let shown = self.logs.is_none();
     let due = now.saturating_duration_since(self.sampled) >= STATS;
     if held && shown && self.running() > 0 && !self.sampling && due {
       self.sample(now);
@@ -1372,8 +1372,8 @@ impl App {
     let (tabs, places) = self.tabs(wide <= room);
     let tabs = fit(tabs, room);
 
-    // bottom left the VM with its sizes, or a message; the sizes give way to the hints
-    // the last hints give way on a narrow terminal, and to a message
+    // bottom left the VM's state and what its containers take, or a message; what they take
+    // gives way to the hints, the last hints to a narrow terminal and to a message
     let mut items = self.hints();
     let said = self.msg.width();
     let fits = |items: &[(&'static str, &'static str)]| {
@@ -1389,7 +1389,14 @@ impl App {
     let low = width.saturating_sub(9 + hints.iter().map(Span::width).sum::<usize>());
     let here = match () {
       _ if !self.msg.content.is_empty() => vec![self.msg.clone()],
-      _ => self.vm.spans(),
+      _ => {
+        let (mut here, load) = (self.vm.spans(), self.load());
+        if line::width(&here) + line::width(&load) <= low {
+          here.extend(load);
+        }
+
+        here
+      }
     };
 
     let mut block = rule().title(left(tabs)).title_bottom(right(hints));
@@ -2586,7 +2593,7 @@ pub mod tests {
     let (mut a, f) = linked(recorded(), t);
     assert!(a.running() > 0);
 
-    // hours without a key: the events stay, CPU and memory are read on the Containers tab
+    // hours without a key: the events stay, CPU and memory are read for the bottom line
     a.tick(after(36_000));
     assert!(a.link.events.is_some());
     settle(&mut a, after(36_000), |a| !a.sampling && a.stats.len() == a.running());
@@ -2596,10 +2603,11 @@ pub mod tests {
     settle(&mut a, after(36_002), |a| !a.sampling);
     assert_eq!(asked(&f, "GET /containers/") - 1, 2 * a.running());
 
-    // not on another tab, nor under the logs
+    // on the other tabs too, for the bottom line; not under the logs
     press(&mut a, &[KeyCode::Char('2')]);
     a.tick(after(36_010));
-    assert!(!a.sampling);
+    assert!(a.sampling);
+    settle(&mut a, after(36_010), |a| !a.sampling);
     press(&mut a, &[KeyCode::Char('1'), KeyCode::Enter]);
     assert!(a.logs.is_some());
     a.tick(after(36_020));
