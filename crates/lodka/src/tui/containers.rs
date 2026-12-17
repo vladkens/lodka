@@ -47,6 +47,15 @@ impl Row<'_> {
 /// project or image, in the tab's order: by name; by CPU or memory, the most first, what stopped
 /// last; by project, those of none last. Ties go by name.
 pub fn rows<'a>(all: &'a [Container], app: &App) -> Vec<Row<'a>> {
+  // a project's page: its containers in the order they start, whatever `/` finds
+  if let Some((name, _)) = &app.project {
+    let theirs: Vec<&Container> =
+      all.iter().filter(|c| c.project() == Some(name.as_str())).collect();
+    let order = docker::ordered(&theirs);
+    let at = |id: &String| theirs.iter().find(|c| c.id == *id).map(|&c| Row(c, true));
+    return order.iter().filter_map(at).collect();
+  }
+
   let (by, rev) = app.orders[Tab::Containers as usize];
   let stat = |c: &Container| app.stats.get(&c.id).filter(|_| c.up());
   let load = |c: &Container| stat(c).and_then(|x| x.1).unwrap_or(-1.0);
@@ -109,8 +118,13 @@ impl App {
     rows(&self.containers, self)
   }
 
-  /// The selected row's name and its container.
+  /// The selected row's name and its container; on the Projects tab, the selected project's
+  /// and its containers.
   pub fn picked(&self) -> Option<(String, Vec<&Container>)> {
+    if self.tab == Tab::Projects {
+      return self.picked_project();
+    }
+
     let row = self.container_rows().into_iter().find(|x| x.key() == self.sel());
     row.map(|Row(c, _)| (c.name().to_string(), vec![c]))
   }
@@ -155,14 +169,22 @@ impl App {
   pub fn draw_containers(&mut self, f: &mut Frame, inner: Rect) {
     let now = self.at;
     let rows = self.container_rows();
-    let all = &self.containers;
-    let widest = |of: &dyn Fn(&Container) -> usize| all.iter().map(of).max().unwrap_or(0) as u16;
+    // the columns fit all the containers, so they stay as `/` finds; a project's page, its own
+    let all: Vec<&Container> = match self.project {
+      Some(_) => rows.iter().map(|x| x.0).collect(),
+      None => self.containers.iter().collect(),
+    };
+
+    let widest =
+      |of: &dyn Fn(&Container) -> usize| all.iter().map(|&c| of(c)).max().unwrap_or(0) as u16;
 
     // a column is as wide as its widest value, up to a limit; the last one shown takes the rest
     let projects = widest(&|c| c.project().map_or(0, |x| x.chars().count()));
     // a sorted header has its arrow: `NAME ↑`, `PROJECT ↑`
     let w_project = projects.clamp(9, PROJECT);
-    let w_name = widest(&|c| c.name().chars().count()).clamp(6, NAME);
+    // on a project's page, its containers are a part of it, under their own header
+    let page = self.project.is_some();
+    let w_name = widest(&|c| c.name().chars().count()).clamp(if page { 10 } else { 6 }, NAME);
     let w_image = widest(&|c| image(c).chars().count()).clamp(5, IMAGE);
     let w_ports = widest(&|c| c.published().join(" ").chars().count()).clamp(5, PORTS);
 
@@ -178,7 +200,7 @@ impl App {
     let has_load = fits(2 * LOAD + GAP, true);
     let has_ports = fits(w_ports, has_load);
     let has_image = fits(w_image, has_ports);
-    let has_project = fits(w_project, has_image && projects > 0);
+    let has_project = fits(w_project, has_image && projects > 0 && !page);
     let shown = [true, true, has_load, has_load, has_project, has_image, has_ports];
     let only = |cells: [Cell<'static>; 7]| -> Vec<Cell<'static>> {
       cells.into_iter().zip(shown).filter(|x| x.1).map(|x| x.0).collect()
@@ -190,10 +212,11 @@ impl App {
     // the cells of the ports, which are last when they show
     let room = usize::from(inner.width.saturating_sub(widths.iter().map(|w| w + GAP).sum()));
 
+    // the page's rows go in the order they start: no column is sorted
     let (sort, rev) = self.orders[Tab::Containers as usize];
-    let head = |of: Option<Sort>, name: &str| sort.head(rev, of, name);
+    let head = |of: Option<Sort>, name: &str| sort.head(rev, of.filter(|_| !page), name);
     let header = only([
-      Cell::from(head(Some(Sort::Name), "NAME")),
+      Cell::from(head(Some(Sort::Name), if page { "CONTAINERS" } else { "NAME" })),
       Cell::from(head(None, "STATE")),
       Cell::from(Line::from(head(Some(Sort::Cpu), "CPU%")).right_aligned()),
       Cell::from(Line::from(head(Some(Sort::Mem), "MEM")).right_aligned()),
@@ -239,7 +262,7 @@ impl App {
     let cols = self.draw_rows(f, inner, &widths, header, cells);
     let sorts =
       [Some(Sort::Name), None, Some(Sort::Cpu), Some(Sort::Mem), Some(Sort::Project), None, None];
-    let sorts = sorts.into_iter().zip(shown).filter(|x| x.1).map(|x| x.0);
+    let sorts = sorts.into_iter().zip(shown).filter(|x| x.1).map(|x| x.0.filter(|_| !page));
     self.hits.heads = sorts.zip(cols).filter_map(|(x, r)| Some((x?, r))).collect();
   }
 

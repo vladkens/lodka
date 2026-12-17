@@ -69,8 +69,9 @@ const WHEEL: usize = 3;
 const HELD: Duration = Duration::from_millis(1100);
 /// What a shell in a container runs: bash where the image has it.
 const SHELL: &str = "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi";
-const TABS: [(Tab, &str); 4] = [
+const TABS: [(Tab, &str); 5] = [
   (Tab::Containers, "Containers"),
+  (Tab::Projects, "Projects"),
   (Tab::Images, "Images"),
   (Tab::Volumes, "Volumes"),
   (Tab::Vm, "VM"),
@@ -86,9 +87,17 @@ fn tab_keys(tab: Tab) -> &'static [(&'static str, &'static str)] {
       ("d", "delete"),
       ("o", "the published port in the browser"),
       ("e", "the project's folder in Finder"),
-      ("a", "start, stop, restart or delete its project"),
       ("/", "find by name, project or image"),
       ("i", "details"),
+      ("c", "copy the name"),
+    ],
+    Tab::Projects => &[
+      ("enter", "open: its containers, volumes, networks"),
+      ("space", "start or stop its containers"),
+      ("r", "restart them"),
+      ("d", "delete them and its network"),
+      ("e", "its folder in Finder"),
+      ("/", "find by name or folder"),
       ("c", "copy the name"),
     ],
     Tab::Images => &[("d", "delete"), ("c", "copy the name"), ("/", "find by name")],
@@ -103,7 +112,7 @@ fn tab_keys(tab: Tab) -> &'static [(&'static str, &'static str)] {
 }
 
 const EVERY_TAB: &[(&str, &str)] = &[
-  ("1-4", "tabs"),
+  ("1-5", "tabs"),
   ("g G", "the first row, the last"),
   ("s S", "sort by the next column, turn the order"),
   ("q", "quit"),
@@ -112,6 +121,7 @@ const EVERY_TAB: &[(&str, &str)] = &[
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Tab {
   Containers,
+  Projects,
   Images,
   Volumes,
   Vm,
@@ -136,6 +146,7 @@ impl Sort {
   fn next(self, tab: Tab) -> Self {
     let cols: &[Sort] = match tab {
       Tab::Containers => &[Sort::Name, Sort::Cpu, Sort::Mem, Sort::Project],
+      Tab::Projects => &[Sort::Name, Sort::Cpu, Sort::Mem],
       _ => &[Sort::Age, Sort::Size, Sort::Name, Sort::Used],
     };
 
@@ -311,8 +322,6 @@ struct Hits {
 }
 
 /// What makes the window a button opens, as the app is then.
-type Ask = fn(&App) -> Option<Window>;
-
 /// A window over the screen, the same for all there is to ask or to say, as dudl's dialog: a
 /// question before a job, or a notice of why something was not done.
 pub struct Window {
@@ -326,9 +335,6 @@ pub struct Window {
   data: String,
   /// What its buttons do before No, as they say it; none in a notice.
   jobs: Vec<(&'static str, Job)>,
-  /// A button after them that asks again, by the window it opens then, so with the sizes of
-  /// then.
-  next: Option<(&'static str, Ask)>,
   /// The selected button: the first, which does it, when it opens.
   button: usize,
 }
@@ -337,24 +343,18 @@ impl Window {
   /// The question before `job`, which the button `verb` answers.
   pub fn ask(title: &str, text: String, size: String, verb: &'static str, job: Job) -> Window {
     let (title, jobs) = (title.into(), vec![(verb, job)]);
-    Window { title, text, size, data: String::new(), jobs, next: None, button: 0 }
+    Window { title, text, size, data: String::new(), jobs, button: 0 }
   }
 
   /// Why what a key asked for was not done.
   pub fn notice(title: &str, text: String) -> Window {
     let (size, data) = (String::new(), String::new());
-    Window { title: title.into(), text, size, data, jobs: vec![], next: None, button: 0 }
+    Window { title: title.into(), text, size, data, jobs: vec![], button: 0 }
   }
 
   /// Another button before No, `verb`, that does `job` instead.
   pub fn or(mut self, verb: &'static str, job: Job) -> Window {
     self.jobs.push((verb, job));
-    self
-  }
-
-  /// A last button before No, `verb`, that opens the window `ask` makes instead.
-  pub fn then(mut self, verb: &'static str, ask: Ask) -> Window {
-    self.next = Some((verb, ask));
     self
   }
 
@@ -365,7 +365,7 @@ impl Window {
 
   /// The last button: No, or a notice's OK.
   fn last(&self) -> usize {
-    self.jobs.len() + usize::from(self.next.is_some())
+    self.jobs.len()
   }
 }
 
@@ -388,11 +388,11 @@ pub struct App {
   loaded: bool,
   /// The last sample of each running container, and its load since the one before.
   stats: HashMap<String, (Sample, Option<f64>)>,
-  lists: [List; 4],
+  lists: [List; 5],
   /// Rows of a page, in the last frame.
   page: usize,
   /// Each tab's sorted column, and whether its order is turned from the column's own.
-  orders: [(Sort, bool); 4],
+  orders: [(Sort, bool); 5],
   /// The rows a job works on, with what they say meanwhile.
   busy: HashMap<String, &'static str>,
   jobs: usize,
@@ -420,10 +420,13 @@ pub struct App {
   help: bool,
   /// The container page open over the tabs: its logs, and what else it shows.
   logs: Option<Logs>,
+  /// The project whose page is open over the Containers tab, and that tab's selection to put
+  /// back when it closes.
+  project: Option<(String, List)>,
   inside: Page,
   /// What `/` finds on each tab, whether it is being typed, and what it found before: Esc
   /// while typing goes back to that.
-  find: [String; 4],
+  find: [String; 5],
   typing: bool,
   before: String,
 }
@@ -456,9 +459,15 @@ impl App {
       df: None,
       loaded: false,
       stats: HashMap::new(),
-      lists: [List::new(), List::new(), List::new(), List::new()],
+      lists: Default::default(),
       page: 10,
-      orders: [(Sort::Name, false), (Sort::Size, false), (Sort::Size, false), (Sort::Size, false)],
+      orders: [
+        (Sort::Name, false),
+        (Sort::Name, false),
+        (Sort::Size, false),
+        (Sort::Size, false),
+        (Sort::Size, false),
+      ],
       busy: HashMap::new(),
       jobs: 0,
       reading: false,
@@ -477,6 +486,7 @@ impl App {
       panel: false,
       help: false,
       logs: None,
+      project: None,
       inside: Page::default(),
       find: Default::default(),
       typing: false,
@@ -629,15 +639,22 @@ impl App {
 
     // the page's container may have started, stopped or changed
     self.inspect_page();
+
+    // a project's page closes once the project has no container left
+    let name = self.project.as_ref().map(|x| x.0.as_str());
+    if name.is_some() && !self.containers.iter().any(|c| c.project() == name) {
+      self.close_project();
+    }
   }
 
   /// Whether what shows has sizes that only Docker's disk usage gives: the images' sums, the
   /// volumes, the cleans, what a container wrote in the dialog before it goes.
   fn sized(&self) -> bool {
     match self.tab {
-      Tab::Images | Tab::Volumes | Tab::Vm => true,
+      Tab::Projects | Tab::Images | Tab::Volumes | Tab::Vm => true,
       Tab::Containers => {
-        matches!(self.window.as_ref().and_then(Window::what), Some(What::Remove(..)))
+        let removes = matches!(self.window.as_ref().and_then(Window::what), Some(What::Remove(..)));
+        removes || self.project.is_some()
       }
     }
   }
@@ -831,6 +848,7 @@ impl App {
   fn keys(&self) -> Vec<String> {
     match self.tab {
       Tab::Containers => self.container_rows().iter().map(|x| x.key()).collect(),
+      Tab::Projects => self.projects().iter().map(|x| x.name.to_string()).collect(),
       Tab::Images => self.image_rows().into_iter().map(|x| x.key).collect(),
       Tab::Volumes => self.volume_rows().into_iter().map(|x| x.name).collect(),
       Tab::Vm => self.vm_rows().into_iter().map(|x| x.0).collect(),
@@ -864,7 +882,8 @@ impl App {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let panel = self.panel && self.tab == Tab::Containers;
     let found = !self.find[self.tab as usize].is_empty();
-    let over = self.window.is_some() || self.logs.is_some() || self.help || panel || found;
+    let page = self.project.is_some();
+    let over = self.window.is_some() || self.logs.is_some() || self.help || panel || found || page;
     let code = match code {
       KeyCode::Char('q') if over => KeyCode::Esc,
       KeyCode::Char('q') => return Action::Quit,
@@ -916,9 +935,14 @@ impl App {
       return Action::None;
     }
 
+    // a tab's key leaves a project's page for that tab
+    if matches!(code, KeyCode::Char('1'..='5') | KeyCode::Tab | KeyCode::BackTab) {
+      self.close_project();
+    }
+
     let at = TABS.iter().position(|x| x.0 == self.tab).unwrap_or(0);
     match code {
-      KeyCode::Char(c @ '1'..='4') => self.tab = TABS[c as usize - '1' as usize].0,
+      KeyCode::Char(c @ '1'..='5') => self.tab = TABS[c as usize - '1' as usize].0,
       KeyCode::Tab => self.tab = TABS[(at + 1) % TABS.len()].0,
       KeyCode::BackTab => self.tab = TABS[(at + TABS.len() - 1) % TABS.len()].0,
       KeyCode::Enter => {
@@ -926,11 +950,11 @@ impl App {
         self.entered = self.window.is_some().then_some(now);
       }
       KeyCode::Esc if self.panel => self.panel = false,
+      KeyCode::Esc if self.project.is_some() => self.close_project(),
       KeyCode::Esc => self.find[self.tab as usize].clear(),
       KeyCode::Char('/') if self.sorts() => {
         (self.typing, self.before) = (true, self.find[self.tab as usize].clone())
       }
-      KeyCode::Char('a') => self.ask_all(),
       KeyCode::Char(' ') => return self.toggle(),
       KeyCode::Char('r') => self.restart(),
       KeyCode::Char('d') => self.ask(),
@@ -1013,7 +1037,10 @@ impl App {
     let head = self.hits.heads.iter().find(|x| x.1.contains(at)).map(|x| x.0);
 
     match (wheel, tab, head) {
-      (0, Some(tab), _) => self.tab = tab,
+      (0, Some(tab), _) => {
+        self.close_project();
+        self.tab = tab;
+      }
       // the sorted column again turns its order
       (0, None, Some(sort)) => {
         let order = &mut self.orders[self.tab as usize];
@@ -1053,13 +1080,15 @@ impl App {
 
   /// Whether the tab's rows have an order to choose.
   fn sorts(&self) -> bool {
-    matches!(self.tab, Tab::Containers | Tab::Images | Tab::Volumes)
+    let lists = matches!(self.tab, Tab::Containers | Tab::Projects | Tab::Images | Tab::Volumes);
+    lists && self.project.is_none()
   }
 
-  /// Enter on the selected row: a container's logs, a clean.
+  /// Enter on the selected row: a container's logs, a project's page, a clean.
   fn open(&mut self) {
     match self.tab {
       Tab::Containers => self.open_logs(),
+      Tab::Projects => self.open_project(),
       Tab::Vm => self.ask(),
       _ => {}
     }
@@ -1090,7 +1119,7 @@ impl App {
   /// Space: starts the selected container, project or the VM at once, asks before it stops one.
   fn toggle(&mut self) -> Action {
     match self.tab {
-      Tab::Containers => {
+      Tab::Containers | Tab::Projects => {
         let Some((name, all)) = self.picked() else { return Action::None };
         let (up, down): (Vec<&Container>, Vec<&Container>) = all.iter().partition(|x| x.up());
         if up.is_empty() {
@@ -1099,8 +1128,8 @@ impl App {
         }
 
         let what = What::Stop(docker::waves(&up).into_iter().rev().collect());
-        let text = format!("{name} will be stopped.");
-        let ask = |x| Window::ask("Stop container?", text, String::new(), "stop", x);
+        let (title, text) = self.asks("Stop", &name, "stopped");
+        let ask = |x| Window::ask(title, text, String::new(), "stop", x);
         self.open_window(self.job(what, &name).map(ask));
         Action::None
       }
@@ -1114,15 +1143,30 @@ impl App {
 
   /// `r`: asks before the selected container or project restarts.
   fn restart(&mut self) {
-    let picked = if self.tab == Tab::Containers { self.picked() } else { None };
-    let Some((name, all)) = picked else { return };
-    let text = format!("{name} will be restarted.");
+    let rows = matches!(self.tab, Tab::Containers | Tab::Projects);
+    let Some((name, all)) = self.picked().filter(|_| rows) else { return };
+    let (title, text) = self.asks("Restart", &name, "restarted");
     let job = self.job(What::Restart(docker::ordered(&all)), &name);
-    let ask = |x| Window::ask("Restart container?", text, String::new(), "restart", x);
+    let ask = |x| Window::ask(title, text, String::new(), "restart", x);
     self.open_window(job.map(ask));
   }
 
-  /// The job on the selected row of the Containers tab.
+  /// A window's title and words before `verb` is done to the selected container, or to the
+  /// containers of the selected project.
+  fn asks(&self, verb: &str, name: &str, done: &str) -> (&'static str, String) {
+    match (self.tab, verb) {
+      (Tab::Projects, "Stop") => {
+        ("Stop project?", format!("The containers of {name} will be {done}."))
+      }
+      (Tab::Projects, _) => {
+        ("Restart project?", format!("The containers of {name} will be {done}."))
+      }
+      (_, "Stop") => ("Stop container?", format!("{name} will be {done}.")),
+      _ => ("Restart container?", format!("{name} will be {done}.")),
+    }
+  }
+
+  /// The job on the selected row of the Containers or the Projects tab.
   fn job(&self, what: What, name: &str) -> Option<Job> {
     let (_, all) = self.picked()?;
     let mut rows: Vec<String> = all.iter().map(|x| x.id.clone()).collect();
@@ -1135,6 +1179,7 @@ impl App {
   fn ask(&mut self) {
     let asked = match self.tab {
       Tab::Containers => self.ask_container(),
+      Tab::Projects => self.ask_project(),
       Tab::Images => self.ask_image(),
       Tab::Volumes => self.ask_volume(),
       Tab::Vm => self.ask_clean(),
@@ -1163,11 +1208,6 @@ impl App {
     }
 
     let Some(x) = self.window.take() else { return Action::None };
-    if let Some((_, ask)) = x.next.filter(|_| x.button == x.jobs.len()) {
-      self.open_window(ask(self));
-      return Action::None;
-    }
-
     match x.jobs.into_iter().nth(x.button) {
       Some((_, job)) => Action::Job(job),
       None => Action::None,
@@ -1176,7 +1216,7 @@ impl App {
 
   fn finder(&mut self) -> Action {
     let found = match self.tab {
-      Tab::Containers => match self.folder() {
+      Tab::Containers | Tab::Projects => match self.folder() {
         Some(x) => x,
         None => return Action::None,
       },
@@ -1215,7 +1255,7 @@ impl App {
 
   fn copy(&mut self) -> Action {
     let name = match self.tab {
-      Tab::Containers => self.picked().map(|x| x.0),
+      Tab::Containers | Tab::Projects => self.picked().map(|x| x.0),
       Tab::Images => self.image_rows().into_iter().find(|x| x.key == self.sel()).map(|x| x.target),
       Tab::Volumes => Some(self.sel().to_string()).filter(|x| !x.is_empty()),
       _ => None,
@@ -1277,6 +1317,7 @@ impl App {
 
     match self.tab {
       Tab::Containers => out.extend(self.container_hints()),
+      Tab::Projects => out.extend(self.project_hints()),
       Tab::Images => {
         let row = self.image_rows().into_iter().find(|x| x.key == self.sel());
         out.extend(row.filter(|x| x.used.is_empty()).map(|_| ("d", "delete")));
@@ -1314,6 +1355,7 @@ impl App {
     let mut out = vec![("space", if up { "stop" } else { "start" })];
     out.extend(runs.then_some(("x", "shell")));
     out.push(("d", "delete"));
+    out.extend(self.project.as_ref().map(|_| ("esc", "close")));
     out
   }
 
@@ -1322,6 +1364,7 @@ impl App {
     let empty = match self.tab {
       Tab::Vm => return None,
       Tab::Containers => self.containers.is_empty().then_some("no containers"),
+      Tab::Projects => self.projects().is_empty().then_some("no Compose projects"),
       Tab::Images => self.images.is_empty().then_some("no images"),
       Tab::Volumes => self.volumes.is_empty().then_some("no volumes"),
     };
@@ -1399,13 +1442,29 @@ impl App {
       }
     };
 
+    // a project's page: its name and state for the tabs, its folder for the version
+    let (tabs, version) = match self.project.is_some() {
+      true => {
+        // the folder's end matters more than its start, and gives way to the name
+        let (name, folder) = self.project_title();
+        let room = width.saturating_sub(10 + line::width(&name));
+        let folder = match room >= 8 && !folder.is_empty() {
+          true => vec![faint(widgets::shorten(&folder, room))],
+          false => vec![],
+        };
+
+        (fit(name, width.saturating_sub(6)), folder)
+      }
+      false => (tabs, if version.is_empty() { vec![] } else { vec![text(version)] }),
+    };
+
     let mut block = rule().title(left(tabs)).title_bottom(right(hints));
     if low >= 8 {
       block = block.title_bottom(left(fit(here, low)));
     }
 
     if !version.is_empty() {
-      block = block.title(right(vec![text(version)]));
+      block = block.title(right(version));
     }
 
     let inner = block.inner(area);
@@ -1413,7 +1472,9 @@ impl App {
 
     // a tab starts after the corner and `─ `
     let place = |&(tab, x, w): &(Tab, u16, u16)| (tab, Rect::new(area.x + 3 + x, area.y, w, 1));
-    self.hits.tabs = places.iter().map(place).collect();
+    if self.project.is_none() {
+      self.hits.tabs = places.iter().map(place).collect();
+    }
 
     // a list's first line its sums, or what `/` finds in their place: the rows stay put
     let lined = self.sorts() && self.loaded && self.vm != Vm::Stopped && inner.height > 1;
@@ -1436,7 +1497,9 @@ impl App {
         f.render_widget(Line::from(dim(why)).centered(), mid);
       }
       None => match self.tab {
+        Tab::Containers if self.project.is_some() => self.draw_project(f, inner),
         Tab::Containers => self.draw_containers(f, inner),
+        Tab::Projects => self.draw_projects(f, inner),
         Tab::Images => self.draw_images(f, inner),
         Tab::Volumes => self.draw_volumes(f, inner),
         Tab::Vm => self.draw_vm(f, inner),
@@ -1510,7 +1573,7 @@ fn draw_window(f: &mut Frame, x: &Window) -> (Rect, Vec<Rect>) {
 
   // as dudl's: centred below a blank row, 3 apart; the selected one a gray bar, the others
   // with dim brackets
-  let verbs = x.jobs.iter().map(|x| x.0).chain(x.next.map(|x| x.0));
+  let verbs = x.jobs.iter().map(|x| x.0);
   let mut labels: Vec<String> =
     verbs.map(|v| format!("{}{}", v[..1].to_uppercase(), &v[1..])).collect();
   labels.push(if labels.is_empty() { "OK" } else { "No" }.into());
@@ -1923,9 +1986,9 @@ pub mod tests {
 
     // each tab keeps its own
     let mut a = app();
-    press(&mut a, &[KeyCode::Down, KeyCode::Char('2'), KeyCode::Down, KeyCode::Char('1')]);
+    press(&mut a, &[KeyCode::Down, KeyCode::Char('3'), KeyCode::Down, KeyCode::Char('1')]);
     assert_eq!(at(&mut a), "shop-db-1");
-    press(&mut a, &[KeyCode::Char('2')]);
+    press(&mut a, &[KeyCode::Char('3')]);
     assert_eq!(at(&mut a), "nginx:alpine");
   }
 
@@ -1991,13 +2054,13 @@ pub mod tests {
     press(&mut a, &[KeyCode::Esc]);
 
     // each tab its own; the VM's has nothing to find
-    press(&mut a, &[KeyCode::Char('2'), KeyCode::Char('/')]);
+    press(&mut a, &[KeyCode::Char('3'), KeyCode::Char('/')]);
     typed(&mut a, "nginx");
     press(&mut a, &[KeyCode::Enter]);
     assert_eq!(a.keys(), ["nginx:alpine"]);
     press(&mut a, &[KeyCode::Char('1')]);
     assert_eq!(names(&a).len(), 11);
-    press(&mut a, &[KeyCode::Char('4'), KeyCode::Char('/')]);
+    press(&mut a, &[KeyCode::Char('5'), KeyCode::Char('/')]);
     assert!(!a.typing);
   }
 
@@ -2006,12 +2069,15 @@ pub mod tests {
     let mut a = app();
     assert_eq!(a.tab, Tab::Containers);
     for (key, want) in [
-      (KeyCode::Char('3'), Tab::Volumes),
-      (KeyCode::Char('4'), Tab::Vm),
-      (KeyCode::Tab, Tab::Containers),
-      (KeyCode::BackTab, Tab::Vm),
+      (KeyCode::Char('4'), Tab::Volumes),
       (KeyCode::Char('5'), Tab::Vm),
-      (KeyCode::Char('2'), Tab::Images),
+      (KeyCode::Tab, Tab::Containers),
+      (KeyCode::Tab, Tab::Projects),
+      (KeyCode::BackTab, Tab::Containers),
+      (KeyCode::BackTab, Tab::Vm),
+      (KeyCode::Char('6'), Tab::Vm),
+      (KeyCode::Char('3'), Tab::Images),
+      (KeyCode::Char('2'), Tab::Projects),
       (KeyCode::Char('1'), Tab::Containers),
     ] {
       press(&mut a, &[key]);
@@ -2023,9 +2089,9 @@ pub mod tests {
     let x = |text: &str| top[..top.find(text).unwrap()].chars().count() as u16;
     click(&mut a, LEFT, Position::new(x("Volumes") + 3, 0));
     assert_eq!(a.tab, Tab::Volumes);
-    click(&mut a, LEFT, Position::new(x("4 VM"), 0));
+    click(&mut a, LEFT, Position::new(x("5 VM"), 0));
     assert_eq!(a.tab, Tab::Vm);
-    click(&mut a, LEFT, Position::new(x("4 VM") - 1, 0));
+    click(&mut a, LEFT, Position::new(x("5 VM") - 1, 0));
     click(&mut a, LEFT, Position::new(x("lodka v"), 0));
     assert_eq!(a.tab, Tab::Vm);
   }
@@ -2036,27 +2102,28 @@ pub mod tests {
     let version = format!(" lodka v{} ──", env!("CARGO_PKG_VERSION"));
     let rows = screen(&mut a, 120);
     let (top, low) = (&rows[0], &rows[23]);
-    assert!(top.starts_with("── 1 Containers  2 Images  3 Volumes  4 VM ──"), "{top}");
+    let tabs = "── 1 Containers  2 Projects  3 Images  4 Volumes  5 VM ──";
+    assert!(top.starts_with(tabs), "{top}");
     assert!(top.ends_with(&version), "{top}");
     assert!(low.starts_with("── ● running ────"), "{low}");
     assert!(low.ends_with("── ? | space stop | x shell | delete ──"), "{low}");
 
     // narrower, the version gives way, then the names of the other tabs, the VM's state, the
     // last hints
-    let rows = screen(&mut a, 64);
-    assert!(rows[0].ends_with(&version) && rows[0].contains("4 VM ──"), "{}", rows[0]);
-    let rows = screen(&mut a, 54);
-    assert!(rows[0].starts_with("── 1 Containers  2 Images  3 Volumes  4 VM ──"), "{}", rows[0]);
+    let rows = screen(&mut a, 76);
+    assert!(rows[0].ends_with(&version) && rows[0].contains("5 VM ──"), "{}", rows[0]);
+    let rows = screen(&mut a, 66);
+    assert!(rows[0].starts_with(tabs), "{}", rows[0]);
     assert!(!rows[0].contains("lodka"), "{}", rows[0]);
 
     let rows = screen(&mut a, 44);
-    assert!(rows[0].starts_with("── 1 Containers  2  3  4 ──"), "{}", rows[0]);
+    assert!(rows[0].starts_with("── 1 Containers  2  3  4  5 ──"), "{}", rows[0]);
     assert!(rows[23].ends_with("──── ? | space stop | x shell | delete ──"), "{}", rows[23]);
     assert!(!rows[23].contains("running"), "{}", rows[23]);
     assert_eq!(screen(&mut a, 24)[23], "────── ? | space stop ──");
 
-    press(&mut a, &[KeyCode::Char('3')]);
-    assert!(screen(&mut a, 30)[0].starts_with("── 1  2  3 Volumes  4 ──"));
+    press(&mut a, &[KeyCode::Char('4')]);
+    assert!(screen(&mut a, 34)[0].starts_with("── 1  2  3  4 Volumes  5 ──"));
 
     // tiny, nothing breaks
     for (w, h) in [(1, 1), (5, 2), (12, 3), (20, 4)] {
@@ -2115,7 +2182,7 @@ pub mod tests {
     // the tab's keys, then those of every tab; none the screen says by itself
     let y = |x: &str| rows.iter().position(|r| r.contains(x)).unwrap();
     assert!(
-      y("c       copy the name") < y("1-4     tabs") && y("1-4     tabs") < y("q       quit")
+      y("c       copy the name") < y("1-5     tabs") && y("1-5     tabs") < y("q       quit")
     );
     assert!(!["wheel", "click"].iter().any(|x| rows.concat().contains(x)));
     assert_eq!(color_of(&mut a, "start or stop", "space"), widgets::KEY);
@@ -2146,15 +2213,16 @@ pub mod tests {
 
     // each tab's own
     for (tab, title, keys) in [
-      ('2', "╭─ Images ─", "d       delete"),
-      ('3', "╭─ Volumes ─", "x       shell in a container that has it"),
-      ('4', "╭─ VM ─", "enter   clean what can go of the disk"),
+      ('2', "╭─ Projects ─", "enter   open: its containers, volumes, networks"),
+      ('3', "╭─ Images ─", "d       delete"),
+      ('4', "╭─ Volumes ─", "x       shell in a container that has it"),
+      ('5', "╭─ VM ─", "enter   clean what can go of the disk"),
     ] {
       press(&mut a, &[KeyCode::Char(tab), KeyCode::Char('?')]);
       let rows = screen(&mut a, 80);
       row(&rows, title);
       row(&rows, keys);
-      assert!(!rows.concat().contains("restart"), "{tab}");
+      assert!(tab == '2' || !rows.concat().contains("restart"), "{tab}");
       press(&mut a, &[KeyCode::Esc]);
     }
   }
@@ -2274,7 +2342,13 @@ pub mod tests {
     // and lists with nothing in them
     let mut a = app();
     (a.containers, a.images, a.volumes) = (vec![], vec![], vec![]);
-    for (tab, want) in [('1', "no containers"), ('2', "no images"), ('3', "no volumes")] {
+    let empty = [
+      ('1', "no containers"),
+      ('2', "no Compose projects"),
+      ('3', "no images"),
+      ('4', "no volumes"),
+    ];
+    for (tab, want) in empty {
       press(&mut a, &[KeyCode::Char(tab)]);
       assert_eq!(mid(&mut a), want);
       assert_eq!(
@@ -2649,7 +2723,7 @@ pub mod tests {
     assert_eq!((measured(&f), a.df.is_none()), (0, true));
 
     // the VM tab shows it: read once there, and again after a change
-    press(&mut a, &[KeyCode::Char('4')]);
+    press(&mut a, &[KeyCode::Char('5')]);
     settle(&mut a, t, |a| a.df.is_some() && !a.reads());
     assert!(screen(&mut a, 100).iter().any(|x| x.contains("Build cache")));
     a.tick(t);
@@ -2666,16 +2740,24 @@ pub mod tests {
     settle(&mut a, t, |a| measured(&f) == 3 && !a.reads());
     assert!(!a.failed);
 
-    // so do Images, for their sums, and Volumes; not the details of a container
+    // so do Projects and a project's page, for their volumes, Images, for their sums, and
+    // Volumes; not the details of a container
     press(&mut a, &[KeyCode::Char('2')]);
     change(&mut a, 6);
     settle(&mut a, t, |a| measured(&f) == 4 && !a.reads());
-    press(&mut a, &[KeyCode::Char('3')]);
+    press(&mut a, &[KeyCode::Enter]);
     change(&mut a, 7);
     settle(&mut a, t, |a| measured(&f) == 5 && !a.reads());
-    press(&mut a, &[KeyCode::Char('1'), KeyCode::Char('i')]);
+
+    press(&mut a, &[KeyCode::Char('3')]);
     change(&mut a, 8);
-    assert_eq!(measured(&f), 5);
+    settle(&mut a, t, |a| measured(&f) == 6 && !a.reads());
+    press(&mut a, &[KeyCode::Char('4')]);
+    change(&mut a, 9);
+    settle(&mut a, t, |a| measured(&f) == 7 && !a.reads());
+    press(&mut a, &[KeyCode::Char('1'), KeyCode::Char('i')]);
+    change(&mut a, 10);
+    assert_eq!(measured(&f), 7);
 
     // a container's delete says what it wrote, once that is read
     a.df = None;
@@ -2690,7 +2772,7 @@ pub mod tests {
     a.containers.retain(|x| x.name() != "sick");
     screen(&mut a, 100);
     assert_ne!(at(&mut a), "sick");
-    settle(&mut a, t, |a| measured(&f) == 6 && !a.reads());
+    settle(&mut a, t, |a| measured(&f) == 8 && !a.reads());
     assert_eq!(said(&a), asks.replace('…', "4K"));
     row(&screen(&mut a, 100), "with the 4K it wrote.");
     assert_eq!(a.window.as_ref().and_then(|x| x.what().cloned()), asked);
@@ -2882,7 +2964,7 @@ pub mod tests {
     assert!(!screen(&mut a, 100).concat().contains("stopping…"));
 
     // what a delete or a clean did is said on the bottom line
-    press(&mut a, &[KeyCode::Char('4')]);
+    press(&mut a, &[KeyCode::Char('5')]);
     settle(&mut a, t, |a| a.df.is_some());
     press(&mut a, &[KeyCode::Char('G'), KeyCode::Up, KeyCode::Up, KeyCode::Up, KeyCode::Up]);
     press(&mut a, &[KeyCode::Enter]);

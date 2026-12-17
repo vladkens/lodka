@@ -28,7 +28,7 @@ pub struct VolumeRow {
   /// The containers that mount it, by name.
   pub used: Vec<String>,
   /// Where the first of them has it.
-  at: String,
+  pub at: String,
   /// A running container that has it, by id, and where: a shell opens there.
   pub open: Option<(String, String)>,
 }
@@ -49,7 +49,7 @@ impl App {
   }
 
   /// All the rows in the chosen order: by size the biggest first, by age the newest.
-  fn all_volume_rows(&self) -> Vec<VolumeRow> {
+  pub fn all_volume_rows(&self) -> Vec<VolumeRow> {
     let sized = |name: &str| self.df.as_ref()?.volumes.iter().find(|x| x.name == name);
     let row = |x: &Volume| {
       // each container that mounts it, and where
@@ -249,7 +249,7 @@ mod tests {
   #[test]
   fn lists_volumes_with_who_uses_them() {
     let mut a = app();
-    press(&mut a, &[KeyCode::Char('3')]);
+    press(&mut a, &[KeyCode::Char('4')]);
     let rows = screen(&mut a, 100);
     assert_eq!(rows[2].trim_end(), "   AGE  SIZE ↓  NAME          USED BY    MOUNTED AT");
     assert_eq!(rows[3].trim_end(), "   now     89B  shop_dbdata   shop-db-1  /data");
@@ -305,7 +305,7 @@ mod tests {
   #[test]
   fn opens_a_shell_where_a_container_has_the_volume() {
     let mut a = app();
-    press(&mut a, &[KeyCode::Char('3')]);
+    press(&mut a, &[KeyCode::Char('4')]);
     let db = a.containers.iter().find(|x| x.name() == "shop-db-1").unwrap().id.clone();
     assert!(screen(&mut a, 100)[23].ends_with("──── ? | x shell ──"));
     assert_eq!(
@@ -329,7 +329,7 @@ mod tests {
   #[test]
   fn deletes_a_volume_no_container_uses() {
     let mut a = app();
-    press(&mut a, &[KeyCode::Char('3'), KeyCode::Char('d')]);
+    press(&mut a, &[KeyCode::Char('4'), KeyCode::Char('d')]);
     assert_eq!(said(&a), "Cannot delete shop_dbdata is used by shop-db-1. Delete it first.");
     let keys = [KeyCode::Esc, KeyCode::Char('c')];
     assert_eq!(press(&mut a, &keys), Action::Copy("shop_dbdata".into()));

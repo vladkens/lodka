@@ -79,6 +79,7 @@ impl App {
   fn sums(&self) -> Vec<Vec<Span<'static>>> {
     match self.tab {
       Tab::Containers => self.container_sums(),
+      Tab::Projects => self.project_sums(),
       Tab::Images => self.image_sums(),
       Tab::Volumes => self.volume_sums(),
       Tab::Vm => vec![],
@@ -213,13 +214,13 @@ mod tests {
     assert_eq!(line(&mut a), states);
 
     // the images, not their tags, and the volumes: how many, how big, what no container uses
-    press(&mut a, &[KeyCode::Char('2')]);
-    assert_eq!(line(&mut a), "/ search 5 images, 295M 2 no container uses, 11M");
     press(&mut a, &[KeyCode::Char('3')]);
+    assert_eq!(line(&mut a), "/ search 5 images, 295M 2 no container uses, 11M");
+    press(&mut a, &[KeyCode::Char('4')]);
     assert_eq!(line(&mut a), "/ search 3 volumes, 89B 1 no container uses, 0B");
 
     // the VM tab has none, but the bottom line is the same
-    press(&mut a, &[KeyCode::Char('4')]);
+    press(&mut a, &[KeyCode::Char('5')]);
     assert!(!screen(&mut a, 160)[1].contains("search"));
     assert!(low(&mut a).starts_with("── ● running CPU 50%"));
 

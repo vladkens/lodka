@@ -87,9 +87,10 @@ The VM's disk, `~/.local/share/lodka/data.img`, stays out of Time Machine, as Do
 
 ## 🖥️ The terminal UI
 
-`lodka` alone on a terminal opens a small UI for what one does in Docker Desktop's or OrbStack's window, with four tabs:
+`lodka` alone on a terminal opens a small UI for what one does in Docker Desktop's or OrbStack's window, with five tabs:
 
-- **Containers**: a table, a container a row: name, state, CPU, memory, compose project, image, ports. `a` starts or stops, restarts or deletes all the containers of the selected one's project, in the order compose does, the delete with the project's network
+- **Containers**: a table, a container a row: name, state, CPU, memory, compose project, image, ports
+- **Projects**: a compose project a row: how many of its containers run, what they take, its volumes' size, its folder. `Space`, `r` and `d` start or stop, restart or delete all its containers, in the order compose does, the delete with the project's network. `Enter` opens its page: its containers, as the Containers tab shows them, its volumes and its networks
 - **Images** and **Volumes**: age, size, the containers that use them, where a volume is mounted
 - **VM**: what `lodka status` shows, with its folders and files a key away in Finder; under it what stopped containers, unused images, anonymous volumes and the build cache take of the disk, and what a clean frees
 
