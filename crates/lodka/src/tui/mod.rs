@@ -29,7 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use docker::{Container, Df, Docker, Image, Inspect, Prune, Sample, Top, Volume};
 use logs::Logs;
-use page::{Page, Part};
+use page::{Of, Page, Part};
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
   self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -92,6 +92,7 @@ fn tab_keys(tab: Tab) -> &'static [(&'static str, &'static str)] {
       ("c", "copy the name"),
     ],
     Tab::Projects => &[
+      ("enter", "open: the logs of all its containers, them"),
       ("space", "start or stop its containers"),
       ("r", "restart them"),
       ("d", "delete them and its network"),
@@ -417,6 +418,8 @@ pub struct App {
   /// The container page open over the tabs: its logs, and what else it shows.
   logs: Option<Logs>,
   inside: Page,
+  /// The project's page a container's was opened from: Esc goes back to it.
+  back: Option<(Logs, Page)>,
 }
 
 impl App {
@@ -476,6 +479,7 @@ impl App {
       help: false,
       logs: None,
       inside: Page::default(),
+      back: None,
     }
   }
 
@@ -1021,31 +1025,34 @@ impl App {
   /// Enter on the selected row: a container's logs, a clean.
   fn open(&mut self) {
     match self.tab {
-      Tab::Containers => self.open_logs(),
+      Tab::Containers => {
+        let id = self.sel().to_owned();
+        self.open_container(&id);
+      }
+      Tab::Projects => self.open_project(),
       Tab::Cleanup => self.ask(),
       _ => {}
     }
   }
 
-  fn open_logs(&mut self) {
-    let Some(c) = self.containers.iter().find(|x| x.id == self.sel()) else { return };
-    let name = c.name().to_string();
-    match Logs::open(&self.docker, &c.id, &name) {
-      Ok(x) => {
-        (self.logs, self.inside) = (Some(x), Page::default());
-        self.inspect_page();
-      }
-      Err(e) => self.refuse("Cannot read logs", format!("{name}: {e}")),
-    }
-  }
-
-  /// Logs whose stream ended with their container read on once it runs again.
+  /// Logs whose stream ended with their container read on once it runs again; a project's
+  /// take the containers Compose made since, as anew.
   fn follow_logs(&mut self) {
+    let new = match &self.inside.of {
+      Of::Project(name) => self.tags(name),
+      Of::Container(_) => vec![],
+    };
+
     let Some(logs) = &mut self.logs else { return };
-    let runs = self.containers.iter().any(|x| x.id == logs.id && x.state == "running");
-    if logs.waits() && runs {
-      // a Docker that is gone is said by the lists
-      let _ = logs.resume();
+    let runs = |id: &str| self.containers.iter().any(|x| x.id == id && x.state == "running");
+    // a Docker that is gone is said by the lists
+    for id in logs.waiting().into_iter().filter(|x| runs(x)) {
+      let _ = logs.resume(&id);
+    }
+
+    let had: Vec<String> = logs.ids().map(String::from).collect();
+    for (id, tag) in new.into_iter().filter(|x| !had.contains(&x.0)) {
+      let _ = logs.add(&id, &tag);
     }
   }
 

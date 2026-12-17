@@ -1,5 +1,6 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
-//! A container's logs over the screen: the last lines at once, new ones following while the view
+//! A container's logs over the screen, or those of a project's containers together, by time, each
+//! line after its container's service: the last lines at once, new ones following while the view
 //! is at the end, older ones read as the view nears the first one it has; the colors a program
 //! wrote are kept in the terminal's own palette. The view, its keys and its wrapping are those
 //! of the file viewer of vladkens/dudl (MIT License),
@@ -11,7 +12,7 @@ use std::iter::Peekable;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::str::Chars;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread;
 
 use ratatui::Frame;
@@ -32,6 +33,19 @@ const TAIL: usize = 1000;
 /// The most lines kept while the view follows the end, and while one reads above it.
 const KEEP: usize = 10_000;
 const MOST: usize = 100_000;
+/// The colors of the containers' tags in a project's logs, as Compose's, none red.
+const TAGS: [Color; 10] = [
+  Color::Cyan,
+  Color::Yellow,
+  Color::Green,
+  Color::Magenta,
+  Color::Blue,
+  Color::LightCyan,
+  Color::LightYellow,
+  Color::LightGreen,
+  Color::LightMagenta,
+  Color::LightBlue,
+];
 /// Bytes of a line with no end before it is shown as one.
 const LONG: usize = 64 << 10;
 /// Chunks of the stream waiting for a frame before Docker waits for the UI.
@@ -57,7 +71,7 @@ const ANSI: [Color; 16] = [
   Color::White,
 ];
 
-/// What the stream's thread sends.
+/// What a stream's thread sends, with the number of its container in the view.
 enum Got {
   /// The last lines Docker had when the logs opened, at once, and whether they are all it has.
   Tail(Vec<Entry>, bool),
@@ -67,14 +81,21 @@ enum Got {
   Anew,
   /// Why Docker gave none.
   Failed(String),
+  /// Docker closed the stream: the container stopped, or was stopped all along.
+  End,
 }
+
+type Tx = SyncSender<(usize, Got)>;
+
+/// What the read of older lines brings: of each container asked, those before the first line
+/// held, and whether Docker has none before them; or why it gave none.
+type Answer = Result<Vec<(usize, Vec<Entry>, bool)>, String>;
 
 /// The lines before the first one held.
 enum Older {
   /// Docker may have some: they are asked for when the view nears the first line.
   Maybe,
-  /// Asked for: the lines, and whether Docker has none before them; or why it gave none.
-  Asked(Receiver<Result<(Vec<Entry>, bool), String>>),
+  Asked(Receiver<Answer>),
   /// The read failed: it is tried again when the view moves.
   Failed,
   /// Docker has none.
@@ -152,6 +173,37 @@ impl Join {
   }
 }
 
+/// The lines of several containers as one, in the order of their times, each with the number
+/// of its container; and whether Docker has none of each one's lines before those taken. They
+/// start at the latest first time of those with older lines left, so none misses lines in
+/// between. A container's lines alone stay as they came, a clock set back or not.
+fn merge(each: Vec<(Vec<Entry>, bool)>) -> (Vec<(usize, Entry)>, Vec<bool>) {
+  if each.len() == 1 {
+    let (got, whole) = each.into_iter().next().expect("one");
+    return (got.into_iter().map(|x| (0, x)).collect(), vec![whole]);
+  }
+
+  let start = |x: &[Entry]| x.iter().find_map(|x| x.0);
+  let from = each.iter().filter(|x| !x.1).filter_map(|x| start(&x.0)).max();
+  let (mut lines, mut wholes) = (vec![], vec![]);
+  for (i, (got, whole)) in each.into_iter().enumerate() {
+    // the pieces of a long line have no time: that of the line
+    let mut at = start(&got).unwrap_or_default();
+    let timed = got.into_iter().map(|x| {
+      at = x.0.unwrap_or(at);
+      (at, i, x)
+    });
+
+    let (kept, cut): (Vec<_>, Vec<_>) = timed.partition(|x| from.is_none_or(|f| x.0 >= f));
+    wholes.push(whole && cut.is_empty());
+    lines.extend(kept);
+  }
+
+  // stable: a line's pieces stay after it
+  lines.sort_by_key(|x| x.0);
+  (lines.into_iter().map(|(_, i, x)| (i, x)).collect(), wholes)
+}
+
 /// A line of the logs.
 struct Held {
   line: Line<'static>,
@@ -159,60 +211,88 @@ struct Held {
   at: Stamp,
   /// Rows it takes at the view's width; 0 when not measured yet.
   height: usize,
+  /// The number of its container in the view.
+  from: usize,
 }
 
 /// Lines put together from the entries Docker sent.
 #[derive(Default)]
 struct Text {
   rows: VecDeque<Held>,
-  /// The bytes of the last line while its end hasn't come: it shows as far as it is.
-  part: Vec<u8>,
-  /// The colors a program set carry on to its next lines: those at the start of `part`.
-  style: Style,
+  /// The bytes of each container's last line while its end hasn't come: it shows as far as it
+  /// is. The colors a program set carry on to its next lines: those at the start of it.
+  parts: Vec<(Vec<u8>, Style)>,
 }
 
 impl Text {
-  /// Adds an entry: each line ends at its `\n`, the last one shows before its end comes.
-  fn feed(&mut self, (at, data): &Entry) {
+  /// Adds an entry of container `from`: each line ends at its `\n`, the last one shows before
+  /// its end comes.
+  fn feed(&mut self, from: usize, (at, data): &Entry) {
+    let Text { rows, parts } = self;
+    if parts.len() <= from {
+      parts.resize_with(from + 1, Default::default);
+    }
+
+    let (part, style) = &mut parts[from];
     for piece in data.split_inclusive(|x| *x == b'\n') {
-      let open = !self.part.is_empty();
-      self.part.extend_from_slice(piece);
-      let whole = piece.ends_with(b"\n") || self.part.len() >= LONG;
-      let (line, style) = paint(&self.part, self.style);
+      // the start of a line is on the last row: the rest takes its place, or once another
+      // container's line came under it, a row of its own
+      if !rows.back().is_some_and(|x| x.from == from) {
+        part.clear();
+      }
+
+      let open = !part.is_empty();
+      part.extend_from_slice(piece);
+      let whole = piece.ends_with(b"\n") || part.len() >= LONG;
+      let (line, after) = paint(part, *style);
 
       // the line takes the place of its start, and keeps its time
-      let last = self.rows.back().map(|x| x.at);
+      let last = rows.back().map(|x| x.at);
       if open {
-        self.rows.pop_back();
+        rows.pop_back();
       }
 
       let at = if open { last } else { at.or(last) }.unwrap_or_default();
-      self.rows.push_back(Held { line, at, height: 0 });
+      rows.push_back(Held { line, at, height: 0, from });
       if whole {
-        self.part.clear();
-        self.style = style;
+        part.clear();
+        *style = after;
       }
     }
   }
 }
 
-pub struct Logs {
-  pub id: String,
-  pub name: String,
-  docker: Docker,
-  /// What the stream's thread read.
-  rx: Receiver<Got>,
-  /// The stream's connection, shut when it ends or the view closes: an open one keeps the VM
+/// A container the view shows the logs of.
+struct Source {
+  id: String,
+  /// What its lines show before them among those of others: its service.
+  tag: String,
+  /// Its stream's connection, shut when it ends or the view closes: an open one keeps the VM
   /// awake.
   stream: UnixStream,
   /// Docker closed the stream: the container stopped, or was stopped all along.
   ended: bool,
   failed: Option<String>,
+  /// What its stream goes on after.
+  seen: Option<Seen>,
+  /// Its last lines, and whether they are all Docker has: held until every container's came,
+  /// with what came after them meanwhile.
+  tail: Option<(Vec<Entry>, bool)>,
+  early: Vec<Entry>,
+  /// Docker has none of its lines before the first line held.
+  whole: bool,
+}
+
+pub struct Logs {
+  pub name: String,
+  docker: Docker,
+  sources: Vec<Source>,
+  /// What the streams' threads read; what a new one sends on.
+  rx: Receiver<(usize, Got)>,
+  tx: Tx,
   /// The last lines came: before them there is nothing to show yet.
   pub read: bool,
   text: Text,
-  /// What a stream goes on after.
-  seen: Option<Seen>,
   older: Older,
   /// The width the lines' rows are counted at.
   wide: usize,
@@ -255,70 +335,68 @@ fn all(got: &[Entry], tail: usize) -> bool {
 }
 
 /// Reads the logs of container `id` on a thread, so a VM that wakes for them keeps the keys
-/// live: the last lines Docker has, at once, unless the view has the lines up to `seen`; then
-/// the new ones on `s` as they come.
-fn read(d: Docker, s: UnixStream, id: String, mut seen: Option<Seen>) -> Receiver<Got> {
-  let (tx, rx) = mpsc::sync_channel(AHEAD);
+/// live, and sends them on `tx` as those of container `i` of the view.
+fn read(d: Docker, s: UnixStream, id: String, seen: Option<Seen>, (tx, i): (Tx, usize)) {
   thread::spawn(move || {
-    if seen.is_none() {
-      let tail = match last(&d, &id, TAIL) {
-        Ok(x) => x,
-        Err(e) => return drop(tx.send(Got::Failed(e.to_string()))),
-      };
-
-      seen = after(None, &tail);
-      let whole = all(&tail, TAIL);
-      if tx.send(Got::Tail(tail, whole)).is_err() {
-        return;
-      }
-    }
-
-    let (mut body, framed) = match docker::logs(s, &id, TAIL, true) {
-      Ok(x) => x,
-      Err(e) => return drop(tx.send(Got::Failed(e.to_string()))),
-    };
-
-    let (mut entries, mut buf) = (Entries::new(framed), vec![0; 16 << 10]);
-    let mut join = Join::new(seen);
-    while let Ok(n @ 1..) = body.read(&mut buf) {
-      let (anew, new) = join.take(entries.push(&buf[..n]));
-      if anew && tx.send(Got::Anew).is_err() {
-        return;
-      }
-
-      if !new.is_empty() && tx.send(Got::New(new)).is_err() {
-        return;
-      }
+    if stream(&d, s, &id, seen, |x| tx.send((i, x)).is_ok()) {
+      let _ = tx.send((i, Got::End));
     }
   });
-
-  rx
 }
 
-/// Reads the entries before the one taken at `first`, on a thread. Docker counts `tail` from
-/// the end of the log, which grows meanwhile: an answer with nothing older is asked for again,
-/// twice as long.
-fn before(d: Docker, id: String, first: Stamp, mut tail: usize) -> Older {
+/// Sends the last lines Docker has, unless the view has the lines up to `seen`; then the new
+/// ones on `s` as they come. False once the view is gone.
+fn stream(
+  d: &Docker,
+  s: UnixStream,
+  id: &str,
+  mut seen: Option<Seen>,
+  send: impl Fn(Got) -> bool,
+) -> bool {
+  if seen.is_none() {
+    let tail = match last(d, id, TAIL) {
+      Ok(x) => x,
+      Err(e) => return send(Got::Failed(e.to_string())),
+    };
+
+    seen = after(None, &tail);
+    let whole = all(&tail, TAIL);
+    if !send(Got::Tail(tail, whole)) {
+      return false;
+    }
+  }
+
+  let (mut body, framed) = match docker::logs(s, id, TAIL, true) {
+    Ok(x) => x,
+    Err(e) => return send(Got::Failed(e.to_string())),
+  };
+
+  let (mut entries, mut buf) = (Entries::new(framed), vec![0; 16 << 10]);
+  let mut join = Join::new(seen);
+  while let Ok(n @ 1..) = body.read(&mut buf) {
+    let (anew, new) = join.take(entries.push(&buf[..n]));
+    if anew && !send(Got::Anew) || !new.is_empty() && !send(Got::New(new)) {
+      return false;
+    }
+  }
+
+  true
+}
+
+/// Reads the entries of containers `ids` before the one taken at `first`, on a thread.
+fn before(d: Docker, ids: Vec<(usize, String)>, first: Stamp, tail: usize) -> Older {
   let (tx, rx) = mpsc::sync_channel(1);
   thread::spawn(move || {
-    let got = loop {
-      let mut got = match last(&d, &id, tail) {
-        Ok(x) => x,
-        Err(e) => break Err(e.to_string()),
+    let got: Answer = thread::scope(|s| {
+      let asks: Vec<_> =
+        ids.iter().map(|(i, id)| (*i, s.spawn(|| older(&d, id, first, tail)))).collect();
+      let got = |(i, ask): (usize, thread::ScopedJoinHandle<_>)| {
+        let got = ask.join().unwrap_or_else(|_| Err("a read failed".into()));
+        got.map(|(x, whole)| (i, x, whole))
       };
 
-      let whole = all(&got, tail);
-      match got.iter().position(|x| x.0.is_some_and(|at| at >= first)) {
-        Some(0) if !whole && tail < 8 * MOST => tail *= 2,
-        // with nothing older in so long an answer, there is no use in asking again
-        Some(n) => {
-          got.truncate(n);
-          break Ok((got, whole || n == 0));
-        }
-        // the first line is not in the log any more: nothing there is before it
-        None => break Ok((vec![], true)),
-      }
-    };
+      asks.into_iter().map(got).collect()
+    });
 
     let _ = tx.send(got);
   });
@@ -326,27 +404,53 @@ fn before(d: Docker, id: String, first: Stamp, mut tail: usize) -> Older {
   Older::Asked(rx)
 }
 
+/// The entries of container `id` before the one taken at `first`, and whether Docker has none
+/// before them. Docker counts `tail` from the end of the log, which grows meanwhile: an answer
+/// with nothing older is asked for again, twice as long.
+fn older(
+  d: &Docker,
+  id: &str,
+  first: Stamp,
+  mut tail: usize,
+) -> Result<(Vec<Entry>, bool), String> {
+  loop {
+    let mut got = last(d, id, tail).map_err(|e| e.to_string())?;
+    let whole = all(&got, tail);
+    match got.iter().position(|x| x.0.is_some_and(|at| at >= first)) {
+      Some(0) if !whole && tail < 8 * MOST => tail *= 2,
+      // with nothing older in so long an answer, there is no use in asking again
+      Some(n) => {
+        got.truncate(n);
+        return Ok((got, whole || n == 0));
+      }
+      // all before it: another container's line is the first held, or the clock was set back
+      None => return Ok((got, whole)),
+    }
+  }
+}
+
 impl Logs {
-  /// Opens the logs of container `id`.
-  pub fn open(d: &Docker, id: &str, name: &str) -> io::Result<Logs> {
-    let s = d.dial()?;
-    let stream = s.try_clone()?;
-    let rx = read(d.clone(), s, id.to_string(), None);
-    Ok(Logs::new(d, id, name, rx, stream))
+  /// Opens the logs of `containers`, by id, each with what its lines show before them when
+  /// there are several; `name` is what the view is of.
+  pub fn open(d: &Docker, name: &str, containers: &[(String, String)]) -> io::Result<Logs> {
+    let (tx, rx) = mpsc::sync_channel(AHEAD);
+    let mut x = Logs::new(d, name, rx, tx);
+    for (id, tag) in containers {
+      x.add(id, tag)?;
+    }
+
+    Ok(x)
   }
 
-  fn new(d: &Docker, id: &str, name: &str, rx: Receiver<Got>, stream: UnixStream) -> Logs {
+  fn new(d: &Docker, name: &str, rx: Receiver<(usize, Got)>, tx: Tx) -> Logs {
     Logs {
-      id: id.into(),
       name: name.into(),
       docker: d.clone(),
+      sources: vec![],
       rx,
-      stream,
-      ended: false,
-      failed: None,
+      tx,
       read: false,
       text: Text::default(),
-      seen: None,
       older: Older::Maybe,
       wide: 0,
       top: 0,
@@ -363,64 +467,148 @@ impl Logs {
     }
   }
 
-  /// Whether the view is at the end of a stream Docker closed, to read on from when its
-  /// container runs again. Not above the end, where one reads and keeps the place; not after a
-  /// stream Docker refused, which it would refuse again.
-  pub fn waits(&self) -> bool {
-    self.ended && self.follow && self.failed.is_none()
-  }
-
-  /// Reads on after the last line held, on a stream of its own again.
-  pub fn resume(&mut self) -> io::Result<()> {
+  /// Reads the logs of one more container, on a stream of its own: one of the project that
+  /// came after the view opened goes on after the lines it has.
+  pub fn add(&mut self, id: &str, tag: &str) -> io::Result<()> {
     let s = self.docker.dial()?;
-    self.stream = s.try_clone()?;
-    let rx = read(self.docker.clone(), s, self.id.clone(), self.seen);
-    (self.rx, self.ended) = (rx, false);
+    let stream = s.try_clone()?;
+    read(self.docker.clone(), s, id.into(), None, (self.tx.clone(), self.sources.len()));
+    // the tags may be wider now
+    self.wide = usize::MAX;
+    self.sources.push(Source {
+      id: id.into(),
+      tag: tag.into(),
+      stream,
+      ended: false,
+      failed: None,
+      seen: None,
+      tail: None,
+      early: vec![],
+      whole: false,
+    });
+
     Ok(())
   }
 
-  /// Takes what the threads brought since the last frame, of the stream `AHEAD` chunks at most:
-  /// a container that writes faster than the UI reads waits for it, the keys don't.
+  /// The containers it reads, by id.
+  pub fn ids(&self) -> impl Iterator<Item = &str> {
+    self.sources.iter().map(|x| x.id.as_str())
+  }
+
+  /// Every stream ended.
+  pub fn ended(&self) -> bool {
+    self.sources.iter().all(|x| x.ended)
+  }
+
+  pub fn failed(&self) -> Option<&String> {
+    self.sources.iter().find_map(|x| x.failed.as_ref())
+  }
+
+  /// The containers whose stream Docker closed, by id, to read on from once they run again,
+  /// while the view is at the end. Not above it, where one reads and keeps the place; not after
+  /// a stream Docker refused, which it would refuse again.
+  pub fn waiting(&self) -> Vec<String> {
+    let waits = |x: &&Source| x.ended && x.failed.is_none() && self.follow;
+    self.sources.iter().filter(waits).map(|x| x.id.clone()).collect()
+  }
+
+  /// Reads on after the last line held of container `id`, on a stream of its own again.
+  pub fn resume(&mut self, id: &str) -> io::Result<()> {
+    let Some(i) = self.sources.iter().position(|x| x.id == id) else { return Ok(()) };
+    let s = self.docker.dial()?;
+    let x = &mut self.sources[i];
+    x.stream = s.try_clone()?;
+    read(self.docker.clone(), s, id.into(), x.seen, (self.tx.clone(), i));
+    x.ended = false;
+    Ok(())
+  }
+
+  /// Takes what the threads brought since the last frame, of the streams `AHEAD` chunks at
+  /// most: a container that writes faster than the UI reads waits for it, the keys don't.
   pub fn pump(&mut self) {
     for _ in 0..AHEAD {
-      match self.rx.try_recv() {
-        Ok(Got::Tail(x, whole)) => {
-          (self.read, self.older) = (true, if whole { Older::None } else { Older::Maybe });
-          self.take(&x);
-        }
-        Ok(Got::New(x)) => self.take(&x),
-        Ok(Got::Anew) => self.anew(),
-        Ok(Got::Failed(e)) => self.failed = Some(e),
-        Err(TryRecvError::Empty) => break,
-        Err(TryRecvError::Disconnected) => {
-          // Docker keeps a connection after its answer ended, and the view may stay for long
-          let _ = self.stream.shutdown(Shutdown::Both);
-          self.ended = true;
-          break;
-        }
-      }
+      let Ok((i, got)) = self.rx.try_recv() else { break };
+      self.got(i, got);
+    }
+
+    let came = |x: &Source| x.tail.is_some() || x.failed.is_some() || x.ended;
+    if !self.read && self.sources.iter().all(came) {
+      self.start();
     }
 
     self.reach();
   }
 
-  /// Starts anew from what the stream brings next: no line held, the view at the end.
-  fn anew(&mut self) {
-    (self.text, self.seen, self.older) = (Text::default(), None, Older::Maybe);
-    (self.top, self.sub, self.follow, self.picked) = (0, 0, true, None);
+  fn got(&mut self, i: usize, got: Got) {
+    let read = self.read;
+    let Some(x) = self.sources.get_mut(i) else { return };
+    match got {
+      Got::Tail(new, whole) if !read => {
+        x.seen = after(None, &new);
+        x.tail = Some((new, whole));
+      }
+      Got::New(new) if !read => x.early.extend(new),
+      // a container that came after the view read the rest: its lines go on after theirs
+      Got::Tail(new, whole) => {
+        x.whole = whole;
+        self.take(&new.into_iter().map(|x| (i, x)).collect::<Vec<_>>());
+      }
+      Got::New(new) => self.take(&new.into_iter().map(|x| (i, x)).collect::<Vec<_>>()),
+      Got::Anew => self.anew(i),
+      Got::Failed(e) => x.failed = Some(e),
+      Got::End => {
+        // Docker keeps a connection after its answer ended, and the view may stay for long
+        let _ = x.stream.shutdown(Shutdown::Both);
+        x.ended = true;
+      }
+    }
   }
 
-  /// Adds what the stream brought. The oldest lines go past the most kept: fewer while the view
-  /// follows the end, where nobody reads them.
-  fn take(&mut self, new: &[Entry]) {
-    new.iter().for_each(|x| self.text.feed(x));
-    self.seen = after(self.seen, new);
+  /// Every container's last lines came: they show as one, then what came after them.
+  fn start(&mut self) {
+    let tails = self.sources.iter_mut().map(|x| x.tail.take().unwrap_or((vec![], true)));
+    let (lines, wholes) = merge(tails.collect());
+    self.sources.iter_mut().zip(wholes).for_each(|(x, whole)| x.whole = whole);
+    self.read = true;
+    self.older = if self.sources.iter().all(|x| x.whole) { Older::None } else { Older::Maybe };
+    self.take(&lines);
+
+    let early = self
+      .sources
+      .iter_mut()
+      .enumerate()
+      .flat_map(|(i, x)| std::mem::take(&mut x.early).into_iter().map(move |e| (i, e)));
+
+    let early: Vec<(usize, Entry)> = early.collect();
+    self.take(&early);
+  }
+
+  /// Starts anew from what container `i`'s stream brings next: no line held, the view at the
+  /// end, the others' older lines to read again.
+  fn anew(&mut self, i: usize) {
+    (self.text, self.older) = (Text::default(), Older::Maybe);
+    (self.top, self.sub, self.follow, self.picked) = (0, 0, true, None);
+    self.sources.iter_mut().for_each(|x| x.whole = false);
+    self.sources[i].seen = None;
+  }
+
+  /// Adds what the streams brought, each entry with the number of its container. The oldest
+  /// lines go past the most kept: fewer while the view follows the end, where nobody reads them.
+  fn take(&mut self, new: &[(usize, Entry)]) {
+    for (i, x) in new {
+      self.text.feed(*i, x);
+      if let Some(s) = self.sources.get_mut(*i) {
+        s.seen = after(s.seen, std::slice::from_ref(x));
+      }
+    }
+
     let most = if self.follow { KEEP } else { MOST };
     let n = self.text.rows.len().saturating_sub(most);
     if n > 0 {
       self.text.rows.drain(..n);
       self.shift(-(n as isize));
       self.older = Older::Maybe;
+      self.sources.iter_mut().for_each(|x| x.whole = false);
     }
   }
 
@@ -430,18 +618,7 @@ impl Logs {
   fn reach(&mut self) {
     if let Older::Asked(rx) = &self.older {
       match rx.try_recv() {
-        Ok(Ok((old, whole))) => {
-          self.older = if whole { Older::None } else { Older::Maybe };
-          let mut text = Text::default();
-          old.iter().for_each(|x| text.feed(x));
-          let n = text.rows.len();
-          text.rows.into_iter().rev().for_each(|x| self.text.rows.push_front(x));
-          self.shift(n as isize);
-          if self.home {
-            (self.top, self.sub) = (0, 0);
-            self.picked = self.picked.map(|_| (0, 0));
-          }
-        }
+        Ok(Ok(got)) => self.prepend(got),
         Err(TryRecvError::Empty) => {}
         // not the stream's failure: the logs read on, and their place stays
         Ok(Err(_)) | Err(TryRecvError::Disconnected) => self.older = Older::Failed,
@@ -451,10 +628,37 @@ impl Logs {
     self.settle();
     let held = self.text.rows.len();
     let Some(first) = self.text.rows.front().map(|x| x.at) else { return };
-    let wanted = matches!(self.older, Older::Maybe) && self.failed.is_none() && held < MOST;
+    let asked = self.sources.iter().enumerate().filter(|(_, x)| !x.whole && x.failed.is_none());
+    let asked: Vec<(usize, String)> = asked.map(|(i, x)| (i, x.id.clone())).collect();
+    let wanted = matches!(self.older, Older::Maybe) && !asked.is_empty() && held < MOST;
     if wanted && self.top < 2 * self.page {
       let tail = held + held.max(TAIL).min(MOST - held);
-      self.older = before(self.docker.clone(), self.id.clone(), first, tail);
+      self.older = before(self.docker.clone(), asked, first, tail);
+    }
+  }
+
+  /// Puts the older lines that came before those held.
+  fn prepend(&mut self, got: Vec<(usize, Vec<Entry>, bool)>) {
+    let mut each = vec![(vec![], true); self.sources.len()];
+    for (i, x, whole) in got {
+      each[i] = (x, whole);
+    }
+
+    let (lines, wholes) = merge(each);
+    let asked = |x: &Source| !x.whole && x.failed.is_none();
+    for (x, whole) in self.sources.iter_mut().zip(wholes) {
+      x.whole = x.whole || asked(x) && whole;
+    }
+
+    self.older = if self.sources.iter().all(|x| x.whole) { Older::None } else { Older::Maybe };
+    let mut text = Text::default();
+    lines.iter().for_each(|(i, x)| text.feed(*i, x));
+    let n = text.rows.len();
+    text.rows.into_iter().rev().for_each(|x| self.text.rows.push_front(x));
+    self.shift(n as isize);
+    if self.home {
+      (self.top, self.sub) = (0, 0);
+      self.picked = self.picked.map(|_| (0, 0));
     }
   }
 
@@ -711,15 +915,27 @@ impl Logs {
     }
   }
 
-  /// Line `i` as it shows: after its time, when the times show.
+  /// Line `i` as it shows: among the lines of several containers after its container's tag,
+  /// and after its time when the times show.
   fn line(&self, i: usize) -> Line<'static> {
     let held = &self.text.rows[i];
-    if !self.times {
+    let mut spans = vec![];
+    if self.sources.len() > 1 {
+      let w = self.sources.iter().map(|x| x.tag.chars().count()).max().unwrap_or(0);
+      let tag = self.sources.get(held.from).map_or("", |x| x.tag.as_str());
+      let color = TAGS[held.from % TAGS.len()];
+      spans.extend([Span::styled(format!("{tag:<w$}"), Style::new().fg(color)), dim(" │ ")]);
+    }
+
+    if self.times {
+      let (at, nanos) = held.at;
+      spans.push(dim(format!("{}.{:03} ", fmt_time(at, true), nanos / 1_000_000)));
+    }
+
+    if spans.is_empty() {
       return held.line.clone();
     }
 
-    let (at, nanos) = held.at;
-    let mut spans = vec![dim(format!("{}.{:03} ", fmt_time(at, true), nanos / 1_000_000))];
     spans.extend(held.line.spans.iter().cloned());
     Line::from(spans)
   }
@@ -769,8 +985,12 @@ impl Logs {
 
     // the lines are counted from the first one held: Docker doesn't say how many it has
     let more = if matches!(self.older, Older::None) { "" } else { "+" };
-    let at = match (&self.failed, self.text.rows.len()) {
-      (Some(e), _) => warn(format!("Cannot read the logs: {e}")),
+    let failed = self.sources.iter().find_map(|x| Some((&x.tag, x.failed.as_ref()?)));
+    let at = match (failed, self.text.rows.len()) {
+      (Some((tag, e)), _) if self.sources.len() > 1 => {
+        warn(format!("Cannot read the logs of {tag}: {e}"))
+      }
+      (Some((_, e)), _) => warn(format!("Cannot read the logs: {e}")),
       (None, 0) if !self.read => Span::default(),
       (None, 0) => faint("no lines"),
       (None, n) => faint(format!("lines {}–{end} of {n}{more}", self.top + 1)),
@@ -813,8 +1033,8 @@ impl Logs {
       }
     }
 
-    if self.text.rows.is_empty() && self.failed.is_none() {
-      let why = match (self.read, self.ended) {
+    if self.text.rows.is_empty() && self.failed().is_none() {
+      let why = match (self.read, self.ended()) {
         (false, _) => "reading…",
         (true, true) => "no logs",
         (true, false) => "no logs yet",
@@ -843,7 +1063,9 @@ impl Logs {
 
 impl Drop for Logs {
   fn drop(&mut self) {
-    let _ = self.stream.shutdown(Shutdown::Both);
+    for x in &self.sources {
+      let _ = x.stream.shutdown(Shutdown::Both);
+    }
   }
 }
 
@@ -997,11 +1219,27 @@ mod tests {
   use super::*;
 
   /// A view on `rx` with no Docker behind, its last lines read.
-  fn view(rx: Receiver<Got>) -> Logs {
+  fn view(rx: Receiver<(usize, Got)>) -> Logs {
     let d = Docker::new(PathBuf::from("/nowhere"));
-    let mut x = Logs::new(&d, "0a1b", "web", rx, UnixStream::pair().unwrap().0);
+    let mut x = Logs::new(&d, "web", rx, mpsc::sync_channel(1).0);
+    x.sources.push(source("0a1b", ""));
     (x.read, x.older) = (true, Older::None);
     x
+  }
+
+  /// A container of the view with no stream behind.
+  fn source(id: &str, tag: &str) -> Source {
+    Source {
+      id: id.into(),
+      tag: tag.into(),
+      stream: UnixStream::pair().unwrap().0,
+      ended: false,
+      failed: None,
+      seen: None,
+      tail: None,
+      early: vec![],
+      whole: true,
+    }
   }
 
   /// A view of what a stream brought so far.
@@ -1012,7 +1250,7 @@ mod tests {
   }
 
   fn feed(x: &mut Logs, text: &[u8]) {
-    x.take(&[(None, text.to_vec())]);
+    x.take(&[(0, (None, text.to_vec()))]);
   }
 
   fn text(x: &Logs) -> Vec<String> {
@@ -1042,7 +1280,7 @@ mod tests {
   fn pump(x: &mut Logs, n: usize) {
     for _ in 0..500 {
       x.pump();
-      if x.failed.is_some() || if n > 0 { x.text.rows.len() >= n } else { x.ended } {
+      if x.failed().is_some() || if n > 0 { x.text.rows.len() >= n } else { x.ended() } {
         return;
       }
 
@@ -1127,8 +1365,8 @@ mod tests {
 
     // a line keeps the time of its start, one with none that of the line before
     let mut x = logs(b"");
-    x.take(&[(Some((7, 1)), b"a long ".to_vec()), (Some((8, 0)), b"line\n".to_vec())]);
-    x.take(&[(None, b"next\n".to_vec()), (Some((9, 5)), b"last\n".to_vec())]);
+    x.take(&[(0, (Some((7, 1)), b"a long ".to_vec())), (0, (Some((8, 0)), b"line\n".to_vec()))]);
+    x.take(&[(0, (None, b"next\n".to_vec())), (0, (Some((9, 5)), b"last\n".to_vec()))]);
     let times: Vec<Stamp> = x.text.rows.iter().map(|x| x.at).collect();
     assert_eq!(
       (text(&x), times),
@@ -1155,7 +1393,8 @@ mod tests {
     // a frame takes what a channel holds and no more, so a fast stream leaves the keys their turn
     let (tx, rx) = mpsc::channel();
     let mut x = view(rx);
-    (0..AHEAD + 5).for_each(|i| tx.send(Got::New(vec![(None, format!("{i}\n").into())])).unwrap());
+    (0..AHEAD + 5)
+      .for_each(|i| tx.send((0, Got::New(vec![(None, format!("{i}\n").into())]))).unwrap());
     x.pump();
     assert_eq!(x.text.rows.len(), AHEAD);
     x.pump();
@@ -1218,10 +1457,13 @@ mod tests {
     let mut x = view(rx);
     feed(&mut x, b"old 1\nold 2\n");
     (x.top, x.follow) = (1, false);
-    tx.send(Got::Anew).unwrap();
-    tx.send(Got::New(vec![e(9, "new\n")])).unwrap();
+    tx.send((0, Got::Anew)).unwrap();
+    tx.send((0, Got::New(vec![e(9, "new\n")]))).unwrap();
     x.pump();
-    assert_eq!((text(&x), x.seen, x.follow), (vec!["new".into()], Some(((9, 0), 1)), true));
+    assert_eq!(
+      (text(&x), x.sources[0].seen, x.follow),
+      (vec!["new".into()], Some(((9, 0), 1)), true)
+    );
 
     // older lines that can't be read are no failure of the logs: asked for again on a move
     assert!(matches!(x.older, Older::Asked(_)));
@@ -1240,7 +1482,7 @@ mod tests {
 
     failed(&mut x);
     x.pump();
-    assert!(x.failed.is_none() && matches!(x.older, Older::Failed));
+    assert!(x.failed().is_none() && matches!(x.older, Older::Failed));
     assert_eq!(shown(&mut x, 40, 7)[6], "── lines 1–1 of 1+ ─ wrap | esc close ──");
     x.scroll(-1);
     x.pump();
@@ -1323,7 +1565,10 @@ mod tests {
   fn shows_times_and_wraps_on_a_key() {
     let mut x = view(mpsc::sync_channel(1).1);
     let (one, two) = (1_797_312_543, 1_797_312_544);
-    x.take(&[(Some((one, 5_000_000)), b"one\n".to_vec()), (Some((two, 0)), b"two\n".to_vec())]);
+    x.take(&[
+      (0, (Some((one, 5_000_000)), b"one\n".to_vec())),
+      (0, (Some((two, 0)), b"two\n".to_vec())),
+    ]);
     let rows = shown(&mut x, 40, 6);
     assert_eq!((rows[1].trim_end(), rows[2].trim_end()), (" one", " two"));
 
@@ -1393,7 +1638,7 @@ mod tests {
     let mut none = logs(b"");
     let rows = shown(&mut none, 40, 7);
     assert!(rows[3].trim() == "no logs yet" && rows[6].starts_with("── no lines ─"), "{rows:#?}");
-    none.ended = true;
+    none.sources[0].ended = true;
     none.scroll(5);
     assert_eq!(shown(&mut none, 40, 7)[3].trim(), "no logs");
 
@@ -1408,17 +1653,17 @@ mod tests {
     let f = fake(recorded());
 
     // a TTY's raw stream, with the colors it wrote and without the times Docker adds
-    let mut tty = Logs::open(&f.docker, "tty", "notes").unwrap();
+    let mut tty = Logs::open(&f.docker, "notes", &[("tty".into(), String::new())]).unwrap();
     pump(&mut tty, 0);
     let rows = shown(&mut tty, 60, 14);
     assert_eq!((rows[1].trim_end(), rows[11].trim_end()), (" note 1", " note 11"));
-    assert!(rows[13].starts_with("── lines 1–11 of 11 ──") && tty.ended);
+    assert!(rows[13].starts_with("── lines 1–11 of 11 ──") && tty.ended());
     assert_eq!(tty.text.rows[0].line.spans[0].style.fg, Some(Color::Green));
     assert_eq!(tty.text.rows[10].at, (1_797_312_543, 111_039_254));
 
     // stdout and stderr in frames, in the order they came: the last lines at once, then the
     // stream, whose first lines the view has
-    let mut api = Logs::open(&f.docker, "0a1b", "shop-api-1").unwrap();
+    let mut api = Logs::open(&f.docker, "shop-api-1", &[("0a1b".into(), String::new())]).unwrap();
     pump(&mut api, 0);
     let lines = text(&api);
     assert!(
@@ -1435,7 +1680,7 @@ mod tests {
     // Docker's refusal, in its words
     let f =
       fake(vec![("GET /", json("404 Not Found", r#"{"message":"No such container: gone"}"#))]);
-    let mut gone = Logs::open(&f.docker, "gone", "gone").unwrap();
+    let mut gone = Logs::open(&f.docker, "gone", &[("gone".into(), String::new())]).unwrap();
     pump(&mut gone, 0);
     let low = shown(&mut gone, 80, 6).remove(5);
     assert!(low.starts_with("── Cannot read the logs: No such container: gone ──"), "{low}");
@@ -1443,15 +1688,70 @@ mod tests {
     // and not asked for again at every key and every change, as logs that ended are
     for _ in 0..500 {
       gone.pump();
-      if gone.ended {
+      if gone.ended() {
         break;
       }
 
       thread::sleep(Duration::from_millis(10));
     }
 
-    assert!(gone.ended && gone.follow && !gone.waits());
+    assert!(gone.ended() && gone.follow && gone.waiting().is_empty());
     assert_eq!(asked(&f).len(), 1);
+  }
+
+  #[test]
+  fn merges_the_logs_of_several_containers() {
+    // a busy container's last 1000 lines; a calm one's three, two of them older than those
+    let f = fake(vec![
+      ("~/busy/logs?stdout=1&stderr=1&timestamps=1&tail=1000", logged(1001..=2000)),
+      ("~/busy/logs", logged(1..=2000)),
+      ("~/calm/logs", logged(999..=1001)),
+    ]);
+    let all = [("busy".to_string(), "api".to_string()), ("calm".to_string(), "db".to_string())];
+    let mut x = Logs::open(&f.docker, "shop", &all).unwrap();
+    pump(&mut x, 1001);
+    let lines = |x: &Logs, at: std::ops::Range<usize>| {
+      x.text.rows.range(at).map(|x| (x.from, x.line.to_string())).collect::<Vec<_>>()
+    };
+
+    // from the first line both have on, by time, each after its container's tag
+    let line = |from: usize, i: usize| (from, format!("line {i}"));
+    assert_eq!(lines(&x, 0..2), [line(0, 1001), line(1, 1001)]);
+    let rows = shown(&mut x, 40, 5);
+    assert!(rows[3].starts_with(" api │ line 2000 "), "{rows:#?}");
+    x.scroll(-1000);
+    assert!(shown(&mut x, 40, 5)[2].starts_with(" db  │ line 1001 "));
+
+    // older ones come of both, in the order of their times
+    x.handle_key(KeyCode::Char('g'), false);
+    pump(&mut x, 2003);
+    let want = [line(0, 999), line(1, 999), line(0, 1000), line(1, 1000), line(0, 1001)];
+    assert_eq!(lines(&x, 998..1003), want);
+    assert!(shown(&mut x, 40, 5)[1].starts_with(" api │ line 1 "));
+    for _ in 0..500 {
+      x.pump();
+      if !matches!(x.older, Older::Asked(_)) {
+        break;
+      }
+
+      thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(matches!(x.older, Older::None) && x.text.rows.len() == 2003);
+
+    // the tags in colors of their own
+    let buf = drawn(&mut x, 40, 5);
+    assert_eq!((buf[(1, 1)].fg, buf[(5, 1)].fg), (TAGS[0], DIM));
+    let db = x.text.rows.iter().position(|x| x.from == 1).unwrap();
+    assert_eq!(x.line(db).spans[0].style.fg, Some(TAGS[1]));
+
+    // a line with no end yet shows as far as it is; another container's under it puts the
+    // rest on a row of its own
+    let mut x = view(mpsc::sync_channel(1).1);
+    x.sources.push(source("1b2c", "db"));
+    let e = |from: usize, text: &str| (from, (None, text.as_bytes().to_vec()));
+    x.take(&[e(0, "one "), e(0, "two\n"), e(0, "thr"), e(1, "db\n"), e(0, "ee\n")]);
+    assert_eq!(text(&x), ["one two", "thr", "db", "ee"]);
   }
 
   #[test]
@@ -1463,7 +1763,7 @@ mod tests {
       ("~tail=4000", logged(1..=2500)),
     ]);
     f.hold.store(true, Ordering::SeqCst);
-    let mut x = Logs::open(&f.docker, "0a1b", "api").unwrap();
+    let mut x = Logs::open(&f.docker, "api", &[("0a1b".into(), String::new())]).unwrap();
     assert!(shown(&mut x, 60, 12).concat().contains("  reading…  "));
     pump(&mut x, 1000);
 
@@ -1497,14 +1797,14 @@ mod tests {
 
     // Docker has no more: it is not asked again
     (0..3).for_each(|_| x.pump());
-    assert!(matches!(x.older, Older::None) && asked(&f).len() == 4 && x.failed.is_none());
+    assert!(matches!(x.older, Older::None) && asked(&f).len() == 4 && x.failed().is_none());
 
     // a log that grew by more than was asked for is asked for again, twice as long
     let f = fake(vec![("~tail=1000", logged(41..=1040)), ("~tail=2000", logged(1..=1040))]);
     let first = (1_797_310_800 + 41, 0);
     let mut x = view(mpsc::sync_channel(1).1);
-    x.take(&[(Some(first), b"line 41\n".to_vec())]);
-    x.older = before(f.docker.clone(), "0a1b".into(), first, 1000);
+    x.take(&[(0, (Some(first), b"line 41\n".to_vec()))]);
+    x.older = before(f.docker.clone(), vec![(0, "0a1b".into())], first, 1000);
     pump(&mut x, 41);
     let lines = text(&x);
     assert_eq!(
@@ -1523,16 +1823,16 @@ mod tests {
     let (ours, mut theirs) = UnixStream::pair().unwrap();
     let (tx, rx) = mpsc::sync_channel(1);
     let mut x = view(rx);
-    x.stream = ours;
+    x.sources[0].stream = ours;
     theirs.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
     x.pump();
-    assert!(!x.ended && theirs.read(&mut [0; 1]).is_err());
+    assert!(!x.ended() && theirs.read(&mut [0; 1]).is_err());
 
     // the container stopped and the view stays open: nothing of it holds Docker, or the VM
     // would never sleep under it
-    drop(tx);
+    tx.send((0, Got::End)).unwrap();
     x.pump();
-    assert!(x.ended);
+    assert!(x.ended());
     assert_eq!(theirs.read(&mut [0; 1]).unwrap(), 0);
   }
 
@@ -1580,7 +1880,7 @@ mod tests {
     }
 
     // its container removed meanwhile: the title says so
-    let api = a.logs.as_ref().unwrap().id.clone();
+    let api = a.logs.as_ref().unwrap().ids().next().unwrap().to_string();
     a.containers.retain(|x| x.id != api);
     assert!(screen(&mut a, 100)[0].ends_with("── shop-api-1 · removed ──"));
     press(&mut a, &[KeyCode::Esc]);
@@ -1596,7 +1896,7 @@ mod tests {
     let (mut a, f) = linked(recorded(), t);
     f.hold.store(false, Ordering::SeqCst);
     press(&mut a, &[KeyCode::Enter]);
-    settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.ended));
+    settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.ended()));
     let streams = |f: &Fake| asked(f).iter().filter(|x| x.ends_with("&follow=1")).count();
     assert_eq!((streams(&f), asked(&f).len()), (1, 2));
 
@@ -1611,8 +1911,8 @@ mod tests {
       (a.containers.clone(), a.images.clone(), a.volumes.clone());
     containers.iter_mut().for_each(|x| x.state = "running".into());
     a.take(Msg::Lists(Ok((containers, images, volumes))), t);
-    assert!(a.logs.as_ref().is_some_and(|x| !x.ended));
-    settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.ended));
+    assert!(a.logs.as_ref().is_some_and(|x| !x.ended()));
+    settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.ended()));
     assert_eq!((streams(&f), asked(&f).len()), (2, 3));
     assert_eq!(a.logs.as_ref().map(|x| x.text.rows.len()), Some(12));
 
@@ -1627,7 +1927,7 @@ mod tests {
 
     // and reads on with `G`
     press(&mut a, &[KeyCode::Char('G')]);
-    settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.ended));
+    settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.ended()));
     assert_eq!(streams(&f), 3);
   }
 }
