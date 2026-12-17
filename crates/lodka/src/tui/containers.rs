@@ -12,11 +12,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row as Cells};
 
 use super::docker::{self, Container, Df, WORKDIR};
-use super::theme::{BORDER, DASH, DIM, dim, faint, heading, text};
 use super::widgets::{
-  fmt_age, fmt_size, fmt_time, hints, left, right, several, shorten, shorten_end, tilde,
+  BORDER, DASH, DIM, GAP, dim, faint, fmt_age, fmt_size, fmt_time, heading, hints, left, right,
+  several, shorten, shorten_end, text, tilde,
 };
-use super::{App, GAP, Job, Sort, Tab, What, Window, fmt_load, load_color};
+use super::{App, Job, Sort, Tab, What, Window, fmt_load, load_color};
 
 /// Cells of STATE (`○ exited 11mo`, `● 10 of 12 up`), and of CPU% and MEM each.
 const STATE: u16 = 13;
@@ -306,7 +306,7 @@ pub fn written(df: Option<&Df>, ids: &[String]) -> String {
   fmt_size(ids.iter().filter_map(size).sum::<i64>() as u64)
 }
 
-fn mount(m: &docker::Mount) -> String {
+pub fn mount(m: &docker::Mount) -> String {
   let from = match m.kind.as_str() {
     "volume" if m.name.len() == 64 => m.name[..12].to_string(),
     "volume" => m.name.clone(),
@@ -326,7 +326,7 @@ mod tests {
 
   use super::super::docker::Sample;
   use super::super::tests::{app, cell_of, click, color_of, press, row, said, screen, screen_of};
-  use super::super::theme::TEXT;
+  use super::super::widgets::TEXT;
   use super::super::{Action, Msg};
   use super::*;
 

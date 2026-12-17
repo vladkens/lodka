@@ -3,7 +3,7 @@
 //! connection, with a body of a fixed length, in chunks or to the connection's end; the events
 //! and logs streams; and the fields of Docker's JSON the UI reads.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -201,6 +201,17 @@ impl Docker {
       // as `docker stats`: without the page cache the kernel gives back at once
       mem: x.memory_stats.usage.saturating_sub(x.memory_stats.stats.inactive_file),
     })
+  }
+
+  /// What Docker says of a container beyond its row: its environment, command, networks.
+  pub fn inspect(&self, id: &str) -> io::Result<Inspect> {
+    self.get(&format!("/containers/{id}/json"))
+  }
+
+  /// The processes in a container: dockerd runs `ps` in the VM, BusyBox's, which takes these
+  /// columns, and keeps the lines of the container's pids.
+  pub fn top(&self, id: &str) -> io::Result<Top> {
+    self.get(&format!("/containers/{id}/top?ps_args=-o%20pid,user,rss,etime,args"))
   }
 
   pub fn start(&self, id: &str) -> io::Result<()> {
@@ -568,6 +579,106 @@ pub struct Networks {
   pub networks: HashMap<String, IgnoredAny>,
 }
 
+/// `docker inspect` of a container, what the container page shows of it.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Inspect {
+  pub config: Config,
+  pub host_config: HostConfig,
+  pub state: State,
+  pub network_settings: Settings,
+  pub restart_count: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Config {
+  /// `NAME=value`, the image's first.
+  #[serde(deserialize_with = "or_default")]
+  pub env: Vec<String>,
+  #[serde(deserialize_with = "or_default")]
+  pub entrypoint: Vec<String>,
+  #[serde(deserialize_with = "or_default")]
+  pub cmd: Vec<String>,
+  pub working_dir: String,
+  pub user: String,
+  #[serde(deserialize_with = "or_default")]
+  pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct HostConfig {
+  pub restart_policy: Restart,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Restart {
+  /// `no`, `always`, `unless-stopped`, `on-failure`.
+  pub name: String,
+  pub maximum_retry_count: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct State {
+  /// `0001-01-01T00:00:00Z` before the first start.
+  pub started_at: String,
+  pub finished_at: String,
+  #[serde(rename = "OOMKilled")]
+  pub oom_killed: bool,
+  pub health: Option<Health>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Health {
+  /// `starting`, `healthy`, `unhealthy`.
+  pub status: String,
+  pub failing_streak: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Settings {
+  #[serde(deserialize_with = "or_default")]
+  pub networks: BTreeMap<String, Endpoint>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Endpoint {
+  #[serde(rename = "IPAddress")]
+  pub ip: String,
+}
+
+/// What `docker top` lists: a row of the columns asked for each process.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Top {
+  #[serde(deserialize_with = "or_default")]
+  pub titles: Vec<String>,
+  #[serde(deserialize_with = "or_default")]
+  pub processes: Vec<Vec<String>>,
+}
+
+/// Bytes of a size `ps` writes: KiB, or above 9999 KiB BusyBox's four characters, `9.8m`,
+/// `21m`, `1.5g`, as its `smart_ulltoa4` scales them.
+pub fn rss(text: &str) -> Option<u64> {
+  let (n, unit) = match text.char_indices().last()? {
+    (i, 'm') => (&text[..i], 1u64 << 20),
+    (i, 'g') => (&text[..i], 1 << 30),
+    (i, 't') => (&text[..i], 1 << 40),
+    _ => (text, 1 << 10),
+  };
+
+  // in tenths of the unit: `9.8` is 98
+  let (whole, tenth) = n.split_once('.').unwrap_or((n, "0"));
+  let tenth = tenth.parse::<u64>().ok().filter(|&x| x < 10)?;
+  Some((whole.parse::<u64>().ok()? * 10 + tenth) * unit / 10)
+}
+
 impl Container {
   pub fn name(&self) -> &str {
     self.names.first().map_or(&self.id[..self.id.len().min(12)], |x| x.trim_start_matches('/'))
@@ -853,6 +964,29 @@ pub mod tests {
   pub const IMAGES: &str = include_str!("testdata/images.json");
   pub const VOLUMES: &str = include_str!("testdata/volumes.json");
   pub const DF: &str = include_str!("testdata/df.json");
+  /// A container's inspect, with what its page shows.
+  pub const INSPECT: &str = r#"{
+    "Config": {
+      "Env": ["PATH=/usr/local/bin:/usr/bin", "SHOP_MODE=dev", "EMPTY="],
+      "Entrypoint": ["/docker-entrypoint.sh"], "Cmd": ["nginx", "-g", "daemon off;"],
+      "WorkingDir": "/srv", "User": "", "Labels": {"com.docker.compose.project": "shop"}
+    },
+    "HostConfig": {"RestartPolicy": {"Name": "on-failure", "MaximumRetryCount": 3}},
+    "State": {
+      "StartedAt": "2025-06-01T10:00:00.5Z", "FinishedAt": "0001-01-01T00:00:00Z",
+      "OOMKilled": false, "Health": {"Status": "unhealthy", "FailingStreak": 4}
+    },
+    "NetworkSettings": {"Networks": {"shop_default": {"IPAddress": "172.18.0.3"}}},
+    "RestartCount": 2
+  }"#;
+  /// `docker top` in the VM: BusyBox's `ps` writes sizes over 9999 KiB in MiB.
+  pub const TOP: &str = r#"{
+    "Titles": ["PID", "USER", "RSS", "ELAPSED", "COMMAND"],
+    "Processes": [
+      ["4242", "0", "21m", "1h02", "nginx: master process nginx -g daemon off;"],
+      ["4250", "101", "7140", "1h02", "nginx: worker process"]
+    ]
+  }"#;
   pub const EVENTS: &[u8] = include_bytes!("testdata/events.raw");
   pub const LOGS_FRAMED: &[u8] = include_bytes!("testdata/logs_api.raw");
   pub const LOGS_TTY: &[u8] = include_bytes!("testdata/logs_notes.raw");
@@ -895,6 +1029,8 @@ pub mod tests {
       ("GET /events", EVENTS.to_vec()),
       ("GET /networks", json("200 OK", r#"[{"Name":"shop_default","Id":"41856c8725be"}]"#)),
       ("~/stats?", json("200 OK", STATS[1])),
+      ("~/top?", json("200 OK", TOP)),
+      ("~/json", json("200 OK", INSPECT)),
       ("GET /containers/tty/logs", LOGS_TTY.to_vec()),
       ("~/logs?", LOGS_FRAMED.to_vec()),
       ("POST /containers/prune", pruned("ContainersDeleted", 16_384)),

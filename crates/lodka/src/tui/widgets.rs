@@ -1,18 +1,76 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
-//! What the UI's screens are made of: the line above and below with titles on them, the box of
-//! a window, key hints, text cut to fit, sizes and ages. From vladkens/dudl (MIT License),
-//! https://github.com/vladkens/dudl/blob/main/src/tui.rs.
+//! What a terminal UI needs that ratatui lacks, kept free of the app so it is copied between
+//! vladkens' terminal UIs as it is: the colors of the terminal's own palette, the line above
+//! and below with titles on them, numbered tabs, a list with its selection drawn as a table, the
+//! box of a window, key hints, a scrollbar, text cut to fit, sizes, ages and times, keys in a
+//! Cyrillic layout. From vladkens/dudl (MIT License),
+//! https://github.com/vladkens/dudl/blob/main/src/tui.rs, whose colors follow vladkens/macmon's
+//! https://github.com/vladkens/macmon/blob/main/src/app/tui/theme.rs.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Flex, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::crossterm::event::KeyCode;
+use ratatui::layout::{Constraint, Flex, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Scrollbar, ScrollbarOrientation, ScrollbarState};
+use ratatui::widgets::{
+  Block, BorderType, Cell, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table,
+};
 
-use super::theme::{BORDER, TEXT, dim, faint, key};
+pub const BORDER: Color = Color::DarkGray;
+/// Secondary text: totals, separators, what is stopped.
+pub const DIM: Color = Color::DarkGray;
+pub const TEXT: Color = Color::Reset;
+/// The key in a hint or a button; no value uses cyan.
+pub const KEY: Color = Color::Cyan;
+/// The selected row or button: one gray bar in the text color, faint and colored text included.
+pub const SELECTED: Style =
+  Style::new().fg(TEXT).bg(Color::DarkGray).remove_modifier(Modifier::DIM);
+/// A size in a window's words, lit so it reads at once.
+pub const SIZE: Style = Style::new().fg(Color::Green).add_modifier(Modifier::BOLD);
+/// A folder or a file.
+pub const FOLDER: Color = Color::Blue;
+/// A value a row has none of, or doesn't have yet.
+pub const DASH: &str = "–";
+/// Blank cells between two columns of a table.
+pub const GAP: u16 = 2;
+
+pub fn text(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, TEXT)
+}
+
+pub fn dim(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, DIM)
+}
+
+/// The text color made faint, which reads the same in light and dark themes: labels, status.
+pub fn faint(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, Style::new().fg(TEXT).add_modifier(Modifier::DIM))
+}
+
+pub fn heading(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, Style::new().fg(TEXT).add_modifier(Modifier::BOLD))
+}
+
+pub fn key(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, KEY)
+}
+
+pub fn warn(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, Color::Red)
+}
+
+/// Green up to a third of the whole, yellow up to two thirds, red above: macmon's load colors.
+pub fn gradient(share: f64) -> Color {
+  match share {
+    x if x <= 1.0 / 3.0 => Color::Green,
+    x if x <= 2.0 / 3.0 => Color::Yellow,
+    _ => Color::Red,
+  }
+}
 
 pub const HOUR: i64 = 3600;
 pub const DAY: i64 = 24 * HOUR;
@@ -251,9 +309,166 @@ pub fn fmt_time(t: i64, seconds: bool) -> String {
   if seconds { format!("{day}:{:02}", tm.tm_sec) } else { day }
 }
 
+/// A list's rows: the selected one by its key, so it stays as the list changes under it.
+pub struct List {
+  pub sel: String,
+  /// The selection stays on the first row, whichever it becomes, until a move.
+  top: bool,
+  /// Where the selection is: the row that takes its place is selected when it goes.
+  pub pos: usize,
+  pub offset: usize,
+}
+
+impl Default for List {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl List {
+  pub fn new() -> Self {
+    Self { sel: String::new(), top: true, pos: 0, offset: 0 }
+  }
+
+  /// Keeps the selection in `keys`, the rows now.
+  pub fn refresh(&mut self, keys: &[String]) {
+    match keys.iter().position(|x| *x == self.sel) {
+      Some(i) if !self.top => self.pos = i,
+      _ => {
+        self.pos = if self.top { 0 } else { self.pos.min(keys.len().saturating_sub(1)) };
+        self.sel = keys.get(self.pos).cloned().unwrap_or_default();
+      }
+    }
+  }
+
+  pub fn select(&mut self, keys: &[String], pos: usize) {
+    self.top = false;
+    self.pos = pos.min(keys.len().saturating_sub(1));
+    self.sel = keys.get(self.pos).cloned().unwrap_or_default();
+  }
+
+  /// Moves the selection as `code` says: a row, from the last round to the first and back; a
+  /// page of `page` rows; the first or the last row. Whether it was a key that moves.
+  pub fn step(&mut self, keys: &[String], code: KeyCode, page: usize) -> bool {
+    self.refresh(keys);
+    let pos = self.pos;
+    let to = match code {
+      KeyCode::Up | KeyCode::Char('k') => pos.checked_sub(1).unwrap_or(usize::MAX),
+      KeyCode::Down | KeyCode::Char('j') if pos + 1 >= keys.len() => 0,
+      KeyCode::Down | KeyCode::Char('j') => pos + 1,
+      KeyCode::PageUp => pos.saturating_sub(page),
+      KeyCode::PageDown => pos + page,
+      KeyCode::Char('g') => 0,
+      KeyCode::Char('G') => usize::MAX,
+      _ => return false,
+    };
+
+    self.select(keys, to);
+    true
+  }
+
+  /// The wheel moves the selection; a click selects a row, and says whether it was the
+  /// selected one already. `rows` is where the rows were drawn.
+  pub fn point(&mut self, keys: &[String], rows: Rect, at: Position, wheel: isize) -> bool {
+    self.refresh(keys);
+    if wheel != 0 {
+      let pos = self.pos.saturating_add_signed(wheel);
+      self.select(keys, pos);
+      return false;
+    }
+
+    let i = self.offset + usize::from(at.y.saturating_sub(rows.y));
+    match keys.get(i) {
+      _ if !rows.contains(at) => false,
+      Some(x) if *x == self.sel => true,
+      Some(_) => {
+        self.select(keys, i);
+        false
+      }
+      None => false,
+    }
+  }
+}
+
+/// Draws `rows` in `inner` under `header`, columns of `widths` and the last one taking the
+/// rest, as every list of the UI is drawn: the selected row of `list` kept on screen and lit
+/// from edge to edge, the scrollbar's thumb over the right side. The places of the columns,
+/// where the rows are, and the rows a page moves.
+pub fn table(
+  f: &mut Frame,
+  inner: Rect,
+  widths: &[u16],
+  header: Option<Vec<Cell<'static>>>,
+  rows: Vec<Row<'static>>,
+  list: &mut List,
+) -> (Vec<Rect>, Rect, usize) {
+  let area = f.area();
+  let above = u16::from(header.is_some());
+  let h = usize::from(inner.height.saturating_sub(above)).max(1);
+  let len = rows.len();
+  let pos = list.pos;
+  if pos < list.offset {
+    list.offset = pos;
+  } else if pos >= list.offset + h {
+    list.offset = pos + 1 - h;
+  }
+
+  list.offset = list.offset.min(len.saturating_sub(h));
+  let offset = list.offset;
+
+  // the columns between the blank sides, the rows from edge to edge
+  let all = Rect { x: area.x, width: area.width, y: inner.y + above, height: h as u16 };
+  let widths: Vec<_> =
+    widths.iter().map(|&w| Constraint::Length(w)).chain([Constraint::Fill(1)]).collect();
+  let rows = rows.into_iter().skip(offset).take(h);
+  let mut table = Table::new(rows, &widths).column_spacing(GAP);
+  if let Some(header) = header {
+    table = table.header(Row::new(header));
+  }
+
+  f.render_widget(table, inner);
+  if let Some(at) = pos.checked_sub(offset).filter(|&x| x < h && x < len) {
+    let row = Rect { y: all.y + at as u16, height: 1, ..all };
+    f.buffer_mut().set_style(row.intersection(area), SELECTED);
+  }
+
+  scrollbar(f, all.intersection(area), len, offset);
+  let cols = Layout::horizontal(&widths).spacing(GAP).split(Rect { height: 1, ..inner }).to_vec();
+  (cols, all.intersection(area), h.saturating_sub(1).max(1))
+}
+
+/// Tabs for a top line, each its number then its name: the current one's always, the others'
+/// with `names`; and where each is from the line's start.
+pub fn tabs<T: Copy + PartialEq>(
+  all: &[(T, &str)],
+  now: T,
+  names: bool,
+) -> (Vec<Span<'static>>, Vec<(T, u16, u16)>) {
+  let (mut spans, mut at, mut places) = (vec![], 0, vec![]);
+  for (i, &(tab, name)) in all.iter().enumerate() {
+    let mut cell = vec![key((i + 1).to_string())];
+    match tab == now {
+      true => cell.push(heading(format!(" {name}"))),
+      false if names => cell.push(faint(format!(" {name}"))),
+      false => {}
+    }
+
+    if i > 0 {
+      spans.push(text("  "));
+      at += 2;
+    }
+
+    let w = cell.iter().map(Span::width).sum::<usize>() as u16;
+    places.push((tab, at, w));
+    at += w;
+    spans.extend(cell);
+  }
+
+  (spans, places)
+}
+
 #[cfg(test)]
 mod tests {
-  use super::super::theme::{KEY, text};
   use super::*;
 
   #[test]
@@ -312,6 +527,21 @@ mod tests {
     for (native, want) in [('ы', 's'), ('і', 's'), ('к', 'r'), ('в', 'd'), ('П', 'G'), ('x', 'x')]
     {
       assert_eq!(latin(native), want);
+    }
+  }
+
+  #[test]
+  fn load_colors_in_thirds() {
+    let steps = [
+      (0.0, Color::Green),
+      (1.0 / 3.0, Color::Green),
+      (0.34, Color::Yellow),
+      (2.0 / 3.0, Color::Yellow),
+      (0.67, Color::Red),
+      (2.0, Color::Red),
+    ];
+    for (share, color) in steps {
+      assert_eq!(gradient(share), color, "{share}");
     }
   }
 }

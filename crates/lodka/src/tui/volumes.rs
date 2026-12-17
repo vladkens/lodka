@@ -9,15 +9,16 @@ use ratatui::widgets::{Cell, Row};
 
 use super::docker::{Container, Volume};
 use super::images::{AGE, LONG, SIZE, USED, in_use};
-use super::theme::{DASH, dim, faint, text};
-use super::widgets::{fmt_age, fmt_size, several, shorten, shorten_end};
-use super::{App, GAP, Job, Sort, Tab, What, Window};
+use super::widgets::{
+  DASH, GAP, dim, faint, fmt_age, fmt_size, several, shorten, shorten_end, text,
+};
+use super::{App, Job, Sort, Tab, What, Window};
 
 /// The cells MOUNTED AT needs to show; last, it takes what is left.
 const AT: u16 = 12;
 
 /// A row of the tab.
-pub struct Row0 {
+pub struct VolumeRow {
   pub name: String,
   /// Made without a name: a long id, shown short.
   anonymous: bool,
@@ -32,7 +33,7 @@ pub struct Row0 {
   pub open: Option<(String, String)>,
 }
 
-impl Row0 {
+impl VolumeRow {
   /// The name as the list shows it: the start of an anonymous one's id.
   pub fn label(&self) -> &str {
     if self.anonymous { &self.name[..self.name.len().min(12)] } else { &self.name }
@@ -41,7 +42,7 @@ impl Row0 {
 
 impl App {
   /// The rows in the chosen order: by size the biggest first, by age the newest.
-  pub fn volume_rows(&self) -> Vec<Row0> {
+  pub fn volume_rows(&self) -> Vec<VolumeRow> {
     let sized = |name: &str| self.df.as_ref()?.volumes.iter().find(|x| x.name == name);
     let row = |x: &Volume| {
       // each container that mounts it, and where
@@ -53,7 +54,7 @@ impl App {
       let users: Vec<(&Container, String)> =
         self.containers.iter().filter_map(|c| Some((c, at(c)?))).collect();
       let running = users.iter().find(|x| x.0.state == "running");
-      Row0 {
+      VolumeRow {
         name: x.name.clone(),
         anonymous: x.anonymous()
           || x.name.len() == 64 && x.name.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -65,8 +66,8 @@ impl App {
       }
     };
 
-    let mut out: Vec<Row0> = self.volumes.iter().map(row).collect();
-    let name = |x: &Row0| (x.anonymous, x.name.to_lowercase());
+    let mut out: Vec<VolumeRow> = self.volumes.iter().map(row).collect();
+    let name = |x: &VolumeRow| (x.anonymous, x.name.to_lowercase());
     let (by, rev) = self.orders[Tab::Volumes as usize];
     match by {
       Sort::Size => out.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| name(a).cmp(&name(b)))),
@@ -107,7 +108,7 @@ impl App {
   pub fn draw_volumes(&mut self, f: &mut Frame, inner: Rect) {
     let now = self.at;
     let all = self.volume_rows();
-    let widest = |of: &dyn Fn(&Row0) -> usize| all.iter().map(of).max().unwrap_or(0) as u16;
+    let widest = |of: &dyn Fn(&VolumeRow) -> usize| all.iter().map(of).max().unwrap_or(0) as u16;
     let w_name = widest(&|x| x.label().chars().count()).clamp(6, LONG);
     let w_used = widest(&|x| x.used.join(", ").chars().count()).clamp(USED, LONG);
 
@@ -179,7 +180,7 @@ mod tests {
   use ratatui::crossterm::event::KeyCode;
 
   use super::super::tests::{app, color_of, press, row, said, screen};
-  use super::super::theme::{DIM, TEXT};
+  use super::super::widgets::{DIM, TEXT};
   use super::super::{Action, Msg};
   use super::*;
 

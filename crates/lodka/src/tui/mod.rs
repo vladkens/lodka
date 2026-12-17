@@ -10,7 +10,7 @@ mod containers;
 mod docker;
 mod images;
 mod logs;
-mod theme;
+mod page;
 mod vm;
 mod volumes;
 mod widgets;
@@ -26,26 +26,28 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use docker::{Container, Df, Docker, Image, Prune, Sample, Volume};
+use docker::{Container, Df, Docker, Image, Inspect, Prune, Sample, Top, Volume};
 use logs::Logs;
+use page::{Page, Part};
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
   self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
   Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::crossterm::execute;
-use ratatui::crossterm::style::Print;
 use ratatui::crossterm::terminal::{
   EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::layout::{Constraint, Flex, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Clear, Padding, Paragraph, Row, Table};
+use ratatui::widgets::{Cell, Clear, Padding, Paragraph, Row};
 use ratatui::{DefaultTerminal, Frame};
-use theme::{DIM, SELECTED, SIZE, TEXT, dim, faint, heading, key, text, warn};
 use vm::Vm;
-use widgets::{centered, fit, fmt_size, frame, hints, latin, left, right, rule, wrapped};
+use widgets::{
+  DIM, List, SELECTED, SIZE, TEXT, centered, dim, faint, fit, fmt_size, frame, heading, hints, key,
+  latin, left, right, rule, text, warn, wrapped,
+};
 
 use crate::dirs;
 
@@ -59,8 +61,6 @@ const GRACE: Duration = Duration::from_secs(30);
 const STATS: Duration = Duration::from_secs(2);
 /// Rows the selection moves for one step of the wheel.
 const WHEEL: usize = 3;
-/// Blank cells between two columns of a tab.
-const GAP: u16 = 2;
 /// How long a window that Enter opened takes no Enter, from it or the Enter before: a held key
 /// would answer it. macOS repeats a key after 0.23 to 1.8 s, as "Delay until repeat" is set;
 /// this covers all but the two longest, where a key held that long is meant.
@@ -78,7 +78,7 @@ const TABS: [(Tab, &str); 5] = [
 fn tab_keys(tab: Tab) -> &'static [(&'static str, &'static str)] {
   match tab {
     Tab::Containers => &[
-      ("enter", "logs"),
+      ("enter", "open: logs, env, processes, info"),
       ("space", "start or stop"),
       ("r", "restart"),
       ("x", "shell"),
@@ -254,6 +254,9 @@ enum Msg {
   Lists(io::Result<Lists>),
   Df(io::Result<Df>),
   Stats(Vec<(String, Sample)>),
+  /// What Docker says of the container of id, for its page.
+  Inspect(String, io::Result<Inspect>),
+  Top(String, io::Result<Top>),
   Done(Job, io::Result<String>),
 }
 
@@ -289,45 +292,14 @@ struct Link {
 #[derive(Default)]
 struct Hits {
   tabs: Vec<(Tab, Rect)>,
+  /// The parts of the container page.
+  parts: Vec<(Part, Rect)>,
   heads: Vec<(Sort, Rect)>,
   rows: Rect,
   /// The open window's buttons, which a click presses: the action's, then No's.
   answers: [Rect; 2],
   /// The open window, or the help.
   window: Rect,
-}
-
-/// A tab's rows: the selected one by its key, so it stays as the list changes under it.
-struct List {
-  sel: String,
-  /// The selection stays on the first row, whichever it becomes, until a move.
-  top: bool,
-  /// Where the selection is: the row that takes its place is selected when it goes.
-  pos: usize,
-  offset: usize,
-}
-
-impl List {
-  fn new() -> Self {
-    Self { sel: String::new(), top: true, pos: 0, offset: 0 }
-  }
-
-  /// Keeps the selection in `keys`, the rows now.
-  fn refresh(&mut self, keys: &[String]) {
-    match keys.iter().position(|x| *x == self.sel) {
-      Some(i) if !self.top => self.pos = i,
-      _ => {
-        self.pos = if self.top { 0 } else { self.pos.min(keys.len().saturating_sub(1)) };
-        self.sel = keys.get(self.pos).cloned().unwrap_or_default();
-      }
-    }
-  }
-
-  fn select(&mut self, keys: &[String], pos: usize) {
-    self.top = false;
-    self.pos = pos.min(keys.len().saturating_sub(1));
-    self.sel = keys.get(self.pos).cloned().unwrap_or_default();
-  }
 }
 
 /// A window over the screen, the same for all there is to ask or to say, as dudl's dialog: a
@@ -412,8 +384,9 @@ pub struct App {
   /// The info panel under the containers, while it is open; it follows the selection.
   panel: bool,
   help: bool,
-  /// The logs open over the tabs.
+  /// The container page open over the tabs: its logs, and what else it shows.
   logs: Option<Logs>,
+  inside: Page,
 }
 
 impl App {
@@ -471,6 +444,7 @@ impl App {
       panel: false,
       help: false,
       logs: None,
+      inside: Page::default(),
     }
   }
 
@@ -616,6 +590,9 @@ impl App {
     self.stats = std::mem::take(&mut self.stats).into_iter().filter(|x| up(&x.0)).collect();
     self.follow_logs();
     self.unmeasured = true;
+
+    // the page's container may have started, stopped or changed
+    self.inspect_page();
   }
 
   /// Whether what shows has sizes that only Docker's disk usage gives: the volumes, the
@@ -742,6 +719,8 @@ impl App {
         (self.measuring, self.failed) = (false, true);
         self.msg = warn(format!("Docker's disk usage: {e}"));
       }
+      Msg::Inspect(id, x) => self.inspected(&id, x),
+      Msg::Top(id, x) => self.topped(&id, x),
       Msg::Stats(samples) => {
         self.sampling = false;
 
@@ -778,6 +757,8 @@ impl App {
     if let Some(logs) = &mut self.logs {
       logs.pump();
     }
+
+    self.top_page(now);
 
     match self.step(now) {
       Step::Connect => self.connect(now),
@@ -866,14 +847,11 @@ impl App {
       return Action::None;
     }
 
-    if let Some(logs) = &mut self.logs {
-      if logs.handle_key(code) {
-        self.logs = None;
-      }
-
+    if self.logs.is_some() {
+      let action = self.page_keys(code, key.modifiers.contains(KeyModifiers::SHIFT));
       // back at the end of logs that ended above: their container may run again
       self.follow_logs();
-      return Action::None;
+      return action;
     }
 
     // the help lets the keys it lists through: it closes, the key does what it says
@@ -885,27 +863,13 @@ impl App {
     }
 
     self.msg = Span::default();
-    let keys = self.keys();
-    let page = self.page;
-    let list = self.list();
-    list.refresh(&keys);
-    let pos = list.pos;
-    let at = TABS.iter().position(|x| x.0 == self.tab).unwrap_or(0);
+    let (keys, page) = (self.keys(), self.page);
+    if self.list().step(&keys, code, page) {
+      return Action::None;
+    }
 
+    let at = TABS.iter().position(|x| x.0 == self.tab).unwrap_or(0);
     match code {
-      // past the first row is the last, past the last the first
-      KeyCode::Up | KeyCode::Char('k') => {
-        let to = if pos == 0 { usize::MAX } else { pos - 1 };
-        self.list().select(&keys, to)
-      }
-      KeyCode::Down | KeyCode::Char('j') => {
-        let to = if pos + 1 >= keys.len() { 0 } else { pos + 1 };
-        self.list().select(&keys, to)
-      }
-      KeyCode::PageUp => self.list().select(&keys, pos.saturating_sub(page)),
-      KeyCode::PageDown => self.list().select(&keys, pos + page),
-      KeyCode::Char('g') => self.list().select(&keys, 0),
-      KeyCode::Char('G') => self.list().select(&keys, usize::MAX),
       KeyCode::Char(c @ '1'..='5') => self.tab = TABS[c as usize - '1' as usize].0,
       KeyCode::Tab => self.tab = TABS[(at + 1) % TABS.len()].0,
       KeyCode::BackTab => self.tab = TABS[(at + TABS.len() - 1) % TABS.len()].0,
@@ -934,28 +898,24 @@ impl App {
     Action::None
   }
 
-  /// Whether the mouse is the terminal's, not lodka's: in the logs, where the terminal selects
-  /// text as anywhere. A window over them takes its clicks.
-  pub fn lends(&self) -> bool {
-    self.logs.is_some() && self.window.is_none()
-  }
-
   /// A click on a tab switches to it, on a header sorts by it, on a row selects it, on the
   /// selected row opens it, on a key of a window's border presses it, outside a window closes
-  /// it. The wheel moves the selection. In the logs the mouse is the terminal's.
+  /// it. The wheel moves the selection. On the container page, the page's parts take it.
   pub fn handle_mouse(&mut self, m: MouseEvent, now: Instant) -> Action {
     let at = Position::new(m.column, m.row);
     let wheel = match m.kind {
       MouseEventKind::ScrollUp => -(WHEEL as isize),
       MouseEventKind::ScrollDown => WHEEL as isize,
-      MouseEventKind::Down(MouseButton::Left) => 0,
+      MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left) => 0,
       _ => return Action::None,
     };
+
+    let drag = matches!(m.kind, MouseEventKind::Drag(_));
 
     self.touch(now);
     if self.window.is_some() {
       // a click where one opened the window is the rest of a double click, not an answer
-      if wheel != 0 || self.opened == Some(at) {
+      if wheel != 0 || drag || self.opened == Some(at) {
         return Action::None;
       }
 
@@ -969,12 +929,12 @@ impl App {
       };
     }
 
-    // what a terminal sent before the mouse was its own again
-    if let Some(logs) = &mut self.logs {
-      if wheel != 0 {
-        logs.scroll(wheel);
-      }
+    if self.logs.is_some() {
+      self.page_mouse(m, wheel);
+      return Action::None;
+    }
 
+    if drag {
       return Action::None;
     }
 
@@ -992,28 +952,18 @@ impl App {
     let tab = self.hits.tabs.iter().find(|x| x.1.contains(at)).map(|x| x.0);
     let head = self.hits.heads.iter().find(|x| x.1.contains(at)).map(|x| x.0);
 
-    let list = self.list();
-    list.refresh(&keys);
-
-    if wheel != 0 {
-      let pos = list.pos.saturating_add_signed(wheel);
-      list.select(&keys, pos);
-    } else if let Some(tab) = tab {
-      self.tab = tab;
-    } else if let Some(sort) = head {
+    match (wheel, tab, head) {
+      (0, Some(tab), _) => self.tab = tab,
       // the sorted column again turns its order
-      let order = &mut self.orders[self.tab as usize];
-      *order = (sort, sort == order.0 && !order.1);
-    } else if rows.contains(at) {
-      let i = list.offset + usize::from(at.y - rows.y);
-      match keys.get(i) {
-        Some(x) if *x == list.sel => {
-          self.open();
-          self.opened = Some(at);
-        }
-        Some(_) => list.select(&keys, i),
-        None => {}
+      (0, None, Some(sort)) => {
+        let order = &mut self.orders[self.tab as usize];
+        *order = (sort, sort == order.0 && !order.1);
       }
+      _ if self.list().point(&keys, rows, at, wheel) => {
+        self.open();
+        self.opened = Some(at);
+      }
+      _ => {}
     }
 
     Action::None
@@ -1037,7 +987,10 @@ impl App {
     let Some(c) = self.containers.iter().find(|x| x.id == self.sel()) else { return };
     let name = c.name().to_string();
     match Logs::open(&self.docker, &c.id, &name) {
-      Ok(x) => self.logs = Some(x),
+      Ok(x) => {
+        (self.logs, self.inside) = (Some(x), Page::default());
+        self.inspect_page();
+      }
       Err(e) => self.refuse("Cannot read logs", format!("{name}: {e}")),
     }
   }
@@ -1220,27 +1173,7 @@ impl App {
   /// The tabs for the top line, and where each is from the line's start; without `names`
   /// only the current tab has its name.
   fn tabs(&self, names: bool) -> (Vec<Span<'static>>, Vec<(Tab, u16, u16)>) {
-    let (mut spans, mut at, mut places) = (vec![], 0, vec![]);
-    for (i, &(tab, name)) in TABS.iter().enumerate() {
-      let mut cell = vec![key((i + 1).to_string())];
-      match tab == self.tab {
-        true => cell.push(heading(format!(" {name}"))),
-        false if names => cell.push(faint(format!(" {name}"))),
-        false => {}
-      }
-
-      if i > 0 {
-        spans.push(text("  "));
-        at += 2;
-      }
-
-      let w = cell.iter().map(Span::width).sum::<usize>() as u16;
-      places.push((tab, at, w));
-      at += w;
-      spans.extend(cell);
-    }
-
-    (spans, places)
+    widgets::tabs(&TABS, self.tab, names)
   }
 
   /// The hints of the bottom line: help, then what the keys do to the selected row, the most
@@ -1308,15 +1241,8 @@ impl App {
 
   pub fn draw(&mut self, f: &mut Frame) {
     self.hits = Hits::default();
-    match &mut self.logs {
-      Some(logs) => {
-        let state = match self.containers.iter().find(|x| x.id == logs.id) {
-          Some(c) => containers::state(c, self.at),
-          None => vec![dim("removed")],
-        };
-
-        logs.draw(f, state);
-      }
+    match self.logs {
+      Some(_) => self.draw_page(f),
       None => self.draw_tab(f),
     }
 
@@ -1416,36 +1342,10 @@ impl App {
     header: Vec<Cell<'static>>,
     rows: Vec<Row<'static>>,
   ) -> Vec<Rect> {
-    let area = f.area();
-    let h = (inner.height as usize).saturating_sub(1).max(1);
-    self.page = h.saturating_sub(1).max(1);
-    let len = rows.len();
-    let list = self.list();
-    let pos = list.pos;
-    if pos < list.offset {
-      list.offset = pos;
-    } else if pos >= list.offset + h {
-      list.offset = pos + 1 - h;
-    }
-
-    list.offset = list.offset.min(len.saturating_sub(h));
-    let offset = list.offset;
-
-    // the columns between the blank sides, the rows from edge to edge
-    let all = Rect { x: area.x, width: area.width, y: inner.y + 1, height: h as u16 };
-    self.hits.rows = all.intersection(area);
-    let widths: Vec<_> =
-      widths.iter().map(|&w| Constraint::Length(w)).chain([Constraint::Fill(1)]).collect();
-    let rows = rows.into_iter().skip(offset).take(h);
-    let table = Table::new(rows, &widths).header(Row::new(header)).column_spacing(GAP);
-    f.render_widget(table, inner);
-    if let Some(at) = pos.checked_sub(offset).filter(|&x| x < h && x < len) {
-      let row = Rect { y: inner.y + 1 + at as u16, height: 1, ..all };
-      f.buffer_mut().set_style(row.intersection(area), SELECTED);
-    }
-
-    widgets::scrollbar(f, all.intersection(area), len, offset);
-    Layout::horizontal(&widths).spacing(GAP).split(Rect { height: 1, ..inner }).to_vec()
+    let list = &mut self.lists[self.tab as usize];
+    let (cols, at, page) = widgets::table(f, inner, widths, Some(header), rows, list);
+    (self.hits.rows, self.page) = (at, page);
+    cols
   }
 }
 
@@ -1528,7 +1428,7 @@ pub fn run() -> io::Result<()> {
   let vm = Vm::read();
   let mut app = App::new(Docker::new(dirs::docker_sock()), vm, vm::Info::read(vm), now);
   ratatui::run(|term| {
-    let mut input = Input::capture()?;
+    let _input = Input::capture()?;
     let mut read = now;
     loop {
       let now = Instant::now();
@@ -1539,7 +1439,6 @@ pub fn run() -> io::Result<()> {
 
       app.at = wall();
       app.tick(now);
-      input.lend(app.lends())?;
       term.draw(|f| app.draw(f))?;
 
       // a thread's message waits for the next frame: short while one may come
@@ -1658,40 +1557,20 @@ fn copy(text: &str) {
   }
 }
 
-/// With the mouse its own, a terminal sends the wheel as arrow keys when xterm's alternate
-/// scroll mode is on, which iTerm2 and xterm start without. It is left on: Ghostty and
-/// Alacritty start with it, and to set it off would take the wheel from `less` there.
-const WHEEL_AS_KEYS: &str = "\x1b[?1007h";
-
 /// Clicks and the wheel go to lodka while it lives, instead of selecting text in the terminal;
 /// pasted text comes as one event, which it drops, not as keys: a `d` and a line end in it
-/// would delete what is selected. `lent`, the mouse is the terminal's for a while.
-struct Input {
-  lent: bool,
-}
+/// would delete what is selected.
+struct Input;
 
 impl Input {
   fn capture() -> io::Result<Self> {
     execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
-    Ok(Self { lent: false })
-  }
-
-  /// Gives the mouse to the terminal, or takes it back.
-  fn lend(&mut self, on: bool) -> io::Result<()> {
-    match (on, self.lent) {
-      (true, false) => execute!(io::stdout(), DisableMouseCapture, Print(WHEEL_AS_KEYS))?,
-      (false, true) => execute!(io::stdout(), EnableMouseCapture)?,
-      _ => {}
-    }
-
-    self.lent = on;
-    Ok(())
+    Ok(Self)
   }
 }
 
 impl Drop for Input {
   fn drop(&mut self) {
-    _ = self.lend(false);
     _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
   }
 }
@@ -1708,7 +1587,7 @@ fn fmt_load(x: f64) -> String {
 
 /// The color of a load in percent of one core on a VM of `cpus` cores.
 fn load_color(x: f64, cpus: u32) -> Color {
-  theme::gradient(x / 100.0 / f64::from(cpus.max(1)))
+  widgets::gradient(x / 100.0 / f64::from(cpus.max(1)))
 }
 
 #[cfg(test)]
@@ -1984,17 +1863,17 @@ pub mod tests {
   fn colors_of_the_frame() {
     let mut a = app();
     let bold = |x: Shown| x.modifier.contains(Modifier::BOLD);
-    assert_eq!(color_of(&mut a, "1 Containers", "1 Containers"), theme::KEY);
+    assert_eq!(color_of(&mut a, "1 Containers", "1 Containers"), widgets::KEY);
     assert!(bold(cell_of(&mut a, "1 Containers", "Containers")));
     let other = cell_of(&mut a, "1 Containers", "Images");
     assert!(!bold(other.clone()) && other.modifier.contains(Modifier::DIM));
-    assert_eq!(color_of(&mut a, "1 Containers", "──"), theme::BORDER);
+    assert_eq!(color_of(&mut a, "1 Containers", "──"), widgets::BORDER);
 
     // a hint's key is lit, alone or inside its word
-    assert_eq!(color_of(&mut a, "| x shell", "?"), theme::KEY);
-    assert_eq!(color_of(&mut a, "| x shell", "delete"), theme::KEY);
+    assert_eq!(color_of(&mut a, "| x shell", "?"), widgets::KEY);
+    assert_eq!(color_of(&mut a, "| x shell", "delete"), widgets::KEY);
     assert_eq!(color_of(&mut a, "| x shell", "elete"), TEXT);
-    assert_eq!(color_of(&mut a, "| x shell", "space"), theme::KEY);
+    assert_eq!(color_of(&mut a, "| x shell", "space"), widgets::KEY);
     assert_eq!(color_of(&mut a, "| x shell", "stop"), TEXT);
     assert_eq!(color_of(&mut a, "| x shell", "● running"), Color::Green);
     assert_eq!(color_of(&mut a, "| x shell", "running"), TEXT);
@@ -2015,7 +1894,7 @@ pub mod tests {
     let rows = screen(&mut a, 80);
     for x in [
       "╭─ Containers ─",
-      "enter   logs",
+      "enter   open: logs, env, processes, info",
       "space   start or stop",
       "g G     the first row, the last",
       "s S     sort by the next column, turn the order",
@@ -2030,7 +1909,7 @@ pub mod tests {
       y("c       copy the name") < y("1-5     tabs") && y("1-5     tabs") < y("q       quit")
     );
     assert!(!["wheel", "click"].iter().any(|x| rows.concat().contains(x)));
-    assert_eq!(color_of(&mut a, "start or stop", "space"), theme::KEY);
+    assert_eq!(color_of(&mut a, "start or stop", "space"), widgets::KEY);
 
     // a key it lists goes through: the help closes, the key does what it says
     press(&mut a, &[KeyCode::Down]);

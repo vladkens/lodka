@@ -6,9 +6,8 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::{Cell, Row};
 
-use super::theme::{DASH, dim, faint, text};
-use super::widgets::{fmt_age, fmt_size, several, shorten_end};
-use super::{App, GAP, Job, Sort, Tab, What, Window};
+use super::widgets::{DASH, GAP, dim, faint, fmt_age, fmt_size, several, shorten_end, text};
+use super::{App, Job, Sort, Tab, What, Window};
 
 /// Cells of AGE and SIZE, each with room for the mark of its order.
 pub const AGE: u16 = 5;
@@ -164,7 +163,7 @@ mod tests {
 
   use super::super::docker::Image;
   use super::super::tests::{app, click, color_of, press, row, said, screen};
-  use super::super::theme::{DIM, TEXT};
+  use super::super::widgets::{DIM, TEXT};
   use super::super::{Action, Tab};
   use super::*;
 
