@@ -87,16 +87,31 @@ The VM's disk, `~/.local/share/lodka/data.img`, stays out of Time Machine, as Do
 
 ## 🖥️ The terminal UI
 
-`lodka` alone on a terminal opens a small UI for what one does in Docker Desktop's or OrbStack's window, with five tabs:
+Run `lodka` with no command to open a terminal UI for what you would do in Docker Desktop's or OrbStack's window. It has five tabs:
 
-- **Containers**: a table, a container a row: name, state, CPU, memory, compose project, image, ports
-- **Projects**: a compose project a row: how many of its containers run, what they take, its volumes' size. `Space`, `r` and `d` start or stop, restart or delete all its containers, in the order compose does, the delete with the project's network, `e` shows its folder in Finder. `Enter` opens its page: its containers, as the Containers tab shows them, then its volumes and its networks, each a row with its own keys
-- **Images** and **Volumes**: age, size, the containers that use them, where a volume is mounted
-- **VM**: what `lodka status` shows, with its folders and files a key away in Finder; under it what stopped containers, unused images, anonymous volumes and the build cache take of the disk, and what a clean frees
+- **Containers**: name, state, CPU, memory, compose project, image, ports
+- **Projects**: a row per compose project, with how many of its containers run and the size of its volumes
+- **Images** and **Volumes**: age, size, the containers that use them
+- **VM**: what `lodka status` shows, what takes the disk and what a clean frees
 
-`Enter` opens a container's page, its parts numbered as the tabs are: `1` its logs at their end, following them (going up reads the older lines, `t` shows Docker's time of each line, `w` wraps the long lines the screen cuts, the mouse or the arrows select whole lines, Shift with the arrows several, and `c` copies them), `2` its environment (`c` copies a value, `n` a name), `3` its processes, `4` the rest of what Docker says of it, a label a row (`c` copies one). `Space` starts or stops a container, `r` restarts, `d` deletes, asking whether the volumes no other container uses go too, `Enter` on a row of the disk cleans; what stops, deletes or cleans asks first. `x` opens a shell in a container or in a volume, `o` the published port in the browser, `e` the folder in Finder, `i` the details. `s` sorts a table by its next column, `S` turns the order. A line over each list starts with `/ search` and sums the list up on its right: how many containers are in each state, how many images or volumes, how big, and how many no container uses. The bottom line says what the running containers take of the VM's CPU and memory. `/` finds rows in that line, by name, containers by project or image too, as it is typed; `Enter` keeps it, `Esc` shows the sums again. The bottom line shows the main keys of the selected row, `?` all of the screen's; `q` closes what is open and, on the tabs, quits.
+Keys:
 
-The UI doesn't keep the VM awake: with no container running it lets go of Docker a minute after the last key, so the VM sleeps as it would without it, and the next key wakes it.
+- `1`–`5` switch tabs, `↑↓` move, `g` `G` jump to the first or last row
+- `Enter` on a container opens its logs, environment, processes and details
+- `Enter` on a project opens its containers, volumes and networks
+- `Space` start or stop, `r` restart, `d` delete, always after a confirmation
+- `x` a shell in a container or a volume, `o` the published port in the browser, `e` the folder in Finder
+- `/` search, `s` sort by the next column, `S` reverse, `c` copy the name
+- `Esc` or `q` go back, `q` on the tabs quits
+- mouse: click a tab, a column header to sort, a row to select it
+
+`?` in the UI lists all keys of the screen.
+
+On a project, `Space`, `r` and `d` act on all its containers, in the order compose starts them. A delete can also take the volumes no other container uses. In the logs, `t` shows the time of each line, `w` wraps long lines, and `c` copies the lines selected with the mouse or with Shift and the arrows.
+
+The line over each list sums it up. The bottom line shows the keys of the selected row and what the running containers take of the VM's CPU and memory.
+
+The UI doesn't keep the VM awake: with no container running, the VM sleeps a minute after your last key, and the next key wakes it.
 
 ## 🔑 The SSH agent in containers
 
