@@ -226,7 +226,8 @@ pub struct Logs {
   follow: bool,
   /// `g` was the last move: the view goes on to the first line as the older ones come.
   home: bool,
-  /// A line longer than the screen goes on in the rows under it, else it is cut there.
+  /// A line longer than the screen goes on in the rows under it, else it is cut there, as it
+  /// is at first: one line a row reads down faster.
   wraps: bool,
   /// Each line starts with the time Docker took it: a program's own time, if it writes one,
   /// may be another.
@@ -354,7 +355,7 @@ impl Logs {
       room: 80,
       follow: true,
       home: false,
-      wraps: true,
+      wraps: false,
       times: false,
       picked: None,
       shown: vec![],
@@ -1293,7 +1294,7 @@ mod tests {
   }
 
   #[test]
-  fn shows_times_and_unwraps_on_a_key() {
+  fn shows_times_and_wraps_on_a_key() {
     let mut x = view(mpsc::sync_channel(1).1);
     let (one, two) = (1_797_312_543, 1_797_312_544);
     x.take(&[(Some((one, 5_000_000)), b"one\n".to_vec()), (Some((two, 0)), b"two\n".to_vec())]);
@@ -1310,24 +1311,25 @@ mod tests {
     x.handle_key(KeyCode::Char('t'), false);
     assert_eq!(shown(&mut x, 40, 6)[1].trim_end(), " one");
 
-    // `w`: a long line is cut at the edge instead of wrapped, and again
+    // a long line is cut at the edge; `w` wraps it, and again cuts it
     let long = "GET /orders/1 200 took a long while to answer";
     let mut x = logs(format!("short\n{long}\nlast\n").as_bytes());
     let lines = |x: &mut Logs| -> Vec<String> {
       let rows = shown(x, 23, 5);
       rows[1..4].iter().map(|x| x.trim_end_matches([' ', '┃']).to_string()).collect()
     };
-    assert_eq!(lines(&mut x), [" took a long while to", " answer", " last"]);
-    x.handle_key(KeyCode::Char('w'), false);
     assert_eq!(lines(&mut x), [" short", " GET /orders/1 200 too", " last"]);
     x.handle_key(KeyCode::Char('w'), false);
     assert_eq!(lines(&mut x), [" took a long while to", " answer", " last"]);
+    x.handle_key(KeyCode::Char('w'), false);
+    assert_eq!(lines(&mut x), [" short", " GET /orders/1 200 too", " last"]);
   }
 
   #[test]
   fn wraps_a_line_wider_than_the_screen() {
     let mut x =
       logs(b"short\n\x1b[31mGET /orders/1 200 took a long while to answer\x1b[0m\nlast\n");
+    x.handle_key(KeyCode::Char('w'), false);
     let rows = shown(&mut x, 23, 8);
     let want = [" short", " GET /orders/1 200", " took a long while to", " answer", " last"];
     for (i, line) in want.iter().enumerate() {
