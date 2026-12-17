@@ -309,7 +309,8 @@ pub fn fmt_time(t: i64, seconds: bool) -> String {
   if seconds { format!("{day}:{:02}", tm.tm_sec) } else { day }
 }
 
-/// A list's rows: the selected one by its key, so it stays as the list changes under it.
+/// A list's rows: the selected one by its key, so it stays as the list changes under it. A row
+/// with an empty key parts the others, and is never selected.
 pub struct List {
   pub sel: String,
   /// The selection stays on the first row, whichever it becomes, until a move.
@@ -333,9 +334,9 @@ impl List {
   /// Keeps the selection in `keys`, the rows now.
   pub fn refresh(&mut self, keys: &[String]) {
     match keys.iter().position(|x| *x == self.sel) {
-      Some(i) if !self.top => self.pos = i,
+      Some(i) if !self.top && !self.sel.is_empty() => self.pos = i,
       _ => {
-        self.pos = if self.top { 0 } else { self.pos.min(keys.len().saturating_sub(1)) };
+        self.pos = landing(keys, if self.top { 0 } else { self.pos }, false);
         self.sel = keys.get(self.pos).cloned().unwrap_or_default();
       }
     }
@@ -352,10 +353,10 @@ impl List {
   pub fn step(&mut self, keys: &[String], code: KeyCode, page: usize) -> bool {
     self.refresh(keys);
     let pos = self.pos;
+    let taken = |i: &usize| !keys[*i].is_empty();
     let to = match code {
-      KeyCode::Up | KeyCode::Char('k') => pos.checked_sub(1).unwrap_or(usize::MAX),
-      KeyCode::Down | KeyCode::Char('j') if pos + 1 >= keys.len() => 0,
-      KeyCode::Down | KeyCode::Char('j') => pos + 1,
+      KeyCode::Up | KeyCode::Char('k') => (0..pos).rev().find(taken).unwrap_or(usize::MAX),
+      KeyCode::Down | KeyCode::Char('j') => (pos + 1..keys.len()).find(taken).unwrap_or(0),
       KeyCode::PageUp => pos.saturating_sub(page),
       KeyCode::PageDown => pos + page,
       KeyCode::Char('g') => 0,
@@ -363,7 +364,8 @@ impl List {
       _ => return false,
     };
 
-    self.select(keys, to);
+    let back = matches!(code, KeyCode::Up | KeyCode::Char('k' | 'G') | KeyCode::PageUp);
+    self.select(keys, landing(keys, to, back));
     true
   }
 
@@ -373,13 +375,14 @@ impl List {
     self.refresh(keys);
     if wheel != 0 {
       let pos = self.pos.saturating_add_signed(wheel);
-      self.select(keys, pos);
+      self.select(keys, landing(keys, pos, wheel < 0));
       return false;
     }
 
     let i = self.offset + usize::from(at.y.saturating_sub(rows.y));
     match keys.get(i) {
       _ if !rows.contains(at) => false,
+      Some(x) if x.is_empty() => false,
       Some(x) if *x == self.sel => true,
       Some(_) => {
         self.select(keys, i);
@@ -388,6 +391,21 @@ impl List {
       None => false,
     }
   }
+}
+
+/// The row a move to `to` selects: past the rows that part the others, on the way it goes,
+/// `back` or not, else the nearest the other way.
+fn landing(keys: &[String], to: usize, back: bool) -> usize {
+  let Some(last) = keys.len().checked_sub(1) else { return 0 };
+  let to = to.min(last);
+  let taken = |i: &usize| !keys[*i].is_empty();
+  let (mut down, mut up) = ((0..=to).rev(), to..=last);
+  let found = match back {
+    true => down.find(taken).or_else(|| up.find(taken)),
+    false => up.find(taken).or_else(|| down.find(taken)),
+  };
+
+  found.unwrap_or(to)
 }
 
 /// Draws `rows` in `inner` under `header`, columns of `widths` and the last one taking the
@@ -470,6 +488,29 @@ pub fn tabs<T: Copy + PartialEq>(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_list_passes_over_the_rows_that_part_the_others() {
+    let keys: Vec<String> = ["", "a", "", "", "b", "c"].map(String::from).into();
+    let mut x = List::new();
+    let at = |x: &mut List, code: KeyCode| {
+      x.step(&keys, code, 2);
+      x.sel.clone()
+    };
+
+    // the first row it can take, then on past the empty ones either way, round at the ends
+    x.refresh(&keys);
+    assert_eq!(x.sel, "a");
+    let moves = [KeyCode::Down, KeyCode::Down, KeyCode::Up, KeyCode::Up, KeyCode::Up];
+    assert_eq!(moves.map(|k| at(&mut x, k)), ["b", "c", "b", "a", "c"]);
+    assert_eq!([KeyCode::Char('g'), KeyCode::PageDown].map(|k| at(&mut x, k)), ["a", "b"]);
+
+    // a click on one selects nothing; the wheel passes over them
+    let rows = Rect::new(0, 0, 10, 6);
+    assert!(!x.point(&keys, rows, Position::new(1, 2), 0) && x.sel == "b");
+    x.point(&keys, rows, Position::new(1, 0), -1);
+    assert_eq!(x.sel, "a");
+  }
 
   #[test]
   fn formats_sizes_and_ages() {

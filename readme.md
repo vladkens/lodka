@@ -36,7 +36,7 @@ docker run --rm hello-world   # then the docker commands you know
 - 🪶 A small guest: a kernel with only what Docker needs and a read-only erofs root
 - 🦀 One Rust binary with its own VMM on Hypervisor.framework, no QEMU
 - 🔑 `lodka ssh` into the VM as root, with a key lodka makes
-- 🖥️ A terminal UI on `lodka` alone: containers and their logs, images, volumes, cleanup
+- 🖥️ A terminal UI on `lodka` alone: compose projects, containers and their logs, the disk
 
 Requires a Mac with Apple silicon on macOS 26 or later.
 
@@ -87,16 +87,18 @@ The VM's disk, `~/.local/share/lodka/data.img`, stays out of Time Machine, as Do
 
 ## 🖥️ The terminal UI
 
-`lodka` alone on a terminal opens a small UI for what one does in Docker Desktop's or OrbStack's window, with five tabs:
+`lodka` with no command opens your containers in the terminal you already work in: what the
+windows of Docker Desktop and OrbStack do, with no app to keep open.
 
-- **Containers**: a table, a container a row with its compose project in a column; state, CPU, memory, name, image, ports
-- **Images** and **Volumes**: age, size, the containers that use them, where a volume is mounted
-- **Cleanup**: what stopped containers, unused images, anonymous volumes and the build cache take, and what a clean frees
-- **VM**: what `lodka status` shows, with its folders and files a key away in Finder
+- **A compose project as one thing**: start, stop or delete it whole, in the order compose would
+- Deleting a project or a container can take its volumes too, and says how much that frees
+- **Logs you can work with**: follow them live, scroll back, select lines with the mouse, copy
+- **What fills the disk**: old containers, unused images, the build cache, and what a clean frees
+- Any container, image or volume found as you type, with the CPU and memory each one takes
+- A shell in a container or a volume, its port in the browser, its folder in Finder
+- **Left open, it doesn't keep the VM awake**: with nothing running, the VM still sleeps
 
-`Enter` opens a container's page, its parts numbered as the tabs are: `1` its logs at their end, following them (going up reads the older lines, `t` shows Docker's time of each line, `w` wraps the long lines the screen cuts, the mouse or the arrows select whole lines, Shift with the arrows several, and `c` copies them), `2` its environment (`c` copies a value, `n` a name), `3` its processes, `4` the rest of what Docker says of it, a label a row (`c` copies one). `Space` starts or stops a container, `r` restarts, `d` deletes, `Enter` on Cleanup cleans; what stops, deletes or cleans asks first. `x` opens a shell in a container or in a volume, `o` the published port in the browser, `e` the folder in Finder, `i` the details. `s` sorts a table by its next column, `S` turns the order. The bottom line shows the main keys of the selected row, `?` all of the screen's; `q` closes what is open and, on the tabs, quits.
-
-The UI doesn't keep the VM awake: with no container running it lets go of Docker a minute after the last key, so the VM sleeps as it would without it, and the next key wakes it.
+Press `?` on any screen to see its keys.
 
 ## 🔑 The SSH agent in containers
 

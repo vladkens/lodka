@@ -60,6 +60,7 @@ impl App {
       }
     }
 
+    out.retain(|x| self.finds(Tab::Images, &[&x.key, &x.id]));
     let name = |x: &Tag| (!x.tagged, x.key.to_lowercase());
     let (by, rev) = self.orders[Tab::Images as usize];
     match by {
@@ -176,7 +177,7 @@ mod tests {
     let mut a = app();
     let id = format!("sha256:{}", "0123456789abcdef".repeat(4));
     a.images.push(Image { id, created: a.at - 400 * 86_400, size: 50 << 20, ..Image::default() });
-    press(&mut a, &[KeyCode::Char('2')]);
+    press(&mut a, &[KeyCode::Char('3')]);
     a
   }
 
@@ -196,7 +197,7 @@ mod tests {
       "   7mo      3M  busybox:musl          –",
     ];
     for (i, x) in want.iter().enumerate() {
-      assert_eq!(rows[1 + i].trim_end(), *x);
+      assert_eq!(rows[2 + i].trim_end(), *x);
     }
 
     // an image no tag names is dim, as a dash for no container
@@ -220,7 +221,7 @@ mod tests {
       row(&screen(&mut a, 60), "alpine:latest").trim_end().ends_with("  made, frozen, loop +6")
     );
     let head =
-      |a: &mut App, w: u16| screen(a, w)[1].split_whitespace().collect::<Vec<_>>().join(" ");
+      |a: &mut App, w: u16| screen(a, w)[2].split_whitespace().collect::<Vec<_>>().join(" ");
     for (w, want) in [
       (48, "AGE SIZE ↓ NAME USED BY"),
       (47, "SIZE ↓ NAME USED BY"),
@@ -230,7 +231,7 @@ mod tests {
       assert_eq!(head(&mut a, w), want, "{w}");
     }
 
-    assert_eq!(screen(&mut a, 40)[2].trim_end(), "   173M  redis:alpine");
+    assert_eq!(screen(&mut a, 40)[3].trim_end(), "   173M  redis:alpine");
   }
 
   #[test]
@@ -251,7 +252,7 @@ mod tests {
       (a.orders[Tab::Images as usize].0, &names(&a)[..6], names(&a)[6].len()),
       (Sort::Name, &by_name.map(String::from)[..], 71)
     );
-    let head = |a: &mut App| screen(a, 100)[1].split_whitespace().collect::<Vec<_>>().join(" ");
+    let head = |a: &mut App| screen(a, 100)[2].split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(head(&mut a), "AGE SIZE NAME ↑ USED BY");
 
     // by who uses it: what a container uses first, by the container; past the last column the
@@ -276,7 +277,7 @@ mod tests {
 
     // a click on a header sorts by it
     let left = MouseEventKind::Down(MouseButton::Left);
-    let top = screen(&mut a, 100).remove(1);
+    let top = screen(&mut a, 100).remove(2);
     let x = |text: &str| top[..top.find(text).unwrap()].chars().count() as u16;
     for (x, want) in [
       (x("NAME"), (Sort::Name, false)),
@@ -288,7 +289,7 @@ mod tests {
       (x("NAME"), (Sort::Name, false)),
       (97, (Sort::Used, false)),
     ] {
-      click(&mut a, left, Position::new(x, 1));
+      click(&mut a, left, Position::new(x, 2));
       assert_eq!(a.orders[Tab::Images as usize], want, "{x}");
       screen(&mut a, 100);
     }
@@ -301,13 +302,11 @@ mod tests {
     assert_eq!(names(&a)[1..3], ["redis:alpine", "nginx:alpine"]);
     assert_eq!(head(&mut a), "AGE SIZE NAME ↓ USED BY");
 
-    // each tab has its own order; Cleanup and the VM none
-    press(&mut a, &[KeyCode::Char('3')]);
+    // each tab has its own order; the VM none
+    press(&mut a, &[KeyCode::Char('4')]);
     assert_eq!(head(&mut a), "AGE SIZE ↓ NAME USED BY MOUNTED AT");
-    let keys = [KeyCode::Char('4'), KeyCode::Char('s'), KeyCode::Char('5'), KeyCode::Char('S')];
-    press(&mut a, &keys);
+    press(&mut a, &[KeyCode::Char('5'), KeyCode::Char('s'), KeyCode::Char('S')]);
     assert_eq!(a.orders[Tab::Images as usize], (Sort::Name, true));
-    assert_eq!(a.orders[Tab::Cleanup as usize], (Sort::Size, false));
     assert_eq!(a.orders[Tab::Vm as usize], (Sort::Size, false));
   }
 

@@ -21,7 +21,7 @@ const API: &str = "/v1.44";
 /// Compose's labels on a project's containers and networks.
 pub const PROJECT: &str = "com.docker.compose.project";
 pub const WORKDIR: &str = "com.docker.compose.project.working_dir";
-const SERVICE: &str = "com.docker.compose.service";
+pub const SERVICE: &str = "com.docker.compose.service";
 const DEPENDS: &str = "com.docker.compose.depends_on";
 /// The label dockerd gives a volume made without a name.
 const ANONYMOUS: &str = "com.docker.volume.anonymous";
@@ -270,7 +270,12 @@ impl Docker {
   }
 
   pub fn remove_volume(&self, name: &str) -> io::Result<()> {
-    self.send("DELETE", &format!("/volumes/{name}")).map(drop)
+    // an anonymous volume of a container run with `--rm` goes with it: gone already
+    match self.call("DELETE", &format!("/volumes/{name}"))? {
+      (404, _) => Ok(()),
+      (status, body) if status >= 400 => Err(failed(status, &body)),
+      _ => Ok(()),
+    }
   }
 
   /// Removes the networks Compose made for `project`.

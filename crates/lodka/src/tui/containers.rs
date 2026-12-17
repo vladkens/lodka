@@ -43,15 +43,26 @@ impl Row<'_> {
   }
 }
 
-/// The rows: one a container, each with its project in a column, in the tab's order: by
-/// project, those of none last; by name; by CPU or memory, the most first, what stopped last.
-/// Ties go by name.
+/// The rows: one a container, each with its project in a column, those `/` finds by name,
+/// project or image, in the tab's order: by name; by CPU or memory, the most first, what stopped
+/// last; by project, those of none last. Ties go by name.
 pub fn rows<'a>(all: &'a [Container], app: &App) -> Vec<Row<'a>> {
+  // a project's page: its containers in the order they start, whatever `/` finds
+  if let Some((name, _)) = &app.project {
+    let theirs: Vec<&Container> =
+      all.iter().filter(|c| c.project() == Some(name.as_str())).collect();
+    let order = docker::ordered(&theirs);
+    let at = |id: &String| theirs.iter().find(|c| c.id == *id).map(|&c| Row(c, true));
+    return order.iter().filter_map(at).collect();
+  }
+
   let (by, rev) = app.orders[Tab::Containers as usize];
   let stat = |c: &Container| app.stats.get(&c.id).filter(|_| c.up());
   let load = |c: &Container| stat(c).and_then(|x| x.1).unwrap_or(-1.0);
   let mem = |c: &Container| stat(c).map_or(0, |x| x.0.mem);
-  let mut out: Vec<&Container> = all.iter().collect();
+  let found =
+    |c: &&Container| app.finds(Tab::Containers, &[c.name(), c.project().unwrap_or(""), image(c)]);
+  let mut out: Vec<&Container> = all.iter().filter(found).collect();
   out.sort_by(|a, b| {
     let first = match by {
       Sort::Cpu => load(b).total_cmp(&load(a)),
@@ -70,20 +81,28 @@ pub fn rows<'a>(all: &'a [Container], app: &App) -> Vec<Row<'a>> {
   out.into_iter().map(|c| Row(c, c.project().is_some())).collect()
 }
 
-/// A container's state as its row shows it: the mark alone in a color, green when it runs,
-/// yellow while it restarts, is paused or unhealthy, red after a failure, none when it stopped.
+/// A container's mark, its color and its state in a word: green when it runs, yellow while it
+/// restarts, is paused or unhealthy, red after a failure, none when it stopped.
+pub fn kind(c: &Container) -> (&'static str, Color, &str) {
+  match c.state.as_str() {
+    "running" if c.unhealthy() => ("●", Color::Yellow, "unhealthy"),
+    "running" => ("●", Color::Green, "up"),
+    "restarting" | "paused" => ("●", Color::Yellow, &c.state),
+    "exited" | "dead" if c.code != 0 => ("○", Color::Red, "exited"),
+    "exited" => ("○", DIM, "exited"),
+    x => ("○", DIM, x),
+  }
+}
+
+/// A container's state as its row shows it: the mark alone in a color, the word, how long.
 pub fn state(c: &Container, now: i64) -> Vec<Span<'static>> {
-  let age = c.since.map(|t| format!(" {}", fmt_age(t, now))).unwrap_or_default();
-  let (mark, color, said) = match c.state.as_str() {
-    "running" if c.unhealthy() => ("●", Color::Yellow, "unhealthy".to_string()),
-    "running" => ("●", Color::Green, format!("up{age}")),
-    "restarting" | "paused" => ("●", Color::Yellow, c.state.clone()),
-    "exited" | "dead" if c.code != 0 => ("○", Color::Red, format!("exited{age}")),
-    "exited" => ("○", DIM, format!("exited{age}")),
-    x => ("○", DIM, x.to_string()),
+  let (mark, color, word) = kind(c);
+  let age = match word {
+    "up" | "exited" => c.since.map(|t| format!(" {}", fmt_age(t, now))).unwrap_or_default(),
+    _ => String::new(),
   };
 
-  vec![Span::styled(mark, color), text(format!(" {said}"))]
+  vec![Span::styled(mark, color), text(format!(" {word}{age}"))]
 }
 
 /// A container's image as its row shows it: a name, or the start of an id.
@@ -99,8 +118,13 @@ impl App {
     rows(&self.containers, self)
   }
 
-  /// The selected row's name and its container.
+  /// The selected row's name and its container; on the Projects tab, the selected project's
+  /// and its containers.
   pub fn picked(&self) -> Option<(String, Vec<&Container>)> {
+    if self.tab == Tab::Projects {
+      return self.picked_project();
+    }
+
     let row = self.container_rows().into_iter().find(|x| x.key() == self.sel());
     row.map(|Row(c, _)| (c.name().to_string(), vec![c]))
   }
@@ -121,9 +145,10 @@ impl App {
     rows.push(self.sel().to_string());
     rows.dedup();
     let waves = docker::waves(&all).into_iter().rev().collect();
-    let job = What::Remove(waves, None);
+    let job = What::Remove(waves, None, vec![]);
     let job = Job { what: job, name: name.clone(), rows };
-    Some(Window::ask("Delete container?", text, size, "delete", job))
+    let x = Window::ask("Delete container?", text, size, "delete", job);
+    Some(self.with_volumes(x, &all, None))
   }
 
   /// The selected row's folder on the Mac: its project's, else the first folder mounted in the
@@ -144,49 +169,58 @@ impl App {
   pub fn draw_containers(&mut self, f: &mut Frame, inner: Rect) {
     let now = self.at;
     let rows = self.container_rows();
-    let all = &self.containers;
-    let widest = |of: &dyn Fn(&Container) -> usize| all.iter().map(of).max().unwrap_or(0) as u16;
+    // the columns fit all the containers, so they stay as `/` finds; a project's page, its own
+    let all: Vec<&Container> = match self.project {
+      Some(_) => rows.iter().map(|x| x.0).collect(),
+      None => self.containers.iter().collect(),
+    };
+
+    let widest =
+      |of: &dyn Fn(&Container) -> usize| all.iter().map(|&c| of(c)).max().unwrap_or(0) as u16;
 
     // a column is as wide as its widest value, up to a limit; the last one shown takes the rest
     let projects = widest(&|c| c.project().map_or(0, |x| x.chars().count()));
-    // a sorted header has its arrow: `PROJECT ↑`, `NAME ↑`
+    // a sorted header has its arrow: `NAME ↑`, `PROJECT ↑`
     let w_project = projects.clamp(9, PROJECT);
-    let w_name = widest(&|c| c.name().chars().count()).clamp(6, NAME);
+    // on a project's page, its containers are a part of it, under their own header
+    let page = self.project.is_some();
+    let w_name = widest(&|c| c.name().chars().count()).clamp(if page { 10 } else { 6 }, NAME);
     let w_image = widest(&|c| image(c).chars().count()).clamp(5, IMAGE);
     let w_ports = widest(&|c| c.published().join(" ").chars().count()).clamp(5, PORTS);
 
-    // narrow, the image gives way first, then the ports, memory and CPU, the project; the name
-    // always shows
-    let mut need = STATE + GAP + w_name;
+    // narrow, the project gives way first, then the image, the ports, memory and CPU; the name
+    // and the state always show
+    let mut need = w_name + GAP + STATE;
     let mut fits = |w: u16, there: bool| {
       let fits = there && need + w + GAP <= inner.width;
       need += if fits { w + GAP } else { 0 };
       fits
     };
 
-    let has_project = fits(w_project, projects > 0);
-    let has_load = fits(2 * LOAD + GAP, has_project || projects == 0);
+    let has_load = fits(2 * LOAD + GAP, true);
     let has_ports = fits(w_ports, has_load);
     let has_image = fits(w_image, has_ports);
-    let shown = [has_project, true, has_load, has_load, true, has_image, has_ports];
+    let has_project = fits(w_project, has_image && projects > 0 && !page);
+    let shown = [true, true, has_load, has_load, has_project, has_image, has_ports];
     let only = |cells: [Cell<'static>; 7]| -> Vec<Cell<'static>> {
       cells.into_iter().zip(shown).filter(|x| x.1).map(|x| x.0).collect()
     };
 
-    let widths = [w_project, STATE, LOAD, LOAD, w_name, w_image, w_ports];
+    let widths = [w_name, STATE, LOAD, LOAD, w_project, w_image, w_ports];
     let mut widths: Vec<u16> = widths.into_iter().zip(shown).filter(|x| x.1).map(|x| x.0).collect();
     widths.pop();
     // the cells of the ports, which are last when they show
     let room = usize::from(inner.width.saturating_sub(widths.iter().map(|w| w + GAP).sum()));
 
+    // the page's rows go in the order they start: no column is sorted
     let (sort, rev) = self.orders[Tab::Containers as usize];
-    let head = |of: Option<Sort>, name: &str| sort.head(rev, of, name);
+    let head = |of: Option<Sort>, name: &str| sort.head(rev, of.filter(|_| !page), name);
     let header = only([
-      Cell::from(head(Some(Sort::Project), "PROJECT")),
+      Cell::from(head(Some(Sort::Name), if page { "CONTAINERS" } else { "NAME" })),
       Cell::from(head(None, "STATE")),
       Cell::from(Line::from(head(Some(Sort::Cpu), "CPU%")).right_aligned()),
       Cell::from(Line::from(head(Some(Sort::Mem), "MEM")).right_aligned()),
-      Cell::from(head(Some(Sort::Name), "NAME")),
+      Cell::from(head(Some(Sort::Project), "PROJECT")),
       Cell::from(head(None, "IMAGE")),
       Cell::from(head(None, "PORTS")),
     ]);
@@ -213,11 +247,11 @@ impl App {
         };
 
         [
-          Cell::from(project),
+          Cell::from(text(shorten_end(c.name(), usize::from(w_name)))),
           Cell::from(Line::from(doing.unwrap_or_else(|| state(c, now)))),
           Cell::from(Line::from(cpu(stat.and_then(|x| x.1))).right_aligned()),
           Cell::from(Line::from(mem(stat.map(|x| x.0.mem))).right_aligned()),
-          Cell::from(text(shorten_end(c.name(), usize::from(w_name)))),
+          Cell::from(project),
           Cell::from(text(shorten_end(image(c), usize::from(w_image)))),
           Cell::from(port),
         ]
@@ -227,8 +261,8 @@ impl App {
     let cells: Vec<Cells> = cells.collect();
     let cols = self.draw_rows(f, inner, &widths, header, cells);
     let sorts =
-      [Some(Sort::Project), None, Some(Sort::Cpu), Some(Sort::Mem), Some(Sort::Name), None, None];
-    let sorts = sorts.into_iter().zip(shown).filter(|x| x.1).map(|x| x.0);
+      [Some(Sort::Name), None, Some(Sort::Cpu), Some(Sort::Mem), Some(Sort::Project), None, None];
+    let sorts = sorts.into_iter().zip(shown).filter(|x| x.1).map(|x| x.0.filter(|_| !page));
     self.hits.heads = sorts.zip(cols).filter_map(|(x, r)| Some((x?, r))).collect();
   }
 
@@ -357,7 +391,7 @@ mod tests {
 
   /// The header's names, one space apart.
   fn head(a: &mut App, w: u16) -> String {
-    screen(a, w)[1].split_whitespace().collect::<Vec<_>>().join(" ")
+    screen(a, w)[2].split_whitespace().collect::<Vec<_>>().join(" ")
   }
 
   #[test]
@@ -378,17 +412,20 @@ mod tests {
     ];
     assert_eq!(names(&a), want);
 
-    // a container a row, its project in a column, a dash for none
+    // a container a row, its project in a column, a dash for none; over them how many in
+    // each state
     let rows = screen(&mut a, 100);
+    assert!(rows[1].starts_with(" / search "));
+    assert!(rows[1].contains("   11 containers   ● 5 up   ● 1 unhealthy   ● 1 restarting"));
     let want = [
-      " PROJECT ↑  STATE            CPU%     MEM  NAME        IMAGE         PORTS",
-      " shop       ● up now            –       –  shop-api-1  alpine        –",
-      " shop       ● up now            –       –  shop-db-1   redis:alpine  –",
-      " shop       ● up now            –       –  shop-web-1  nginx:alpine  8080→80",
-      " –          ○ exited now        –       –  failed      alpine        –",
+      " NAME        STATE            CPU%     MEM  PROJECT ↑  IMAGE         PORTS",
+      " shop-api-1  ● up now            –       –  shop       alpine        –",
+      " shop-db-1   ● up now            –       –  shop       redis:alpine  –",
+      " shop-web-1  ● up now            –       –  shop       nginx:alpine  8080→80",
+      " failed      ○ exited now        –       –  –          alpine        –",
     ];
     for (i, x) in want.iter().enumerate() {
-      assert_eq!(rows[1 + i].trim_end(), *x);
+      assert_eq!(rows[2 + i].trim_end(), *x);
     }
 
     for x in ["● paused", "● restarting", "○ created", "● unhealthy"] {
@@ -401,7 +438,11 @@ mod tests {
     web.ports = (80..90).map(port).collect();
     assert!(row(&screen(&mut a, 100), "shop-web-1").trim_end().ends_with("8081→81 8082→82 +7"));
     assert!(row(&screen(&mut a, 120), "shop-web-1").trim_end().ends_with("8084→84 8085→85 +4"));
-    assert!(row(&screen(&mut a, 80), "shop-web-1").trim_end().ends_with("  8080→80 8081→81 +8"));
+    assert!(
+      row(&screen(&mut a, 80), "shop-web-1")
+        .trim_end()
+        .ends_with("  8080→80 8081→81 8082→82 8083→83 +6")
+    );
   }
 
   #[test]
@@ -421,17 +462,18 @@ mod tests {
       now,
     );
 
-    // `s` sorts by the next column to the right: CPU and memory, the most first and what shows
-    // none last, by name; the name; then the project again
-    press(&mut a, &[KeyCode::Char('s')]);
-    assert_eq!(names(&a)[..4], ["notes", "shop-web-1", "failed", "frozen"]);
-    assert_eq!(head(&mut a, 100), "PROJECT STATE CPU% ↓ MEM NAME IMAGE PORTS");
-    press(&mut a, &[KeyCode::Char('ы')]);
-    assert_eq!(names(&a)[..4], ["shop-db-1", "shop-web-1", "notes", "failed"]);
-    assert_eq!(head(&mut a, 100), "PROJECT STATE CPU% MEM ↓ NAME IMAGE PORTS");
+    // `s` sorts by the next column to the right, from the last to the first: the name, which
+    // the UI opens on; CPU and memory, the most first and what shows none last, by name; then
+    // the project again
     press(&mut a, &[KeyCode::Char('s')]);
     assert_eq!(names(&a)[..4], ["failed", "frozen", "healthy", "loop"]);
-    assert_eq!(head(&mut a, 100), "PROJECT STATE CPU% MEM NAME ↑ IMAGE PORTS");
+    assert_eq!(head(&mut a, 100), "NAME ↑ STATE CPU% MEM PROJECT IMAGE PORTS");
+    press(&mut a, &[KeyCode::Char('s')]);
+    assert_eq!(names(&a)[..4], ["notes", "shop-web-1", "failed", "frozen"]);
+    assert_eq!(head(&mut a, 100), "NAME STATE CPU% ↓ MEM PROJECT IMAGE PORTS");
+    press(&mut a, &[KeyCode::Char('ы')]);
+    assert_eq!(names(&a)[..4], ["shop-db-1", "shop-web-1", "notes", "failed"]);
+    assert_eq!(head(&mut a, 100), "NAME STATE CPU% MEM ↓ PROJECT IMAGE PORTS");
     press(&mut a, &[KeyCode::Char('s')]);
     assert_eq!(names(&a)[..3], ["shop-api-1", "shop-db-1", "shop-web-1"]);
 
@@ -439,13 +481,13 @@ mod tests {
     press(&mut a, &[KeyCode::Char('S')]);
     assert_eq!(names(&a)[..2], ["sick", "old"]);
     assert_eq!(names(&a)[8..], ["shop-web-1", "shop-db-1", "shop-api-1"]);
-    assert_eq!(head(&mut a, 100), "PROJECT ↓ STATE CPU% MEM NAME IMAGE PORTS");
+    assert_eq!(head(&mut a, 100), "NAME STATE CPU% MEM PROJECT ↓ IMAGE PORTS");
     press(&mut a, &[KeyCode::Char('s')]);
-    assert_eq!(names(&a)[0], "notes");
+    assert_eq!(names(&a)[0], "failed");
 
     // a click on a header sorts by it, on the sorted one again turns the order; STATE, IMAGE
     // and PORTS have none
-    let top = screen(&mut a, 100).remove(1);
+    let top = screen(&mut a, 100).remove(2);
     let x = |text: &str| top[..top.find(text).unwrap()].chars().count() as u16;
     for (x, want) in [
       (x("MEM"), (Sort::Mem, false)),
@@ -457,7 +499,7 @@ mod tests {
       (x("IMAGE"), (Sort::Project, false)),
       (x("PORTS"), (Sort::Project, false)),
     ] {
-      click(&mut a, LEFT, Position::new(x, 1));
+      click(&mut a, LEFT, Position::new(x, 2));
       assert_eq!(a.orders[Tab::Containers as usize], want, "{x}");
       screen(&mut a, 100);
     }
@@ -468,32 +510,32 @@ mod tests {
   }
 
   #[test]
-  fn narrow_the_image_goes_first() {
+  fn narrow_the_project_goes_first() {
     let mut a = app();
     for (w, want) in [
-      (77, "PROJECT ↑ STATE CPU% MEM NAME IMAGE PORTS"),
-      (76, "PROJECT ↑ STATE CPU% MEM NAME PORTS"),
-      (63, "PROJECT ↑ STATE CPU% MEM NAME PORTS"),
-      (62, "PROJECT ↑ STATE CPU% MEM NAME"),
-      (54, "PROJECT ↑ STATE CPU% MEM NAME"),
-      (53, "PROJECT ↑ STATE NAME"),
-      (38, "PROJECT ↑ STATE NAME"),
-      (37, "STATE NAME"),
-      (27, "STATE NAME"),
+      (77, "NAME STATE CPU% MEM PROJECT ↑ IMAGE PORTS"),
+      (76, "NAME STATE CPU% MEM IMAGE PORTS"),
+      (66, "NAME STATE CPU% MEM IMAGE PORTS"),
+      (65, "NAME STATE CPU% MEM PORTS"),
+      (52, "NAME STATE CPU% MEM PORTS"),
+      (51, "NAME STATE CPU% MEM"),
+      (43, "NAME STATE CPU% MEM"),
+      (42, "NAME STATE"),
+      (27, "NAME STATE"),
     ] {
       assert_eq!(head(&mut a, w), want, "{w}");
     }
 
     // the name always shows
-    assert_eq!(screen(&mut a, 38)[4].trim_end(), " shop       ● up now       shop-web-1");
-    assert_eq!(screen(&mut a, 24)[4].trim_end(), " ● up now       shop-we");
+    assert_eq!(screen(&mut a, 38)[5].trim_end(), " shop-web-1  ● up now");
+    assert_eq!(screen(&mut a, 16)[5].trim_end(), " shop-web-1  ●");
 
     // with no project there is no column for one
     a.containers.retain(|x| x.project().is_none());
-    assert_eq!(head(&mut a, 100), "STATE CPU% MEM NAME IMAGE PORTS");
+    assert_eq!(head(&mut a, 100), "NAME STATE CPU% MEM IMAGE PORTS");
     assert_eq!(
-      screen(&mut a, 100)[2].trim_end(),
-      " ○ exited now        –       –  failed   alpine  –"
+      screen(&mut a, 100)[3].trim_end(),
+      " failed   ○ exited now        –       –  alpine  –"
     );
   }
 
@@ -502,24 +544,25 @@ mod tests {
     let mut a = app();
     press(&mut a, &[KeyCode::Char('G')]);
 
-    // only the mark has a color, and a dash for no value is dim
+    // only the mark has a color, and a dash for no value is dim; a row is found past the sums
+    // over the list, which say `failed` and `unhealthy` too
     for (mark, text, want) in [
       ("shop-web-1", "●", Color::Green),
       ("shop-web-1", "up now", TEXT),
-      ("failed", "○", Color::Red),
-      ("failed", "exited now", TEXT),
+      ("failed    ", "○", Color::Red),
+      ("failed    ", "exited now", TEXT),
       ("old", "○", DIM),
       ("old", "exited now", TEXT),
       ("made", "○", DIM),
       ("frozen", "●", Color::Yellow),
       ("frozen", "paused", TEXT),
       ("● restarting", "●", Color::Yellow),
-      ("healthy", "●", Color::Green),
+      (" healthy", "●", Color::Green),
       ("shop-web-1", "shop", TEXT),
       ("shop-web-1", "nginx:alpine", TEXT),
       ("shop-web-1", "8080→80", TEXT),
       ("shop-web-1", "–", DIM),
-      ("failed", "–", DIM),
+      ("failed    ", "–", DIM),
       ("STATE", "STATE", DIM),
       ("STATE", "NAME", DIM),
       ("STATE", "PROJECT ↑", TEXT),
@@ -553,24 +596,24 @@ mod tests {
     );
     assert_eq!(
       row(&screen(&mut a, 100), "shop-web-1").trim_end(),
-      " shop       ● up now            –     11M  shop-web-1  nginx:alpine  8080→80"
+      " shop-web-1  ● up now            –     11M  shop       nginx:alpine  8080→80"
     );
     a.take(Msg::Stats(vec![(web.clone(), then(2_000, 8_000)), (db.clone(), at(1, 3 << 30))]), now);
     let rows = screen(&mut a, 100);
     assert_eq!(
       row(&rows, "shop-web-1").trim_end(),
-      " shop       ● up now           50     12M  shop-web-1  nginx:alpine  8080→80"
+      " shop-web-1  ● up now           50     12M  shop       nginx:alpine  8080→80"
     );
     assert_eq!(
       row(&rows, "shop-db-1").trim_end(),
-      " shop       ● up now            –    3.0G  shop-db-1   redis:alpine  –"
+      " shop-db-1   ● up now            –    3.0G  shop       redis:alpine  –"
     );
     assert!(!row(&rows, " old ").contains('5'));
 
     // colored as a load of the VM's 2 cores; a sample without a change keeps the last load
     assert_eq!(color_of(&mut a, "shop-web-1", "50"), Color::Green);
     a.take(Msg::Stats(vec![(web.clone(), then(2_000, 8_000))]), now);
-    row(&screen(&mut a, 100), "50     12M  shop-web-1");
+    row(&screen(&mut a, 100), "shop-web-1  ● up now           50     12M");
     for (cpu, system, shown, color) in [
       (2_150, 12_000, "7.5", Color::Green),
       (5_010, 16_000, "143", Color::Red),
@@ -585,7 +628,7 @@ mod tests {
     let (containers, images, volumes) = (a.containers.clone(), a.images.clone(), a.volumes.clone());
     a.take(Msg::Lists(Ok((containers, images, volumes))), now);
     assert!(!a.stats.contains_key(&web) && a.stats.contains_key(&db));
-    row(&screen(&mut a, 100), "–       –  shop-web-1");
+    assert!(row(&screen(&mut a, 100), "shop-web-1").contains("–       –  shop"));
   }
 
   #[test]
@@ -650,12 +693,17 @@ mod tests {
     press(&mut a, &[KeyCode::Char('G'), KeyCode::Up]);
     press(&mut a, &[KeyCode::Char('d')]);
     assert!(a.sized());
-    assert_eq!(said(&a), "Delete container? old will be deleted with the 8K it wrote.");
+    assert_eq!(
+      said(&a),
+      "Delete container? old will be deleted with the 8K it wrote. With volumes, fbffef0b363d \
+       goes too, freeing 0B."
+    );
     let rows = screen(&mut a, 100);
     for x in [
       "╭─ Delete container? ─",
-      "│  old will be deleted with the 8K it wrote. ",
-      "│                   [ Delete ]   [ No ]                    │",
+      "│  old will be deleted with the 8K it wrote. With ",
+      "│  volumes, fbffef0b363d goes too, freeing 0B. ",
+      "│          [ Delete ]   [ With volumes ]   [ No ]          │",
     ] {
       row(&rows, x);
     }
@@ -679,21 +727,36 @@ mod tests {
     assert_eq!(press(&mut a, &[KeyCode::Down, KeyCode::Up, KeyCode::Tab]), Action::None);
     assert!(a.window.is_some() && !a.help && a.picked().unwrap().0 == "old");
 
-    // yes: Enter on the first button
+    // yes: Enter on the first button; its volume stays
     let old = a.picked().unwrap().1[0].id.clone();
     let (what, name, rows) = job(&mut a, &[KeyCode::Enter]);
     assert_eq!(
       (what, name.as_str(), rows),
-      (What::Remove(vec![vec![old]], None), "old", vec!["old".to_string()])
+      (What::Remove(vec![vec![old.clone()]], None, vec![]), "old", vec!["old".to_string()])
     );
     assert!(a.window.is_none());
 
-    // one that runs is stopped first, which the window says
+    // the second deletes the volume too, the third nothing
+    let volume = a.volumes.iter().find(|x| x.name.starts_with("fbffef")).unwrap().name.clone();
+    press(&mut a, &[KeyCode::Char('d'), KeyCode::Right]);
+    let (what, _, rows) = job(&mut a, &[KeyCode::Enter]);
+    let with = What::Remove(vec![vec![old]], None, vec![volume.clone()]);
+    assert_eq!((&what, rows), (&with, vec!["old".to_string(), volume]));
+    press(&mut a, &[KeyCode::Char('d')]);
+    screen(&mut a, 100);
+    let at = a.hits.answers[1].as_position();
+    assert!(matches!(click(&mut a, LEFT, at), Action::Job(x) if x.what == with));
+    press(&mut a, &[KeyCode::Char('d'), KeyCode::Right, KeyCode::Right, KeyCode::Right]);
+    assert_eq!(press(&mut a, &[KeyCode::Enter]), Action::None);
+    assert!(a.window.is_none());
+
+    // one that runs is stopped first, which the window says; with no volume, two buttons
     press(&mut a, &[KeyCode::Down, KeyCode::Char('d')]);
     assert_eq!(
       said(&a),
       "Delete container? sick will be stopped and deleted with the 4K it wrote."
     );
+    row(&screen(&mut a, 100), "[ Delete ]   [ No ]");
   }
 
   #[test]
@@ -701,7 +764,7 @@ mod tests {
     let mut a = app();
     press(&mut a, &[KeyCode::Char('G'), KeyCode::Char('d')]);
     let rows = screen(&mut a, 100);
-    let [yes, no] = a.hits.answers.map(|x| x.as_position());
+    let [yes, no] = [0, 1].map(|i| a.hits.answers[i].as_position());
     let at = |x: Position, n: usize| -> String {
       rows[usize::from(x.y)].chars().skip(usize::from(x.x)).take(n).collect()
     };
@@ -759,7 +822,7 @@ mod tests {
     assert!(cell_of(&mut a, "Command", "Command").modifier.contains(Modifier::DIM));
 
     // the list keeps the rows above it, the selection in them
-    assert!(rows[16].trim().is_empty() && rows[4].contains("shop-web-1"));
+    assert!(rows[16].trim().is_empty() && rows[5].contains("shop-web-1"));
     press(&mut a, &[KeyCode::Char('G')]);
     let rows = screen_of(&mut a, 100, 16);
     assert!(rows[8].contains("sick") && rows[9].starts_with("── sick ──"), "{rows:#?}");
@@ -777,8 +840,8 @@ mod tests {
       rows[14].starts_with("── failed ──") && rows[17].trim_end() == " Image     alpine",
       "{rows:#?}"
     );
-    assert!(!screen_of(&mut a, 100, 13).concat().contains("Command"));
-    assert!(screen_of(&mut a, 100, 14).concat().contains("Command"));
+    assert!(!screen_of(&mut a, 100, 14).concat().contains("Command"));
+    assert!(screen_of(&mut a, 100, 15).concat().contains("Command"));
 
     // Esc closes it, `i` too; other tabs have none
     press(&mut a, &[KeyCode::Esc]);
