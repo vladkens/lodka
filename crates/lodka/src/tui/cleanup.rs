@@ -11,8 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Row};
 
 use super::docker::{Container, Prune};
-use super::theme::{DASH, DIM, dim, faint, text};
-use super::widgets::{fmt_size, plural};
+use super::widgets::{DASH, DIM, dim, faint, fmt_size, plural, text};
 use super::{App, Job, What, Window};
 
 /// Cells of SIZE, FREES and WHAT; CAN GO takes the rest.
@@ -248,7 +247,7 @@ mod tests {
 
   use super::super::Action;
   use super::super::tests::{app, color_of, press, row, said, screen};
-  use super::super::theme::TEXT;
+  use super::super::widgets::TEXT;
   use super::*;
 
   #[test]

@@ -1,18 +1,70 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
-//! What the UI's screens are made of: the line above and below with titles on them, the box of
-//! a window, key hints, text cut to fit, sizes and ages. From vladkens/dudl (MIT License),
-//! https://github.com/vladkens/dudl/blob/main/src/tui.rs.
+//! What a terminal UI needs that ratatui lacks, kept free of the app so it is copied between
+//! vladkens' terminal UIs as it is: the colors of the terminal's own palette, the line above
+//! and below with titles on them, the box of a window, key hints, a scrollbar, text cut to fit,
+//! sizes, ages and times, keys in a Cyrillic layout. From vladkens/dudl (MIT License),
+//! https://github.com/vladkens/dudl/blob/main/src/tui.rs, whose colors follow vladkens/macmon's
+//! https://github.com/vladkens/macmon/blob/main/src/app/tui/theme.rs.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Scrollbar, ScrollbarOrientation, ScrollbarState};
 
-use super::theme::{BORDER, TEXT, dim, faint, key};
+pub const BORDER: Color = Color::DarkGray;
+/// Secondary text: totals, separators, what is stopped.
+pub const DIM: Color = Color::DarkGray;
+pub const TEXT: Color = Color::Reset;
+/// The key in a hint or a button; no value uses cyan.
+pub const KEY: Color = Color::Cyan;
+/// The selected row or button: one gray bar in the text color, faint and colored text included.
+pub const SELECTED: Style =
+  Style::new().fg(TEXT).bg(Color::DarkGray).remove_modifier(Modifier::DIM);
+/// A size in a window's words, lit so it reads at once.
+pub const SIZE: Style = Style::new().fg(Color::Green).add_modifier(Modifier::BOLD);
+/// A folder or a file.
+pub const FOLDER: Color = Color::Blue;
+/// A value a row has none of, or doesn't have yet.
+pub const DASH: &str = "–";
+
+pub fn text(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, TEXT)
+}
+
+pub fn dim(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, DIM)
+}
+
+/// The text color made faint, which reads the same in light and dark themes: labels, status.
+pub fn faint(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, Style::new().fg(TEXT).add_modifier(Modifier::DIM))
+}
+
+pub fn heading(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, Style::new().fg(TEXT).add_modifier(Modifier::BOLD))
+}
+
+pub fn key(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, KEY)
+}
+
+pub fn warn(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, Color::Red)
+}
+
+/// Green up to a third of the whole, yellow up to two thirds, red above: macmon's load colors.
+pub fn gradient(share: f64) -> Color {
+  match share {
+    x if x <= 1.0 / 3.0 => Color::Green,
+    x if x <= 2.0 / 3.0 => Color::Yellow,
+    _ => Color::Red,
+  }
+}
 
 pub const HOUR: i64 = 3600;
 pub const DAY: i64 = 24 * HOUR;
@@ -253,7 +305,6 @@ pub fn fmt_time(t: i64, seconds: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-  use super::super::theme::{KEY, text};
   use super::*;
 
   #[test]
@@ -312,6 +363,21 @@ mod tests {
     for (native, want) in [('ы', 's'), ('і', 's'), ('к', 'r'), ('в', 'd'), ('П', 'G'), ('x', 'x')]
     {
       assert_eq!(latin(native), want);
+    }
+  }
+
+  #[test]
+  fn load_colors_in_thirds() {
+    let steps = [
+      (0.0, Color::Green),
+      (1.0 / 3.0, Color::Green),
+      (0.34, Color::Yellow),
+      (2.0 / 3.0, Color::Yellow),
+      (0.67, Color::Red),
+      (2.0, Color::Red),
+    ];
+    for (share, color) in steps {
+      assert_eq!(gradient(share), color, "{share}");
     }
   }
 }

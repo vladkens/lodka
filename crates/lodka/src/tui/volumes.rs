@@ -9,8 +9,7 @@ use ratatui::widgets::{Cell, Row};
 
 use super::docker::{Container, Volume};
 use super::images::{AGE, LONG, SIZE, USED, in_use};
-use super::theme::{DASH, dim, faint, text};
-use super::widgets::{fmt_age, fmt_size, several, shorten, shorten_end};
+use super::widgets::{DASH, dim, faint, fmt_age, fmt_size, several, shorten, shorten_end, text};
 use super::{App, GAP, Job, Sort, Tab, What, Window};
 
 /// The cells MOUNTED AT needs to show; last, it takes what is left.
@@ -179,7 +178,7 @@ mod tests {
   use ratatui::crossterm::event::KeyCode;
 
   use super::super::tests::{app, color_of, press, row, said, screen};
-  use super::super::theme::{DIM, TEXT};
+  use super::super::widgets::{DIM, TEXT};
   use super::super::{Action, Msg};
   use super::*;
 

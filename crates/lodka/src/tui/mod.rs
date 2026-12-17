@@ -10,7 +10,6 @@ mod containers;
 mod docker;
 mod images;
 mod logs;
-mod theme;
 mod vm;
 mod volumes;
 mod widgets;
@@ -43,9 +42,11 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Clear, Padding, Paragraph, Row, Table};
 use ratatui::{DefaultTerminal, Frame};
-use theme::{DIM, SELECTED, SIZE, TEXT, dim, faint, heading, key, text, warn};
 use vm::Vm;
-use widgets::{centered, fit, fmt_size, frame, hints, latin, left, right, rule, wrapped};
+use widgets::{
+  DIM, SELECTED, SIZE, TEXT, centered, dim, faint, fit, fmt_size, frame, heading, hints, key,
+  latin, left, right, rule, text, warn, wrapped,
+};
 
 use crate::dirs;
 
@@ -1708,7 +1709,7 @@ fn fmt_load(x: f64) -> String {
 
 /// The color of a load in percent of one core on a VM of `cpus` cores.
 fn load_color(x: f64, cpus: u32) -> Color {
-  theme::gradient(x / 100.0 / f64::from(cpus.max(1)))
+  widgets::gradient(x / 100.0 / f64::from(cpus.max(1)))
 }
 
 #[cfg(test)]
@@ -1984,17 +1985,17 @@ pub mod tests {
   fn colors_of_the_frame() {
     let mut a = app();
     let bold = |x: Shown| x.modifier.contains(Modifier::BOLD);
-    assert_eq!(color_of(&mut a, "1 Containers", "1 Containers"), theme::KEY);
+    assert_eq!(color_of(&mut a, "1 Containers", "1 Containers"), widgets::KEY);
     assert!(bold(cell_of(&mut a, "1 Containers", "Containers")));
     let other = cell_of(&mut a, "1 Containers", "Images");
     assert!(!bold(other.clone()) && other.modifier.contains(Modifier::DIM));
-    assert_eq!(color_of(&mut a, "1 Containers", "──"), theme::BORDER);
+    assert_eq!(color_of(&mut a, "1 Containers", "──"), widgets::BORDER);
 
     // a hint's key is lit, alone or inside its word
-    assert_eq!(color_of(&mut a, "| x shell", "?"), theme::KEY);
-    assert_eq!(color_of(&mut a, "| x shell", "delete"), theme::KEY);
+    assert_eq!(color_of(&mut a, "| x shell", "?"), widgets::KEY);
+    assert_eq!(color_of(&mut a, "| x shell", "delete"), widgets::KEY);
     assert_eq!(color_of(&mut a, "| x shell", "elete"), TEXT);
-    assert_eq!(color_of(&mut a, "| x shell", "space"), theme::KEY);
+    assert_eq!(color_of(&mut a, "| x shell", "space"), widgets::KEY);
     assert_eq!(color_of(&mut a, "| x shell", "stop"), TEXT);
     assert_eq!(color_of(&mut a, "| x shell", "● running"), Color::Green);
     assert_eq!(color_of(&mut a, "| x shell", "running"), TEXT);
@@ -2030,7 +2031,7 @@ pub mod tests {
       y("c       copy the name") < y("1-5     tabs") && y("1-5     tabs") < y("q       quit")
     );
     assert!(!["wheel", "click"].iter().any(|x| rows.concat().contains(x)));
-    assert_eq!(color_of(&mut a, "start or stop", "space"), theme::KEY);
+    assert_eq!(color_of(&mut a, "start or stop", "space"), widgets::KEY);
 
     // a key it lists goes through: the help closes, the key does what it says
     press(&mut a, &[KeyCode::Down]);

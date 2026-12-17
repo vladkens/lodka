@@ -13,8 +13,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Row};
 
 use super::App;
-use super::theme::{FOLDER, dim, faint, text, warn};
-use super::widgets::tilde;
+use super::widgets::{FOLDER, dim, faint, text, tilde, warn};
 use crate::dirs::{self, GIB, NO_ROSETTA, Settings};
 use crate::{dockerd, proxy, share, ui};
 
@@ -241,7 +240,7 @@ mod tests {
 
   use super::super::Action;
   use super::super::tests::{app, cell_of, color_of, press, row, said, screen};
-  use super::super::theme::{DIM, TEXT};
+  use super::super::widgets::{DIM, TEXT};
   use super::*;
 
   #[test]

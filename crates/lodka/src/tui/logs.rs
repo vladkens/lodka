@@ -22,8 +22,9 @@ use ratatui::text::{Line, Span, StyledGrapheme};
 use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 
 use super::docker::{self, Docker, Entries, Entry, Stamp};
-use super::theme::{BORDER, TEXT, dim, faint, text, warn};
-use super::widgets::{fit, fmt_time, hints, left, right, rule, shorten_end};
+use super::widgets::{
+  BORDER, TEXT, dim, faint, fit, fmt_time, hints, left, right, rule, shorten_end, text, warn,
+};
 
 /// Lines asked of Docker when the logs open.
 const TAIL: usize = 1000;
@@ -836,7 +837,7 @@ mod tests {
 
   use super::super::docker::tests::{Fake, fake, json, logged, recorded};
   use super::super::tests::{click, color_of, linked, press, screen, settle};
-  use super::super::theme::DIM;
+  use super::super::widgets::DIM;
   use super::super::{Action, App, Msg, Tab};
   use super::*;
 
