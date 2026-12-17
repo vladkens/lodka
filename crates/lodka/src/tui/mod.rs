@@ -97,7 +97,7 @@ fn tab_keys(tab: Tab) -> &'static [(&'static str, &'static str)] {
       ("r", "restart them"),
       ("d", "delete them and its network"),
       ("e", "its folder in Finder"),
-      ("/", "find by name or folder"),
+      ("/", "find by name"),
       ("c", "copy the name"),
     ],
     Tab::Images => &[("d", "delete"), ("c", "copy the name"), ("/", "find by name")],
@@ -391,6 +391,9 @@ pub struct App {
   lists: [List; 5],
   /// Rows of a page, in the last frame.
   page: usize,
+  /// Lines of a project's page under the top line, in the last frame: its volumes and networks
+  /// are rows when they fit.
+  room: u16,
   /// Each tab's sorted column, and whether its order is turned from the column's own.
   orders: [(Sort, bool); 5],
   /// The rows a job works on, with what they say meanwhile.
@@ -461,6 +464,7 @@ impl App {
       stats: HashMap::new(),
       lists: Default::default(),
       page: 10,
+      room: u16::MAX,
       orders: [
         (Sort::Name, false),
         (Sort::Name, false),
@@ -847,6 +851,7 @@ impl App {
   /// The keys of the current tab's rows, in their order.
   fn keys(&self) -> Vec<String> {
     match self.tab {
+      Tab::Containers if self.project.is_some() => self.project_keys(),
       Tab::Containers => self.container_rows().iter().map(|x| x.key()).collect(),
       Tab::Projects => self.projects().iter().map(|x| x.name.to_string()).collect(),
       Tab::Images => self.image_rows().into_iter().map(|x| x.key).collect(),
@@ -1178,7 +1183,7 @@ impl App {
   /// `d`: asks before a delete or a clean, or says why there is nothing to ask.
   fn ask(&mut self) {
     let asked = match self.tab {
-      Tab::Containers => self.ask_container(),
+      Tab::Containers => self.ask_container().or_else(|| self.ask_volume()),
       Tab::Projects => self.ask_project(),
       Tab::Images => self.ask_image(),
       Tab::Volumes => self.ask_volume(),
@@ -1255,7 +1260,7 @@ impl App {
 
   fn copy(&mut self) -> Action {
     let name = match self.tab {
-      Tab::Containers | Tab::Projects => self.picked().map(|x| x.0),
+      Tab::Containers | Tab::Projects => self.picked().map(|x| x.0).or(self.item().map(|x| x.1)),
       Tab::Images => self.image_rows().into_iter().find(|x| x.key == self.sel()).map(|x| x.target),
       Tab::Volumes => Some(self.sel().to_string()).filter(|x| !x.is_empty()),
       _ => None,
@@ -1269,11 +1274,8 @@ impl App {
   /// `x`: a shell in the selected container, or in a volume's folder in a container that runs
   /// with it.
   fn shell(&mut self) -> Action {
-    if self.tab == Tab::Volumes {
-      let Some(x) = self.volume_rows().into_iter().find(|x| x.name == self.sel()) else {
-        return Action::None;
-      };
-
+    if self.tab == Tab::Volumes || self.item().is_some() {
+      let Some(x) = self.sel_volume() else { return Action::None };
       let name = x.label().to_string();
       return match x.open {
         Some((id, dir)) => Action::Shell(id, Some(dir), name),
@@ -1348,7 +1350,7 @@ impl App {
 
   /// The keys used most on the selected container; the rest are in the help.
   fn container_hints(&self) -> Vec<(&'static str, &'static str)> {
-    let Some((_, all)) = self.picked() else { return vec![] };
+    let Some((_, all)) = self.picked() else { return self.item_hints() };
     let up = all.iter().any(|c| c.up());
     let runs = all.iter().any(|c| c.state == "running");
 
@@ -1442,19 +1444,9 @@ impl App {
       }
     };
 
-    // a project's page: its name and state for the tabs, its folder for the version
+    // a project's page: its name and state for the tabs
     let (tabs, version) = match self.project.is_some() {
-      true => {
-        // the folder's end matters more than its start, and gives way to the name
-        let (name, folder) = self.project_title();
-        let room = width.saturating_sub(10 + line::width(&name));
-        let folder = match room >= 8 && !folder.is_empty() {
-          true => vec![faint(widgets::shorten(&folder, room))],
-          false => vec![],
-        };
-
-        (fit(name, width.saturating_sub(6)), folder)
-      }
+      true => (fit(self.project_title(), width.saturating_sub(6)), vec![]),
       false => (tabs, if version.is_empty() { vec![] } else { vec![text(version)] }),
     };
 

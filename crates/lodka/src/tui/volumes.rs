@@ -9,6 +9,7 @@ use ratatui::widgets::{Cell, Row};
 
 use super::docker::{Container, PROJECT, Volume};
 use super::images::{AGE, LONG, SIZE, USED, in_use};
+use super::projects::VOLUME;
 use super::widgets::{
   DASH, GAP, dim, faint, fmt_age, fmt_size, several, shorten, shorten_end, text,
 };
@@ -134,10 +135,18 @@ impl App {
     Window { text, data, ..x }.or("with volumes", job)
   }
 
+  /// The selected volume: a row of the tab, or of a project's page.
+  pub fn sel_volume(&self) -> Option<VolumeRow> {
+    match (self.tab, self.item()) {
+      (Tab::Volumes, _) => self.volume_rows().into_iter().find(|x| x.name == self.sel()),
+      (_, Some((VOLUME, name))) => self.all_volume_rows().into_iter().find(|x| x.name == name),
+      _ => None,
+    }
+  }
+
   /// The window before a volume goes with its data; one a container uses says which instead.
   pub fn ask_volume(&self) -> Option<Window> {
-    let all = self.volume_rows();
-    let x = all.iter().find(|x| x.name == self.sel())?;
+    let x = self.sel_volume()?;
     let name = x.label().to_string();
     if !x.used.is_empty() {
       return Some(Window::notice("Cannot delete", in_use(&name, &x.used)));

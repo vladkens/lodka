@@ -1,10 +1,8 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! The Projects tab: a Compose project a row, put together from its containers' labels, with
-//! how many of them run, what they take, its volumes' size and its folder; what a key does to a
+//! how many of them run, what they take, its volumes' size; what a key does to a
 //! project it does to all its containers, in the order Compose would. Enter opens its page: its
 //! containers as the Containers tab shows them, then its volumes and its networks.
-
-use std::path::Path;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -12,12 +10,16 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row};
 
-use super::docker::{self, Container, PROJECT, WORKDIR};
+use super::docker::{self, Container, PROJECT};
 use super::volumes::VolumeRow;
 use super::widgets::{
-  DASH, DIM, GAP, dim, faint, fmt_size, heading, plural, shorten, shorten_end, text, tilde,
+  DASH, DIM, GAP, SELECTED, dim, faint, fmt_size, heading, plural, shorten_end, text,
 };
 use super::{App, Sort, Tab, What, Window, containers, fmt_load, load_color};
+
+/// The keys of a project page's volumes and networks, after those of its containers.
+pub const VOLUME: &str = "volume:";
+pub const NETWORK: &str = "network:";
 
 /// Cells of STATE (`● 10 of 12 up`), of CPU% and MEM each, and of VOLUMES.
 const STATE: u16 = 13;
@@ -25,8 +27,6 @@ const LOAD: u16 = 6;
 const SIZE: u16 = 7;
 /// The most cells NAME takes: a longer one ends in `…`.
 const NAME: u16 = 24;
-/// The cells FOLDER needs to show; last, it takes what is left.
-const FOLDER: u16 = 12;
 
 /// A project, by its name, and its containers.
 pub struct Project<'a> {
@@ -37,11 +37,6 @@ pub struct Project<'a> {
 impl Project<'_> {
   fn up(&self) -> usize {
     self.all.iter().filter(|x| x.up()).count()
-  }
-
-  /// The folder Compose ran in, as the first of its containers says.
-  fn folder(&self) -> Option<&str> {
-    self.all.iter().find_map(|x| x.labels.get(WORKDIR).map(String::as_str))
   }
 }
 
@@ -80,7 +75,7 @@ fn head(x: &str) -> Span<'static> {
 }
 
 impl App {
-  /// The projects `/` finds by name or folder, in the tab's order: by name; by CPU or memory,
+  /// The projects `/` finds by name, in the tab's order: by name; by CPU or memory,
   /// the most first. Ties go by name.
   pub fn projects(&self) -> Vec<Project<'_>> {
     let mut out: Vec<Project> = vec![];
@@ -92,7 +87,7 @@ impl App {
       }
     }
 
-    out.retain(|p| self.finds(Tab::Projects, &[p.name, p.folder().unwrap_or("")]));
+    out.retain(|p| self.finds(Tab::Projects, &[p.name]));
     let (by, rev) = self.orders[Tab::Projects as usize];
     let cpu = |p: &Project| self.project_load(p).1.unwrap_or(-1.0);
     let mem = |p: &Project| self.project_load(p).0;
@@ -192,13 +187,13 @@ impl App {
     self.containers.iter().filter(|c| c.project().is_some() && c.project() == name).collect()
   }
 
-  /// The top line of a project's page: its name and state left, its folder right.
-  pub fn project_title(&self) -> (Vec<Span<'static>>, String) {
-    let Some((name, _)) = &self.project else { return (vec![], String::new()) };
+  /// The top line of a project's page: its name and state.
+  pub fn project_title(&self) -> Vec<Span<'static>> {
+    let Some((name, _)) = &self.project else { return vec![] };
     let p = Project { name, all: self.on_page() };
-    let mut l = vec![heading(name.clone()), dim(" · ")];
-    l.extend(state(&p));
-    (l, p.folder().map(|x| tilde(Path::new(x))).unwrap_or_default())
+    let mut out = vec![heading(name.clone()), dim(" · ")];
+    out.extend(state(&p));
+    out
   }
 
   /// The keys used most on the selected project; the rest are in the help.
@@ -240,8 +235,8 @@ impl App {
     let widest = |of: &dyn Fn(&Project) -> usize| all.iter().map(of).max().unwrap_or(0) as u16;
     let w_name = widest(&|x| x.name.chars().count()).clamp(6, NAME);
 
-    // narrow, the folder gives way first, then the volumes, memory and CPU; the name and the
-    // state always show
+    // narrow, the volumes give way first, then memory and CPU; the name and the state always
+    // show
     let mut need = w_name + GAP + STATE;
     let mut fits = |w: u16, there: bool| {
       let fits = there && need + w + GAP <= inner.width;
@@ -251,17 +246,13 @@ impl App {
 
     let has_load = fits(2 * LOAD + GAP, true);
     let has_size = fits(SIZE, has_load);
-    let has_folder = fits(FOLDER, has_size);
-    let shown = [true, true, has_load, has_load, has_size, has_folder];
-    let only = |cells: [Cell<'static>; 6]| -> Vec<Cell<'static>> {
+    let shown = [true, true, has_load, has_load, has_size];
+    let only = |cells: [Cell<'static>; 5]| -> Vec<Cell<'static>> {
       cells.into_iter().zip(shown).filter(|x| x.1).map(|x| x.0).collect()
     };
 
-    let widths = [w_name, STATE, LOAD, LOAD, SIZE, FOLDER];
-    let mut widths: Vec<u16> = widths.into_iter().zip(shown).filter(|x| x.1).map(|x| x.0).collect();
-    widths.pop();
-    // the cells of the folder, which is last when it shows
-    let room = usize::from(inner.width.saturating_sub(widths.iter().map(|w| w + GAP).sum()));
+    let widths = [w_name, STATE, LOAD, LOAD, SIZE];
+    let widths: Vec<u16> = widths.into_iter().zip(shown).filter(|x| x.1).map(|x| x.0).collect();
 
     let (sort, rev) = self.orders[Tab::Projects as usize];
     let head = |of: Option<Sort>, name: &str| sort.head(rev, of, name);
@@ -271,7 +262,6 @@ impl App {
       Cell::from(Line::from(head(Some(Sort::Cpu), "CPU%")).right_aligned()),
       Cell::from(Line::from(head(Some(Sort::Mem), "MEM")).right_aligned()),
       Cell::from(Line::from(head(None, "VOLUMES")).right_aligned()),
-      Cell::from(head(None, "FOLDER")),
     ]);
 
     let rows: Vec<Row> = all
@@ -285,10 +275,6 @@ impl App {
         };
 
         let size = self.volumes_of(p).map_or(dim(DASH), |x| text(fmt_size(x)));
-        let folder = match p.folder() {
-          Some(x) => text(shorten(&tilde(Path::new(x)), room)),
-          None => dim(DASH),
-        };
 
         Row::new(only([
           Cell::from(text(shorten_end(p.name, usize::from(w_name)))),
@@ -296,39 +282,42 @@ impl App {
           Cell::from(Line::from(cpu).right_aligned()),
           Cell::from(Line::from(mem.map_or(dim(DASH), |x| text(fmt_size(x)))).right_aligned()),
           Cell::from(Line::from(size).right_aligned()),
-          Cell::from(folder),
         ]))
       })
       .collect();
 
     let cols = self.draw_rows(f, inner, &widths, header, rows);
-    let sorts = [Some(Sort::Name), None, Some(Sort::Cpu), Some(Sort::Mem), None, None];
+    let sorts = [Some(Sort::Name), None, Some(Sort::Cpu), Some(Sort::Mem), None];
     let sorts = sorts.into_iter().zip(shown).filter(|x| x.1).map(|x| x.0);
     self.hits.heads = sorts.zip(cols).filter_map(|(x, r)| Some((x?, r))).collect();
   }
 
-  /// A project's page in `inner`: its containers, as the Containers tab shows them, then its
-  /// volumes and its networks, which give way on a short screen.
-  pub fn draw_project(&mut self, f: &mut Frame, inner: Rect) {
-    let Some(name) = self.project.as_ref().map(|x| x.0.clone()) else { return };
+  /// The containers of the project whose page is open, in the order they start.
+  fn in_order(&self) -> Vec<&Container> {
     let theirs = self.on_page();
     let at = |id: &String| theirs.iter().find(|c| c.id == *id).copied();
-    let all: Vec<&Container> = docker::ordered(&theirs).iter().filter_map(at).collect();
-    let w = usize::from(inner.width);
-    let mut below: Vec<Line> = vec![];
+    docker::ordered(&theirs).iter().filter_map(at).collect()
+  }
 
-    // a name, a size and where it is mounted: the columns line up with those of the containers
+  /// What a project's page shows under its containers, a line each with its key: a blank line
+  /// and a header, then its volumes; the same for its networks. `w` cells wide.
+  fn sections(&self, w: usize) -> Vec<(String, Line<'static>)> {
+    let Some(name) = self.project.as_ref().map(|x| x.0.clone()) else { return vec![] };
+    let all = self.in_order();
+    let gap = " ".repeat(usize::from(GAP));
+    let wide = |x: &mut dyn Iterator<Item = usize>| x.max().unwrap_or(0).clamp(10, 32);
+    let mut out: Vec<(String, Line)> = vec![];
+
+    // a name, a size and where it is mounted
     let volumes = self.project_volumes(&name, &all);
-    let wide = |x: &[usize]| x.iter().copied().max().unwrap_or(0).clamp(10, 32);
     if !volumes.is_empty() {
-      let at = wide(&volumes.iter().map(|x| x.label().chars().count()).collect::<Vec<_>>());
-      let gap = " ".repeat(usize::from(GAP));
-      below.push(Line::default());
-      below.push(Line::from(vec![
+      let at = wide(&mut volumes.iter().map(|x| x.label().chars().count()));
+      let header = vec![
         head(&format!("{:<at$}{gap}", "VOLUMES")),
         head(&format!("{:>6}{gap}", "SIZE")),
         head("MOUNTED AT"),
-      ]));
+      ];
+      out.extend([(String::new(), Line::default()), (String::new(), Line::from(header))]);
       for x in &volumes {
         let size = x.size.map_or(DASH.to_string(), fmt_size);
         let mounted = match x.used.first() {
@@ -337,11 +326,12 @@ impl App {
         };
 
         let room = w.saturating_sub(at + 8 + 2 * usize::from(GAP));
-        below.push(Line::from(vec![
+        let line = Line::from(vec![
           text(format!("{:<at$}{gap}", shorten_end(x.label(), at))),
           text(format!("{size:>6}{gap}")),
           text(shorten_end(&mounted, room)),
-        ]));
+        ]);
+        out.push((format!("{VOLUME}{}", x.name), line));
       }
     }
 
@@ -352,42 +342,105 @@ impl App {
     networks.dedup();
 
     if !networks.is_empty() {
-      let at = wide(&networks.iter().map(|x| x.chars().count()).collect::<Vec<_>>());
-      let gap = " ".repeat(usize::from(GAP));
-      below.push(Line::default());
-      below.push(Line::from(vec![head(&format!("{:<at$}{gap}", "NETWORKS")), head("CONTAINERS")]));
+      let at = wide(&mut networks.iter().map(|x| x.chars().count()));
+      let header = vec![head(&format!("{:<at$}{gap}", "NETWORKS")), head("CONTAINERS")];
+      out.extend([(String::new(), Line::default()), (String::new(), Line::from(header))]);
       for x in networks {
         let inside = all.iter().filter(|c| c.network_settings.networks.contains_key(x));
         let inside: Vec<&str> = inside.map(|c| c.name()).collect();
         let room = w.saturating_sub(at + usize::from(GAP));
-        below.push(Line::from(vec![
+        let line = Line::from(vec![
           text(format!("{:<at$}{gap}", shorten_end(x, at))),
           faint(shorten_end(&inside.join(", "), room)),
-        ]));
+        ]);
+        out.push((format!("{NETWORK}{x}"), line));
       }
     }
 
-    // the containers keep their header and a row at least
-    let rows = self.container_rows().len() as u16;
-    let room = inner.height.saturating_sub(below.len() as u16);
-    let (table, below) = match room >= 2 {
-      true => ((rows + 1).min(room), below),
-      false => (inner.height, vec![]),
+    out
+  }
+
+  /// The keys of a project page's rows: its containers', then its volumes' and networks' when
+  /// all fit under them, as in the last frame.
+  pub fn project_keys(&self) -> Vec<String> {
+    let mut out: Vec<String> = self.container_rows().iter().map(|x| x.key()).collect();
+    let more = self.sections(0);
+    if out.len() + 1 + more.len() <= usize::from(self.room) {
+      out.extend(more.into_iter().map(|x| x.0));
+    }
+
+    out
+  }
+
+  /// The selected volume or network of a project's page, by name.
+  pub fn item(&self) -> Option<(&'static str, String)> {
+    let sel = self.sel().to_string();
+    let item = sel.strip_prefix(VOLUME).map(|x| (VOLUME, x));
+    let item = item.or_else(|| sel.strip_prefix(NETWORK).map(|x| (NETWORK, x)));
+    item.filter(|_| self.project.is_some()).map(|(kind, x)| (kind, x.to_string()))
+  }
+
+  /// The keys of a project page's selected volume or network.
+  pub fn item_hints(&self) -> Vec<(&'static str, &'static str)> {
+    let mut out = vec![];
+    if let Some(x) = self.sel_volume().filter(|_| self.project.is_some()) {
+      out.extend(x.open.as_ref().map(|_| ("x", "shell")));
+      out.extend(x.used.is_empty().then_some(("d", "delete")));
+    }
+
+    out.extend(self.item().map(|_| ("c", "copy")));
+    out.extend(self.project.as_ref().map(|_| ("esc", "close")));
+    out
+  }
+
+  /// A project's page in `inner`: its containers, as the Containers tab shows them, then its
+  /// volumes and its networks, which give way on a short screen; the selection goes through
+  /// them all.
+  pub fn draw_project(&mut self, f: &mut Frame, inner: Rect) {
+    self.room = inner.height;
+    let keys = self.project_keys();
+    let n = self.container_rows().len();
+    let below: Vec<Line> = match keys.len() > n {
+      true => self.sections(usize::from(inner.width)).into_iter().map(|x| x.1).collect(),
+      false => vec![],
     };
 
+    // the containers' table lights a row only when one of them is selected
+    let table = match below.is_empty() {
+      true => inner.height,
+      false => (n as u16 + 1).min(inner.height),
+    };
+
+    let pos = self.lists[Tab::Containers as usize].pos;
+    if pos >= n {
+      self.lists[Tab::Containers as usize].pos = n;
+    }
+
     self.draw_containers(f, Rect { height: table, ..inner });
+    self.lists[Tab::Containers as usize].pos = pos;
+
+    // the lines under it are rows of the same list: a click selects them as well
     let rest = Rect { y: inner.y + table, height: inner.height - table, ..inner };
     f.render_widget(Paragraph::new(below), rest);
+    self.hits.rows.height = (keys.len() as u16).min(inner.height.saturating_sub(1));
+    if pos >= n && pos < keys.len() {
+      let area = f.area();
+      let row = Rect { x: area.x, width: area.width, y: rest.y + (pos - n) as u16, height: 1 };
+      f.buffer_mut().set_style(row.intersection(area), SELECTED);
+    }
   }
 }
 
 #[cfg(test)]
 mod tests {
-  use ratatui::crossterm::event::KeyCode;
+  use ratatui::crossterm::event::{KeyCode, MouseButton, MouseEventKind};
+  use ratatui::layout::Position;
 
-  use super::super::tests::{app, press, row, said, screen};
+  use super::super::tests::{app, click, press, row, said, screen};
   use super::super::{Action, Job, Msg};
   use super::*;
+
+  const LEFT: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
 
   fn job(a: &mut App, keys: &[KeyCode]) -> Job {
     match press(a, keys) {
@@ -408,10 +461,8 @@ mod tests {
     let rows = screen(&mut a, 100);
     assert!(rows[0].starts_with("── 1 Containers  2 Projects  3 Images  4 Volumes  5 VM ──"));
     assert!(rows[1].starts_with(" / search ") && rows[1].ends_with("1 project   ● 1 up   "));
-    assert!(rows[2].starts_with(" NAME ↑  STATE            CPU%     MEM  VOLUMES  FOLDER"));
-    let folder = "/private/tmp/lodka-tui/demo/shop";
-    let want = format!(" shop    ● 3 up              –       –      89B  {folder}");
-    assert!(rows[3].starts_with(&want), "{}", rows[3]);
+    assert_eq!(rows[2].trim_end(), " NAME ↑  STATE            CPU%     MEM  VOLUMES");
+    assert_eq!(rows[3].trim_end(), " shop    ● 3 up              –       –      89B");
     assert!(rows[23].ends_with("── ? | enter open | space stop | delete ──"), "{}", rows[23]);
 
     // what its containers take together
@@ -483,8 +534,7 @@ mod tests {
     let mut a = app();
     press(&mut a, &[KeyCode::Down, KeyCode::Char('2'), KeyCode::Enter]);
     let rows = screen(&mut a, 100);
-    assert!(rows[0].starts_with("── shop · ● 3 up ──"), "{}", rows[0]);
-    assert!(rows[0].ends_with("── /private/tmp/lodka-tui/demo/shop ──"), "{}", rows[0]);
+    assert_eq!(rows[0], format!("── shop · ● 3 up {}", "─".repeat(83)));
 
     // its containers in the order they start, then its volumes and its network
     let want = [
@@ -509,6 +559,26 @@ mod tests {
     press(&mut a, &[KeyCode::Down, KeyCode::Char('d')]);
     assert!(said(&a).starts_with("Delete container? shop-api-1 "), "{}", said(&a));
     press(&mut a, &[KeyCode::Esc]);
+
+    // the arrows go on to its volume and its network, past the lines between, each with its keys
+    press(&mut a, &[KeyCode::Down, KeyCode::Down]);
+    assert_eq!(a.sel(), "volume:shop_dbdata");
+    let low = screen(&mut a, 100).remove(23);
+    assert!(low.ends_with("── ? | x shell | copy | esc close ──"), "{low}");
+    press(&mut a, &[KeyCode::Char('d')]);
+    assert!(said(&a).starts_with("Cannot delete shop_dbdata"), "{}", said(&a));
+    press(&mut a, &[KeyCode::Esc]);
+    assert_eq!(press(&mut a, &[KeyCode::Char('c')]), Action::Copy("shop_dbdata".into()));
+    assert!(matches!(press(&mut a, &[KeyCode::Char('x')]), Action::Shell(_, Some(_), _)));
+    press(&mut a, &[KeyCode::Down]);
+    assert_eq!(press(&mut a, &[KeyCode::Char('c')]), Action::Copy("shop_default".into()));
+
+    // a click selects them as well
+    screen(&mut a, 100);
+    click(&mut a, LEFT, Position::new(5, 7));
+    assert_eq!(a.sel(), "volume:shop_dbdata");
+    click(&mut a, LEFT, Position::new(5, 3));
+    assert_eq!(a.sel(), a.container_rows()[1].key());
 
     // Esc back to the projects; the Containers tab as it was
     press(&mut a, &[KeyCode::Esc]);

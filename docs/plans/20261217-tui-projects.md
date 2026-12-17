@@ -14,3 +14,4 @@ A project is what its containers' labels say: `com.docker.compose.project`, its 
 - [x] A line over each list: its sums, and what `/` finds in their place, so the rows never move
 - [x] The line starts with `/ search`, the sums on its right; what runs takes on the bottom line
 - [x] A Projects tab: a project a row; space, r and d act on all its containers; Enter opens its page: its containers, volumes and networks
+- [x] No folder in the project's row or page: a long path that says little; its volumes and networks are rows of the page
