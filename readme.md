@@ -36,7 +36,7 @@ docker run --rm hello-world   # then the docker commands you know
 - 🪶 A small guest: a kernel with only what Docker needs and a read-only erofs root
 - 🦀 One Rust binary with its own VMM on Hypervisor.framework, no QEMU
 - 🔑 `lodka ssh` into the VM as root, with a key lodka makes
-- 🖥️ A terminal UI on `lodka` alone: compose projects, containers and their logs, images and their layers, the disk
+- 🖥️ A terminal UI on `lodka` alone: compose projects, logs, image layers, the disk
 
 Requires a Mac with Apple silicon on macOS 26 or later.
 
@@ -92,7 +92,8 @@ windows of Docker Desktop and OrbStack do, with no app to keep open.
 
 - **A compose project as one thing**: start, stop or delete it whole, in the order compose would
 - Deleting a project or a container can take its volumes too, and says how much that frees
-- **Logs you can work with**: follow them live, scroll back, select lines with the mouse, copy
+- Logs you can work with: follow them live, scroll back, select lines with the mouse, copy
+- **Images step by step**: each Dockerfile step as it was written, with what it adds to the size
 - **What fills the disk**: old containers, unused images, the build cache, and what a clean frees
 - Any container, image or volume found as you type, with the CPU and memory each one takes
 - A shell in a container or a volume, its port in the browser, its folder in Finder
