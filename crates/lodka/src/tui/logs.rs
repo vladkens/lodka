@@ -478,6 +478,7 @@ impl Logs {
       return;
     }
 
+    self.moved();
     let Some(line) = self.line_at(at.y) else { return };
     self.picked = match (self.picked, shift) {
       (Some((from, _)), true) => Some((from, line)),
@@ -489,6 +490,7 @@ impl Logs {
   /// moves the view a row that way, and the selection to the line that comes.
   pub fn drag(&mut self, at: Position) {
     let Some((from, _)) = self.picked else { return };
+    self.moved();
     let line = if at.y < self.rows.y {
       self.scroll(-1);
       Some(self.top)
@@ -514,11 +516,17 @@ impl Logs {
       return;
     };
 
-    // at the first or last line the view goes on, into a line taller than the screen
+    // at the first or last line: the line shown again, then the view goes on into it when it
+    // is taller than the screen
     let next = to.saturating_add_signed(by).min(last);
     if next == to && !extend {
       self.picked = Some((to, to));
-      self.scroll(by);
+      let view = (self.top, self.sub);
+      self.reveal(to);
+      if (self.top, self.sub) == view {
+        self.scroll(by);
+      }
+
       return;
     }
 
