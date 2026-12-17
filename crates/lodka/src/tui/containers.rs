@@ -421,17 +421,17 @@ mod tests {
       now,
     );
 
-    // `s` sorts by the next column: the name, then CPU and memory, the most first and what
-    // shows none last, by name; then the project again
+    // `s` sorts by the next column to the right: CPU and memory, the most first and what shows
+    // none last, by name; the name; then the project again
+    press(&mut a, &[KeyCode::Char('s')]);
+    assert_eq!(names(&a)[..4], ["notes", "shop-web-1", "failed", "frozen"]);
+    assert_eq!(head(&mut a, 100), "PROJECT STATE CPU% ↓ MEM NAME IMAGE PORTS");
+    press(&mut a, &[KeyCode::Char('ы')]);
+    assert_eq!(names(&a)[..4], ["shop-db-1", "shop-web-1", "notes", "failed"]);
+    assert_eq!(head(&mut a, 100), "PROJECT STATE CPU% MEM ↓ NAME IMAGE PORTS");
     press(&mut a, &[KeyCode::Char('s')]);
     assert_eq!(names(&a)[..4], ["failed", "frozen", "healthy", "loop"]);
     assert_eq!(head(&mut a, 100), "PROJECT STATE CPU% MEM NAME ↑ IMAGE PORTS");
-    press(&mut a, &[KeyCode::Char('ы')]);
-    assert_eq!(names(&a)[..4], ["notes", "shop-web-1", "failed", "frozen"]);
-    assert_eq!(head(&mut a, 100), "PROJECT STATE CPU% ↓ MEM NAME IMAGE PORTS");
-    press(&mut a, &[KeyCode::Char('s')]);
-    assert_eq!(names(&a)[..4], ["shop-db-1", "shop-web-1", "notes", "failed"]);
-    assert_eq!(head(&mut a, 100), "PROJECT STATE CPU% MEM ↓ NAME IMAGE PORTS");
     press(&mut a, &[KeyCode::Char('s')]);
     assert_eq!(names(&a)[..3], ["shop-api-1", "shop-db-1", "shop-web-1"]);
 
@@ -441,7 +441,7 @@ mod tests {
     assert_eq!(names(&a)[8..], ["shop-web-1", "shop-db-1", "shop-api-1"]);
     assert_eq!(head(&mut a, 100), "PROJECT ↓ STATE CPU% MEM NAME IMAGE PORTS");
     press(&mut a, &[KeyCode::Char('s')]);
-    assert_eq!(names(&a)[0], "failed");
+    assert_eq!(names(&a)[0], "notes");
 
     // a click on a header sorts by it, on the sorted one again turns the order; STATE, IMAGE
     // and PORTS have none

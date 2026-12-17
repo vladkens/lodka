@@ -254,15 +254,10 @@ mod tests {
     );
     let head = |a: &mut App| screen(a, 100)[1].split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(head(&mut a), "AGE SIZE NAME ↑ USED BY");
-    press(&mut a, &[KeyCode::Char('ы')]);
-    assert_eq!(
-      (a.orders[Tab::Images as usize].0, names(&a)[0].as_str(), names(&a)[5].as_str()),
-      (Sort::Age, "demo/built:1", "busybox:musl")
-    );
-    assert_eq!(head(&mut a), "AGE ↑ SIZE NAME USED BY");
 
-    // by who uses it: what a container uses first, by the container
-    press(&mut a, &[KeyCode::Char('s')]);
+    // by who uses it: what a container uses first, by the container; past the last column the
+    // first, the age
+    press(&mut a, &[KeyCode::Char('ы')]);
     assert_eq!(
       (a.orders[Tab::Images as usize].0, &names(&a)[..4]),
       (
@@ -271,6 +266,12 @@ mod tests {
       )
     );
     assert_eq!(head(&mut a), "AGE SIZE NAME USED BY ↑");
+    press(&mut a, &[KeyCode::Char('s')]);
+    assert_eq!(
+      (a.orders[Tab::Images as usize].0, names(&a)[0].as_str(), names(&a)[5].as_str()),
+      (Sort::Age, "demo/built:1", "busybox:musl")
+    );
+    assert_eq!(head(&mut a), "AGE ↑ SIZE NAME USED BY");
     press(&mut a, &[KeyCode::Char('s')]);
     assert_eq!((a.orders[Tab::Images as usize].0, names(&a)), (Sort::Size, by_size.clone()));
 
@@ -294,7 +295,10 @@ mod tests {
     }
 
     // `S` turns the order
-    press(&mut a, &[KeyCode::Char('s'), KeyCode::Char('s'), KeyCode::Char('S')]);
+    press(
+      &mut a,
+      &[KeyCode::Char('s'), KeyCode::Char('s'), KeyCode::Char('s'), KeyCode::Char('S')],
+    );
     assert_eq!(names(&a)[1..3], ["redis:alpine", "nginx:alpine"]);
     assert_eq!(head(&mut a), "AGE SIZE NAME ↓ USED BY");
 

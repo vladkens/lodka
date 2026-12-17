@@ -217,7 +217,7 @@ mod tests {
     assert_eq!(rows[4].trim_end(), "   now       –  fbffef0b363d  old        /cache");
 
     // by who uses it: those in use first
-    press(&mut a, &[KeyCode::Char('s'), KeyCode::Char('s')]);
+    press(&mut a, &[KeyCode::Char('s')]);
     let names: Vec<String> = a.volume_rows().iter().map(|x| x.label().to_string()).collect();
     assert_eq!(
       (a.orders[Tab::Volumes as usize].0, names),

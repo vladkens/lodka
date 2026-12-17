@@ -128,18 +128,15 @@ enum Sort {
 }
 
 impl Sort {
-  /// The next sortable column of `tab`'s table.
+  /// The next sortable column of `tab`'s table, left to right, from the last to the first.
   fn next(self, tab: Tab) -> Self {
-    match (tab, self) {
-      (Tab::Containers, Sort::Project) => Sort::Name,
-      (Tab::Containers, Sort::Name) => Sort::Cpu,
-      (Tab::Containers, Sort::Cpu) => Sort::Mem,
-      (Tab::Containers, _) => Sort::Project,
-      (_, Sort::Size) => Sort::Name,
-      (_, Sort::Name) => Sort::Age,
-      (_, Sort::Age) => Sort::Used,
-      _ => Sort::Size,
-    }
+    let cols: &[Sort] = match tab {
+      Tab::Containers => &[Sort::Project, Sort::Cpu, Sort::Mem, Sort::Name],
+      _ => &[Sort::Age, Sort::Size, Sort::Name, Sort::Used],
+    };
+
+    let at = cols.iter().position(|&x| x == self).map_or(0, |i| i + 1);
+    cols[at % cols.len()]
   }
 
   /// A header's text: the sorted column with its order, turned with `rev`. Sizes and loads go
