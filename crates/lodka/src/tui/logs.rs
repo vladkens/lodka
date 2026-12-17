@@ -1543,7 +1543,7 @@ mod tests {
     f.wait_open(1);
 
     // Enter on a container: its logs over the screen, on a connection of their own
-    press(&mut a, &[KeyCode::Enter]);
+    press(&mut a, &[KeyCode::Down, KeyCode::Enter]);
     assert!(a.logs.is_some());
     settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.text.rows.len() >= 10));
     f.wait_open(2);
@@ -1586,7 +1586,7 @@ mod tests {
     press(&mut a, &[KeyCode::Esc]);
 
     // the other tabs have none, and `→` opens nothing
-    press(&mut a, &[KeyCode::Char('3'), KeyCode::Enter, KeyCode::Char('1'), KeyCode::Right]);
+    press(&mut a, &[KeyCode::Char('2'), KeyCode::Enter, KeyCode::Char('1'), KeyCode::Right]);
     assert!(a.logs.is_none());
   }
 
@@ -1595,7 +1595,7 @@ mod tests {
     let t = Instant::now();
     let (mut a, f) = linked(recorded(), t);
     f.hold.store(false, Ordering::SeqCst);
-    press(&mut a, &[KeyCode::Enter]);
+    press(&mut a, &[KeyCode::Down, KeyCode::Enter]);
     settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.ended));
     let streams = |f: &Fake| asked(f).iter().filter(|x| x.ends_with("&follow=1")).count();
     assert_eq!((streams(&f), asked(&f).len()), (1, 2));

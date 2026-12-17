@@ -475,7 +475,7 @@ mod tests {
   fn opened() -> (App, super::super::docker::tests::Fake, Instant) {
     let t = Instant::now();
     let (mut a, f) = linked(recorded(), t);
-    press(&mut a, &[KeyCode::Enter]);
+    press(&mut a, &[KeyCode::Down, KeyCode::Enter]);
     settle(&mut a, t, |a| a.inside.inspect.is_some());
     (a, f, t)
   }

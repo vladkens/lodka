@@ -273,7 +273,7 @@ mod tests {
   #[test]
   fn shows_what_status_shows() {
     let mut a = app();
-    press(&mut a, &[KeyCode::Char('5')]);
+    press(&mut a, &[KeyCode::Char('4')]);
     let rows = screen(&mut a, 100);
     let want = [
       " State         ● running  up 3h 12m",
@@ -294,9 +294,9 @@ mod tests {
     assert!(rows[23].ends_with("──── ? ──"), "{}", rows[23]);
 
     // one hand with the info panel: its labels' case and faint
-    press(&mut a, &[KeyCode::Char('2'), KeyCode::Char('i')]);
+    press(&mut a, &[KeyCode::Char('1'), KeyCode::Down, KeyCode::Char('i')]);
     let label = cell_of(&mut a, " Image ", "Image").style();
-    press(&mut a, &[KeyCode::Char('5')]);
+    press(&mut a, &[KeyCode::Char('4')]);
     assert_eq!(cell_of(&mut a, "CPUs ", "CPUs").style(), label);
     press(&mut a, &[KeyCode::Down]);
     assert!(cell_of(&mut a, "State ", "State").modifier.contains(Modifier::DIM));
@@ -339,7 +339,7 @@ mod tests {
   #[test]
   fn neither_starts_nor_stops_the_vm() {
     let mut a = app();
-    press(&mut a, &[KeyCode::Char('5')]);
+    press(&mut a, &[KeyCode::Char('4')]);
 
     // the VM sleeps by itself and goes with `lodka stop`: no key here stops or starts it
     for vm in [Vm::Up, Vm::Asleep, Vm::Starting, Vm::Stopped] {
@@ -365,7 +365,7 @@ mod tests {
     let mut a = app();
     a.info.shares = vec![format!("{}, read-only", dir.display()), "share x: no such folder".into()];
     a.info.files = [dir.join("data.img"), dir.join("lodka.conf"), dir.join("lodka.log")];
-    press(&mut a, &[KeyCode::Char('5')]);
+    press(&mut a, &[KeyCode::Char('4')]);
 
     // the state, a size and a folder that isn't one have nothing to show
     let rows = [

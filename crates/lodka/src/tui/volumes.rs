@@ -242,7 +242,7 @@ mod tests {
   #[test]
   fn lists_volumes_with_who_uses_them() {
     let mut a = app();
-    press(&mut a, &[KeyCode::Char('4')]);
+    press(&mut a, &[KeyCode::Char('3')]);
     let rows = screen(&mut a, 100);
     assert_eq!(rows[1].trim_end(), "   AGE  SIZE ↓  NAME          USED BY    MOUNTED AT");
     assert_eq!(rows[2].trim_end(), "   now     89B  shop_dbdata   shop-db-1  /data");
@@ -298,7 +298,7 @@ mod tests {
   #[test]
   fn opens_a_shell_where_a_container_has_the_volume() {
     let mut a = app();
-    press(&mut a, &[KeyCode::Char('4')]);
+    press(&mut a, &[KeyCode::Char('3')]);
     let db = a.containers.iter().find(|x| x.name() == "shop-db-1").unwrap().id.clone();
     assert!(screen(&mut a, 100)[23].ends_with("──── ? | x shell ──"));
     assert_eq!(
@@ -322,7 +322,7 @@ mod tests {
   #[test]
   fn deletes_a_volume_no_container_uses() {
     let mut a = app();
-    press(&mut a, &[KeyCode::Char('4'), KeyCode::Char('d')]);
+    press(&mut a, &[KeyCode::Char('3'), KeyCode::Char('d')]);
     assert_eq!(said(&a), "Cannot delete shop_dbdata is used by shop-db-1. Delete it first.");
     let keys = [KeyCode::Esc, KeyCode::Char('c')];
     assert_eq!(press(&mut a, &keys), Action::Copy("shop_dbdata".into()));
