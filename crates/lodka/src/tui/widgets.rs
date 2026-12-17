@@ -240,14 +240,15 @@ pub fn fmt_age(t: i64, now: i64) -> String {
   }
 }
 
-/// Time `t` in local time to the minute: `2026-12-07 19:24`.
-pub fn fmt_time(t: i64) -> String {
+/// Time `t` in local time to the minute, `2026-12-07 19:24`, or to the second.
+pub fn fmt_time(t: i64, seconds: bool) -> String {
   // SAFETY: tm is plain data, all zeros is a valid value
   let mut tm: libc::tm = unsafe { std::mem::zeroed() };
   // SAFETY: both pointers are valid for the call
   unsafe { libc::localtime_r(&t, &mut tm) };
   let (year, mon, day) = (tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
-  format!("{year}-{mon:02}-{day:02} {:02}:{:02}", tm.tm_hour, tm.tm_min)
+  let day = format!("{year}-{mon:02}-{day:02} {:02}:{:02}", tm.tm_hour, tm.tm_min);
+  if seconds { format!("{day}:{:02}", tm.tm_sec) } else { day }
 }
 
 #[cfg(test)]

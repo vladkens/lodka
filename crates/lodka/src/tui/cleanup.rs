@@ -10,7 +10,6 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Row};
 
-use super::containers::UNDONE;
 use super::docker::{Container, Prune};
 use super::theme::{DASH, DIM, dim, faint, text};
 use super::widgets::{fmt_size, plural};
@@ -148,41 +147,47 @@ impl App {
   /// The window before a clean: what goes and how much it frees.
   pub fn ask_clean(&self) -> Option<Window> {
     if self.df.is_none() || !self.settled() {
-      return Some(Window::notice("Cannot clean yet", "", vec![MEASURING.into()]));
+      return Some(Window::notice("Cannot clean yet", format!("{MEASURING}.")));
     }
 
     let all = self.cleans();
     let x = all.iter().find(|x| x.label == self.sel())?;
     if x.goes.is_empty() {
       let why = match x.label {
-        ALL => "Docker keeps nothing that can go".into(),
-        _ => format!("There are no {}", x.name.trim_start_matches("the ")),
+        ALL => "Docker keeps nothing that can go.".into(),
+        BUILD => "The build cache is empty.".into(),
+        _ => format!("There are no {}.", x.name),
       };
 
-      return Some(Window::notice("Nothing to clean", "", vec![why]));
+      return Some(Window::notice("Nothing to clean", why));
     }
 
+    // what goes in words, with the names of the first few: nobody reads them all
     let n = x.goes.len();
-    let goes = match x.label {
-      ALL => x.goes.join(", ").replace("record", "cache record"),
-      BUILD => x.going(),
-      _ => format!("{n} {}: {}", plural(n, x.unit), x.goes.join(", ")),
-    };
+    let text = match x.label {
+      ALL => {
+        let goes = x.goes.join(", ").replace("record", "cache record");
+        let data = if goes.contains("volume") { ", volumes with their data" } else { "" };
+        format!("{goes} will be deleted{data}, freeing {{size}}.")
+      }
+      BUILD => format!("{} will be deleted, freeing {{size}}.", x.going()),
+      _ => {
+        let data = if x.label == "Volumes" { " with their data" } else { "" };
+        let mut names = x.goes.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+        if n > 3 {
+          names += &format!(" and {} more", n - 3);
+        }
 
-    let note = match x.label {
-      "Volumes" => "Their data goes with them",
-      ALL if goes.contains("volume") => "Volumes go with their data",
-      _ => "",
+        let goes = format!("{n} {}", plural(n, x.unit));
+        format!("{goes} will be deleted{data}, freeing {{size}}: {names}.")
+      }
     };
 
     let cache = all.iter().find(|x| x.label == BUILD).map_or(0, |x| x.frees);
     let what = What::Clean(x.kinds.clone(), cache);
     let job = Job { what, name: x.name.into(), rows: vec![x.label.into()] };
-    let size = format!("frees {}", fmt_size(x.frees));
-    let mut lines = vec![goes];
-    lines.extend((!note.is_empty()).then(|| note.to_string()));
-    lines.push(UNDONE.into());
-    Some(Window::ask("Clean", x.name, size, lines, "clean", job))
+    let title = format!("Clean {}?", x.label.to_lowercase());
+    Some(Window::ask(&title, text, fmt_size(x.frees), "clean", job))
   }
 
   pub fn draw_cleanup(&mut self, f: &mut Frame, inner: Rect) {
@@ -201,7 +206,7 @@ impl App {
         (Some(doing), _) => faint(*doing),
         (None, _) if x.label == ALL => Span::default(),
         (None, 0) => dim(DASH),
-        (None, _) => dim(x.going()),
+        (None, _) => text(x.going()),
       };
 
       let frees = if n == 0 { dim(DASH) } else { text(fmt_size(x.frees)) };
@@ -226,7 +231,7 @@ impl App {
     let cols = self.draw_rows(f, inner, &WIDTHS, header, rows);
     if under < inner.bottom() {
       let most = format!("its file on the Mac, {}G at most", self.info.conf.disk);
-      let cells = [text(fmt_size(self.info.used)), Span::default(), faint("VM disk"), dim(most)];
+      let cells = [text(fmt_size(self.info.used)), Span::default(), text("VM disk"), text(most)];
       for (i, (cell, col)) in cells.into_iter().zip(cols).enumerate() {
         let line = if i == 0 { Line::from(cell).right_aligned() } else { Line::from(cell) };
         f.render_widget(line, Rect { y: under, height: 1, ..col });
@@ -263,11 +268,11 @@ mod tests {
       assert_eq!(rows[1 + i].trim_end(), *x);
     }
 
-    assert!(rows[23].ends_with("── ? | d clean ──"));
+    assert!(rows[23].ends_with("── ? | enter clean ──"));
     for (mark, text, want) in [
       ("VM disk", "3.2G", TEXT),
-      ("VM disk", "its file on the Mac", DIM),
-      ("2 no container uses", "2 no container uses", DIM),
+      ("VM disk", "its file on the Mac", TEXT),
+      ("2 no container uses", "2 no container uses", TEXT),
       ("    89B", "–", DIM),
       ("CAN GO", "CAN GO", DIM),
     ] {
@@ -281,8 +286,8 @@ mod tests {
     // until Docker has measured the disk
     a.df = None;
     assert!(screen(&mut a, 100).concat().contains("measuring the disk…"));
-    press(&mut a, &[KeyCode::Char('d')]);
-    assert_eq!(said(&a), "Cannot clean yet: Docker is still measuring the disk");
+    press(&mut a, &[KeyCode::Enter]);
+    assert_eq!(said(&a), "Cannot clean yet Docker is still measuring the disk.");
   }
 
   #[test]
@@ -293,36 +298,40 @@ mod tests {
     let now = std::time::Instant::now();
     let stopped = |a: &App| a.containers.iter().filter(|x| !x.up()).count();
 
-    // the UI let go of Docker a while ago: its lists may be old, `d` only has them read
+    // the UI let go of Docker a while ago: its lists may be old, Enter only has them read
     let mut a = app();
     a.link.linked = false;
-    press(&mut a, &[KeyCode::Char('4'), KeyCode::Char('d')]);
-    assert_eq!(said(&a), "Cannot clean yet: Docker is still measuring the disk");
+    press(&mut a, &[KeyCode::Char('4'), KeyCode::Enter]);
+    assert_eq!(said(&a), "Cannot clean yet Docker is still measuring the disk.");
     a.link.linked = true;
-    press(&mut a, &[KeyCode::Esc, KeyCode::Char('d')]);
-    let asks = "Clean stopped containers?: 3 containers: made, old, failed | This cannot be undone";
-    assert_eq!(said(&a), asks);
+    press(&mut a, &[KeyCode::Esc, KeyCode::Enter]);
+    assert_eq!(
+      said(&a),
+      "Clean containers? 3 containers will be deleted, freeing 16K: made, old, failed."
+    );
 
     // a container stops while the window is open: Enter waits for the disk usage read after
     // it, and the window names it too
     let n = stopped(&a);
     a.containers.iter_mut().find(|x| x.name() == "notes").unwrap().state = "exited".into();
     a.unmeasured = true;
+    a.entered = None;
     assert_eq!((stopped(&a), press(&mut a, &[KeyCode::Enter])), (n + 1, Action::None));
     assert!(a.window.is_some() && a.msg == faint(MEASURING));
     a.unmeasured = false;
     a.take(Msg::Df(Ok(lists().3)), now);
     assert_eq!(
       said(&a),
-      asks.replace("3 containers: made, old, failed", "4 containers: made, old, failed, notes")
+      "Clean containers? 4 containers will be deleted, freeing 20K: made, old, failed and 1 more."
     );
     assert!(matches!(press(&mut a, &[KeyCode::Enter]), Action::Job(_)));
 
     // with nothing left to clean it says so
-    press(&mut a, &[KeyCode::Char('d')]);
+    press(&mut a, &[KeyCode::Enter]);
     a.containers.clear();
     a.take(Msg::Df(Ok(lists().3)), now);
-    assert_eq!(said(&a), "Nothing to clean: There are no stopped containers");
+    assert_eq!(said(&a), "Nothing to clean There are no stopped containers.");
+    a.entered = None;
     assert_eq!(press(&mut a, &[KeyCode::Enter]), Action::None);
     assert!(a.window.is_none());
   }
@@ -345,14 +354,14 @@ mod tests {
     assert_eq!(click(&mut a, left, at), Action::None);
     assert!(said(&a).starts_with("Clean all of these?"));
 
-    // were Enter's key to come up under the pointer, one more click there is no answer
+    // were its first button to come up under the pointer, one more click there is no answer
     screen(&mut a, 100);
     let yes = a.hits.answers[0];
     a.hits.answers[0] = Rect::new(at.x, at.y, 1, 1);
     assert_eq!(click(&mut a, left, at), Action::None);
     assert!(a.window.is_some());
 
-    // a click on the key where it is cleans
+    // a click on the button where it is cleans
     screen(&mut a, 100);
     assert!(matches!(click(&mut a, left, Position::new(yes.x + 1, yes.y)), Action::Job(_)));
   }
@@ -360,33 +369,29 @@ mod tests {
   #[test]
   fn cleans_after_a_confirmation() {
     let mut a = app();
-    press(&mut a, &[KeyCode::Char('4'), KeyCode::Char('G'), KeyCode::Up, KeyCode::Char('d')]);
+    press(&mut a, &[KeyCode::Char('4'), KeyCode::Char('G'), KeyCode::Up, KeyCode::Enter]);
+    assert_eq!(
+      said(&a),
+      "Clean build cache? 5 unused records of docker build will be deleted, freeing 12K."
+    );
     let rows = screen(&mut a, 100);
-    for x in [
-      "╭─ Clean the build cache? ─",
-      " frees 12K ─╮",
-      "│  5 unused records of docker build ",
-      "│  This cannot be undone ",
-      "── enter clean | esc cancel ─╯",
-    ] {
+    for x in ["╭─ Clean build cache? ─", "[ Clean ]   [ No ]"] {
       row(&rows, x);
     }
 
+    assert!(!rows.concat().contains("undone"));
     assert_eq!(press(&mut a, &[KeyCode::Esc]), Action::None);
     let job = |a: &mut App, keys: &[KeyCode]| match press(a, keys) {
       Action::Job(x) => (x.what, x.name, x.rows),
       x => panic!("{x:?}"),
     };
 
-    // Enter opens no window: held or hit twice, it cleans nothing
-    press(&mut a, &[KeyCode::Char('g')]);
-    assert_eq!(press(&mut a, &[KeyCode::Enter, KeyCode::Enter]), Action::None);
-    assert!(a.window.is_none());
-    press(&mut a, &[KeyCode::Char('d')]);
-    let rows = screen(&mut a, 100);
-    row(&rows, "╭─ Clean stopped containers? ─");
-    row(&rows, " frees 16K ─╮");
-    row(&rows, "│  3 containers: made, old, failed ");
+    // Enter asks; the same Enter held answers nothing, a next one on the first button cleans
+    press(&mut a, &[KeyCode::Char('g'), KeyCode::Enter]);
+    row(&screen(&mut a, 100), "╭─ Clean containers? ─");
+    assert_eq!(press(&mut a, &[KeyCode::Enter]), Action::None);
+    assert!(a.window.is_some());
+    a.entered = None;
     let (what, name, on) = job(&mut a, &[KeyCode::Enter]);
     assert_eq!(
       (what, name.as_str(), on),
@@ -397,29 +402,28 @@ mod tests {
       )
     );
 
+    // `d` too
     press(&mut a, &[KeyCode::Down, KeyCode::Char('в')]);
-    let rows = screen(&mut a, 100);
-    row(&rows, "╭─ Clean unused images? ─");
-    row(&rows, "│  2 images: demo/built:1, busybox:musl ");
+    assert_eq!(
+      said(&a),
+      "Clean images? 2 images will be deleted, freeing 11M: demo/built:1, busybox:musl."
+    );
     assert_eq!(job(&mut a, &[KeyCode::Enter]).0, What::Clean(vec![Prune::Images], 12_288));
 
     // nothing to clean: said, not asked
-    press(&mut a, &[KeyCode::Down, KeyCode::Char('d')]);
-    assert_eq!(said(&a), "Nothing to clean: There are no anonymous volumes");
-    row(&screen(&mut a, 100), "── enter ok ─╯");
+    press(&mut a, &[KeyCode::Down, KeyCode::Enter]);
+    assert_eq!(said(&a), "Nothing to clean There are no anonymous volumes.");
+    row(&screen(&mut a, 100), "[ OK ]");
 
     // all at once: the containers first, so what only they used goes too
-    press(&mut a, &[KeyCode::Esc, KeyCode::Char('G'), KeyCode::Char('d')]);
-    let rows = screen(&mut a, 100);
-    for x in [
-      "╭─ Clean all of these? ─",
-      " frees 11M ─╮",
-      "│  3 containers, 2 images, 1 volume, 5 cache records ",
-      "│  Volumes go with their data ",
-    ] {
-      row(&rows, x);
-    }
+    press(&mut a, &[KeyCode::Esc, KeyCode::Char('G'), KeyCode::Enter]);
+    assert_eq!(
+      said(&a),
+      "Clean all of these? 3 containers, 2 images, 1 volume, 5 cache records will be deleted, \
+       volumes with their data, freeing 11M."
+    );
 
+    a.entered = None;
     let (what, name, _) = job(&mut a, &[KeyCode::Enter]);
     let all = vec![Prune::Containers, Prune::Images, Prune::Volumes, Prune::Build];
     assert_eq!((what, name.as_str()), (What::Clean(all, 12_288), "all of these"));
@@ -430,10 +434,19 @@ mod tests {
     assert_eq!((rows[2].goes.len(), rows[4].goes.len()), (1, 3));
     assert!(!rows[2].goes.concat().contains("backups") && rows[1].goes.len() == 5);
 
+    // more than 3 are named by the first 3
+    press(&mut a, &[KeyCode::Char('g'), KeyCode::Down, KeyCode::Enter]);
+    assert_eq!(
+      said(&a),
+      "Clean images? 5 images will be deleted, freeing 282M: demo/built:1, nginx:alpine, \
+       redis:alpine and 2 more."
+    );
+    press(&mut a, &[KeyCode::Esc, KeyCode::Char('G')]);
+
     // nothing at all
     let df = a.df.as_mut().unwrap();
     (df.build_cache, df.images, df.volumes, df.containers) = (vec![], vec![], vec![], vec![]);
-    press(&mut a, &[KeyCode::Char('d')]);
-    assert_eq!(said(&a), "Nothing to clean: Docker keeps nothing that can go");
+    press(&mut a, &[KeyCode::Enter]);
+    assert_eq!(said(&a), "Nothing to clean Docker keeps nothing that can go.");
   }
 }

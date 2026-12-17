@@ -18,6 +18,8 @@ pub const KEY: Color = Color::Cyan;
 /// The selected row or button: one gray bar in the text color, faint and colored text included.
 pub const SELECTED: Style =
   Style::new().fg(TEXT).bg(Color::DarkGray).remove_modifier(Modifier::DIM);
+/// A size in a window's words: what goes, what a clean frees.
+pub const SIZE: Style = Style::new().fg(Color::Green).add_modifier(Modifier::BOLD);
 /// A folder or a file on the Mac.
 pub const FOLDER: Color = Color::Blue;
 /// A value a row has none of: the memory of a stopped container, the size not read yet.

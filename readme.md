@@ -88,12 +88,12 @@ The VM's disk, `~/.local/share/lodka/data.img`, stays out of Time Machine, as Do
 
 `lodka` alone on a terminal opens a small UI for what one does in Docker Desktop's or OrbStack's window, with five tabs:
 
-- **Containers**: a table with compose projects first, each a row with its containers under it; state, CPU, memory, name, image, ports
+- **Containers**: a table, a container a row with its compose project in a column; state, CPU, memory, name, image, ports
 - **Images** and **Volumes**: age, size, the containers that use them, where a volume is mounted
 - **Cleanup**: what stopped containers, unused images, anonymous volumes and the build cache take, and what a clean frees
 - **VM**: what `lodka status` shows, with its folders and files a key away in Finder
 
-`Space` starts or stops a container, a compose project or the VM, `r` restarts, `d` deletes or cleans. What stops or deletes asks first in a window: `Enter` does it, `Esc` doesn't. `→` opens a container's logs at their end and follows them; going up reads the older lines, and the mouse selects text there as anywhere in the terminal. `x` opens a shell in a container or in a volume, `o` the published port in the browser, `e` the folder in Finder, `i` the details. The bottom line shows the keys for the selected row, `?` the rest, `q` quits.
+`Enter` opens a container's logs at their end and follows them: going up reads the older lines, `t` shows Docker's time of each line, `w` turns wrapping off, and the mouse selects text as anywhere in the terminal. `Space` starts or stops a container, `r` restarts, `d` deletes, `Enter` on Cleanup cleans; what stops, deletes or cleans asks first. `x` opens a shell in a container or in a volume, `o` the published port in the browser, `e` the folder in Finder, `i` the details. `s` sorts a table by its next column, `S` turns the order. The bottom line shows the main keys of the selected row, `?` all of the screen's; `q` closes what is open and, on the tabs, quits.
 
 The UI doesn't keep the VM awake: with no container running it lets go of Docker a minute after the last key, so the VM sleeps as it would without it, and the next key wakes it.
 

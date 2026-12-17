@@ -6,10 +6,9 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::{Cell, Row};
 
-use super::containers::UNDONE;
 use super::theme::{DASH, dim, faint, text};
-use super::widgets::{fmt_age, fmt_size, plural, several, shorten_end};
-use super::{App, GAP, Job, Sort, What, Window};
+use super::widgets::{fmt_age, fmt_size, several, shorten_end};
+use super::{App, GAP, Job, Sort, Tab, What, Window};
 
 /// Cells of AGE and SIZE, each with room for the mark of its order.
 pub const AGE: u16 = 5;
@@ -33,7 +32,7 @@ pub struct Tag {
   size: u64,
   created: i64,
   /// The containers of the image, by name.
-  used: Vec<String>,
+  pub used: Vec<String>,
   /// The image's other tags.
   others: Vec<String>,
 }
@@ -63,13 +62,19 @@ impl App {
     }
 
     let name = |x: &Tag| (!x.tagged, x.key.to_lowercase());
-    match self.sort {
+    let (by, rev) = self.orders[Tab::Images as usize];
+    match by {
       Sort::Size => out.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| name(a).cmp(&name(b)))),
       Sort::Name => out.sort_by_cached_key(name),
       Sort::Age => {
         out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| name(a).cmp(&name(b))))
       }
       Sort::Used => out.sort_by_cached_key(|x| (x.used.is_empty(), x.used.join(" "), name(x))),
+      _ => {}
+    }
+
+    if rev {
+      out.reverse();
     }
 
     out
@@ -81,19 +86,17 @@ impl App {
     let x = all.iter().find(|x| x.key == self.sel())?;
     let name = if x.tagged { x.key.clone() } else { format!("{NONE} {}", x.id) };
     if !x.used.is_empty() {
-      return Some(Window::notice("Cannot delete", &name, in_use(&x.used)));
+      return Some(Window::notice("Cannot delete", in_use(&name, &x.used)));
     }
 
-    let lines = match x.others.first() {
-      Some(other) => {
-        vec![format!("A tag of image {}", x.id), format!("The image stays as {other}")]
-      }
-      None => vec![format!("Image {}", x.id), UNDONE.into()],
+    let text = match x.others.first() {
+      Some(other) => format!("Only the tag {name} will be deleted: the image stays as {other}."),
+      None => format!("{name} will be deleted, freeing {{size}}."),
     };
 
     let rows = vec![x.key.clone()];
     let job = Job { what: What::RemoveImage(x.target.clone()), name: name.clone(), rows };
-    Some(Window::ask("Remove", &name, fmt_size(x.size), lines, "delete", job))
+    Some(Window::ask("Delete image?", text, fmt_size(x.size), "delete", job))
   }
 
   pub fn draw_images(&mut self, f: &mut Frame, inner: Rect) {
@@ -101,7 +104,7 @@ impl App {
     let all = self.image_rows();
     let label = |x: &Tag| if x.tagged { x.key.clone() } else { format!("{NONE}  {}", x.id) };
     let w_name = all.iter().map(|x| label(x).chars().count()).max().unwrap_or(0) as u16;
-    let w_name = w_name.clamp(4, LONG);
+    let w_name = w_name.clamp(6, LONG);
 
     // narrow, the age gives way first, then what uses the image; the name always shows
     let used = SIZE + w_name + USED + 2 * GAP <= inner.width;
@@ -116,12 +119,12 @@ impl App {
     widths.pop();
     let room = usize::from(inner.width.saturating_sub(widths.iter().map(|w| w + GAP).sum()));
 
-    let sort = self.sort;
+    let (sort, rev) = self.orders[Tab::Images as usize];
     let header = only([
-      Cell::from(Line::from(sort.head(Some(Sort::Age), "AGE")).right_aligned()),
-      Cell::from(Line::from(sort.head(Some(Sort::Size), "SIZE")).right_aligned()),
-      Cell::from(sort.head(Some(Sort::Name), "NAME")),
-      Cell::from(sort.head(Some(Sort::Used), "USED BY")),
+      Cell::from(Line::from(sort.head(rev, Some(Sort::Age), "AGE")).right_aligned()),
+      Cell::from(Line::from(sort.head(rev, Some(Sort::Size), "SIZE")).right_aligned()),
+      Cell::from(sort.head(rev, Some(Sort::Name), "NAME")),
+      Cell::from(sort.head(rev, Some(Sort::Used), "USED BY")),
     ]);
 
     let rows = all.into_iter().map(|x| {
@@ -133,7 +136,7 @@ impl App {
       };
 
       Row::new(only([
-        Cell::from(Line::from(dim(fmt_age(x.created, now))).right_aligned()),
+        Cell::from(Line::from(text(fmt_age(x.created, now))).right_aligned()),
         Cell::from(Line::from(text(fmt_size(x.size))).right_aligned()),
         Cell::from(if x.tagged { text(name) } else { dim(name) }),
         Cell::from(by),
@@ -149,13 +152,9 @@ impl App {
 }
 
 /// What a window says of an image or a volume that the containers `used` keep.
-pub fn in_use(used: &[String]) -> Vec<String> {
-  let n = used.len();
-  let (verb, it) = if n == 1 { ("uses", "it") } else { ("use", "them") };
-  vec![
-    format!("{} {} {verb} it", plural(n, "Container"), used.join(", ")),
-    format!("Delete {it} first"),
-  ]
+pub fn in_use(name: &str, used: &[String]) -> String {
+  let it = if used.len() == 1 { "it" } else { "them" };
+  format!("{name} is used by {}. Delete {it} first.", used.join(", "))
 }
 
 #[cfg(test)]
@@ -201,12 +200,12 @@ mod tests {
       assert_eq!(rows[1 + i].trim_end(), *x);
     }
 
-    // an image no tag names is dim, as what no container uses and the ages
+    // an image no tag names is dim, as a dash for no container
     press(&mut a, &[KeyCode::Char('G')]);
     for (mark, text, want) in [
       ("0123456789ab", "<none>", DIM),
       ("0123456789ab", "–", DIM),
-      ("redis:alpine", "6d", DIM),
+      ("redis:alpine", "6d", TEXT),
       ("redis:alpine", "redis", TEXT),
       ("redis:alpine", "173M", TEXT),
       ("redis:alpine", "shop-db-1", TEXT),
@@ -250,14 +249,14 @@ mod tests {
       "redis:alpine",
     ];
     assert_eq!(
-      (a.sort, &names(&a)[..6], names(&a)[6].len()),
+      (a.orders[Tab::Images as usize].0, &names(&a)[..6], names(&a)[6].len()),
       (Sort::Name, &by_name.map(String::from)[..], 71)
     );
     let head = |a: &mut App| screen(a, 100)[1].split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(head(&mut a), "AGE SIZE NAME ↑ USED BY");
     press(&mut a, &[KeyCode::Char('ы')]);
     assert_eq!(
-      (a.sort, names(&a)[0].as_str(), names(&a)[5].as_str()),
+      (a.orders[Tab::Images as usize].0, names(&a)[0].as_str(), names(&a)[5].as_str()),
       (Sort::Age, "demo/built:1", "busybox:musl")
     );
     assert_eq!(head(&mut a), "AGE ↑ SIZE NAME USED BY");
@@ -265,7 +264,7 @@ mod tests {
     // by who uses it: what a container uses first, by the container
     press(&mut a, &[KeyCode::Char('s')]);
     assert_eq!(
-      (a.sort, &names(&a)[..4]),
+      (a.orders[Tab::Images as usize].0, &names(&a)[..4]),
       (
         Sort::Used,
         &["alpine:latest", "redis:alpine", "nginx:alpine", "busybox:musl"].map(String::from)[..]
@@ -273,48 +272,53 @@ mod tests {
     );
     assert_eq!(head(&mut a), "AGE SIZE NAME USED BY ↑");
     press(&mut a, &[KeyCode::Char('s')]);
-    assert_eq!((a.sort, names(&a)), (Sort::Size, by_size.clone()));
+    assert_eq!((a.orders[Tab::Images as usize].0, names(&a)), (Sort::Size, by_size.clone()));
 
     // a click on a header sorts by it
     let left = MouseEventKind::Down(MouseButton::Left);
     let top = screen(&mut a, 100).remove(1);
     let x = |text: &str| top[..top.find(text).unwrap()].chars().count() as u16;
     for (x, want) in [
-      (x("NAME"), Sort::Name),
-      (x("AGE"), Sort::Age),
-      (x("USED BY") + 6, Sort::Used),
-      (x("SIZE") + 3, Sort::Size),
-      (x("NAME") + 12, Sort::Name),
-      (97, Sort::Used),
+      (x("NAME"), (Sort::Name, false)),
+      (x("AGE"), (Sort::Age, false)),
+      (x("USED BY") + 6, (Sort::Used, false)),
+      (x("SIZE") + 3, (Sort::Size, false)),
+      (x("NAME") + 12, (Sort::Name, false)),
+      (x("NAME"), (Sort::Name, true)),
+      (x("NAME"), (Sort::Name, false)),
+      (97, (Sort::Used, false)),
     ] {
       click(&mut a, left, Position::new(x, 1));
-      assert_eq!(a.sort, want, "{x}");
+      assert_eq!(a.orders[Tab::Images as usize], want, "{x}");
       screen(&mut a, 100);
     }
 
-    // the order is of the Volumes tab too; the other tabs have none
-    press(&mut a, &[KeyCode::Char('s'), KeyCode::Char('s'), KeyCode::Char('3')]);
-    assert_eq!(head(&mut a), "AGE SIZE NAME ↑ USED BY MOUNTED AT");
-    press(
-      &mut a,
-      &[KeyCode::Char('1'), KeyCode::Char('s'), KeyCode::Char('4'), KeyCode::Char('s')],
-    );
-    assert_eq!(a.sort, Sort::Name);
+    // `S` turns the order
+    press(&mut a, &[KeyCode::Char('s'), KeyCode::Char('s'), KeyCode::Char('S')]);
+    assert_eq!(names(&a)[1..3], ["redis:alpine", "nginx:alpine"]);
+    assert_eq!(head(&mut a), "AGE SIZE NAME ↓ USED BY");
+
+    // each tab has its own order; Cleanup and the VM none
+    press(&mut a, &[KeyCode::Char('3')]);
+    assert_eq!(head(&mut a), "AGE SIZE ↓ NAME USED BY MOUNTED AT");
+    let keys = [KeyCode::Char('4'), KeyCode::Char('s'), KeyCode::Char('5'), KeyCode::Char('S')];
+    press(&mut a, &keys);
+    assert_eq!(a.orders[Tab::Images as usize], (Sort::Name, true));
+    assert_eq!(a.orders[Tab::Cleanup as usize], (Sort::Size, false));
+    assert_eq!(a.orders[Tab::Vm as usize], (Sort::Size, false));
   }
 
   #[test]
   fn deletes_a_tag_no_container_uses() {
     let mut a = images();
 
-    // in use, a window says by which container, and asks nothing
+    // in use, a window says by which container, and asks nothing; no hint offers it
+    assert!(screen(&mut a, 100)[23].ends_with("──── ? ──"));
     press(&mut a, &[KeyCode::Char('d')]);
-    assert_eq!(
-      said(&a),
-      "Cannot delete redis:alpine: Container shop-db-1 uses it | Delete it first"
-    );
+    assert_eq!(said(&a), "Cannot delete redis:alpine is used by shop-db-1. Delete it first.");
     let rows = screen(&mut a, 100);
     for x in
-      ["╭─ Cannot delete redis:alpine ─", "│  Container shop-db-1 uses it ", "── enter ok ─╯"]
+      ["╭─ Cannot delete ─", "│  redis:alpine is used by shop-db-1. Delete it first. ", "[ OK ]"]
     {
       row(&rows, x);
     }
@@ -324,27 +328,25 @@ mod tests {
     press(&mut a, &[KeyCode::Char('s'), KeyCode::Char('g'), KeyCode::Char('d')]);
     assert_eq!(
       said(&a),
-      "Cannot delete alpine:latest: Containers made, frozen, loop, sick, healthy, old, failed, \
-       notes, shop-api-1 use it | Delete them first"
+      "Cannot delete alpine:latest is used by made, frozen, loop, sick, healthy, old, failed, \
+       notes, shop-api-1. Delete them first."
     );
-    let rows = screen(&mut a, 100);
-    row(&rows, "│  Containers made, frozen, loop, sick, healthy, old,      │");
-    row(&rows, "│  failed, notes, shop-api-1 use it ");
 
     // one of two tags: the image stays
-    press(&mut a, &[KeyCode::Esc, KeyCode::Down, KeyCode::Down, KeyCode::Char('d')]);
+    press(&mut a, &[KeyCode::Esc, KeyCode::Down, KeyCode::Down]);
+    assert!(screen(&mut a, 100)[23].ends_with("── ? | delete ──"));
+    press(&mut a, &[KeyCode::Char('d')]);
+    assert_eq!(
+      said(&a),
+      "Delete image? Only the tag demo/built:1 will be deleted: the image stays as \
+       demo/built:latest."
+    );
     let rows = screen(&mut a, 100);
-    for x in [
-      "╭─ Remove demo/built:1? ─",
-      " 21M ─╮",
-      "│  A tag of image 508cddbb8ee2 ",
-      "│  The image stays as demo/built:latest ",
-      "── enter delete | esc cancel ─╯",
-    ] {
+    for x in ["╭─ Delete image? ─", "[ Delete ]   [ No ]"] {
       row(&rows, x);
     }
 
-    assert!(!rows.concat().contains("cannot be undone"));
+    assert!(!rows.concat().contains("undone"));
 
     let Action::Job(job) = press(&mut a, &[KeyCode::Enter]) else { panic!() };
     assert_eq!(
@@ -355,15 +357,13 @@ mod tests {
 
     // its only tag, or none: the image goes, by its tag or its id
     press(&mut a, &[KeyCode::Up, KeyCode::Char('d')]);
-    let rows = screen(&mut a, 100);
-    row(&rows, "│  Image 85e6d0ef3fa6 ");
-    row(&rows, "│  This cannot be undone ");
+    assert_eq!(said(&a), "Delete image? busybox:musl will be deleted, freeing 3M.");
     assert_eq!(
       press(&mut a, &[KeyCode::Esc, KeyCode::Char('G'), KeyCode::Char('c')]),
       Action::Copy(names(&a)[6].clone())
     );
     press(&mut a, &[KeyCode::Char('d')]);
-    row(&screen(&mut a, 100), "╭─ Remove <none> 0123456789ab? ─");
+    assert_eq!(said(&a), "Delete image? <none> 0123456789ab will be deleted, freeing 50M.");
     let Action::Job(job) = press(&mut a, &[KeyCode::Enter]) else { panic!() };
     assert_eq!(job.what, What::RemoveImage(format!("sha256:{}", "0123456789abcdef".repeat(4))));
     assert_eq!(job.name, "<none> 0123456789ab");

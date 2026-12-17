@@ -149,8 +149,8 @@ impl Info {
 
     let mut state = vm.spans();
     match (vm, self.since.map(ui::span)) {
-      (Vm::Up, Some(x)) => state.push(dim(format!("  up {x}"))),
-      (Vm::Asleep, Some(x)) => state.push(dim(format!("  for {x}"))),
+      (Vm::Up, Some(x)) => state.push(text(format!("  up {x}"))),
+      (Vm::Asleep, Some(x)) => state.push(text(format!("  for {x}"))),
       _ => {}
     }
 
@@ -239,9 +239,9 @@ mod tests {
   use ratatui::crossterm::event::KeyCode;
   use ratatui::style::Modifier;
 
+  use super::super::Action;
   use super::super::tests::{app, cell_of, color_of, press, row, said, screen};
   use super::super::theme::{DIM, TEXT};
-  use super::super::{Action, Job, What};
   use super::*;
 
   #[test]
@@ -286,10 +286,10 @@ mod tests {
       assert_eq!(rows[2 + i].trim_end(), *x);
     }
 
-    assert!(rows[23].ends_with("── ? | space stop ──"), "{}", rows[23]);
+    assert!(rows[23].ends_with("──── ? ──"), "{}", rows[23]);
 
     // one hand with the info panel: its labels' case and faint, the column of its values
-    press(&mut a, &[KeyCode::Char('1'), KeyCode::Down, KeyCode::Char('i')]);
+    press(&mut a, &[KeyCode::Char('1'), KeyCode::Char('i')]);
     let panel = screen(&mut a, 100);
     assert_eq!(row(&panel, " Image ").find("alpine"), rows[2].find("● running"));
     let label = cell_of(&mut a, " Image ", "Image").style();
@@ -299,7 +299,7 @@ mod tests {
     assert!(cell_of(&mut a, "State ", "State").modifier.contains(Modifier::DIM));
     for (mark, text, want) in [
       ("State ", "●", Color::Green),
-      ("State ", "up 3h", DIM),
+      ("State ", "up 3h", TEXT),
       ("Proxy ", "none", DIM),
       ("Folder ", "/Users/me", FOLDER),
       ("Folder ", ", read-write", TEXT),
@@ -334,50 +334,21 @@ mod tests {
   }
 
   #[test]
-  fn starts_and_stops_the_vm() {
+  fn neither_starts_nor_stops_the_vm() {
     let mut a = app();
     press(&mut a, &[KeyCode::Char('5')]);
-    let stop = Job { what: What::StopVm, name: "the VM".into(), rows: vec!["0".into()] };
 
-    // it stops once asked, with what runs in it
-    assert_eq!(press(&mut a, &[KeyCode::Char(' ')]), Action::None);
-    assert_eq!(said(&a), "Stop the VM?: 8 running containers stop with it");
-    row(&screen(&mut a, 100), "── enter stop | esc cancel ─╯");
-    assert_eq!(
-      press(&mut a, &[KeyCode::Esc, KeyCode::Char(' '), KeyCode::Enter]),
-      Action::Job(stop.clone())
-    );
-    a.containers.clear();
-    press(&mut a, &[KeyCode::Char(' ')]);
-    assert_eq!(said(&a), "Stop the VM?: No container runs in it");
-    press(&mut a, &[KeyCode::Esc]);
-
-    // from any row; while it stops the state says so and takes no other
-    let keys = [KeyCode::Char('G'), KeyCode::Char(' '), KeyCode::Enter];
-    assert_eq!(press(&mut a, &keys), Action::Job(stop.clone()));
-    a.busy.insert("0".into(), stop.doing());
-    assert_eq!(screen(&mut a, 100)[2].trim_end(), " State     stopping…");
-    assert_eq!(press(&mut a, &[KeyCode::Char(' ')]), Action::None);
-    assert!(a.window.is_none());
-    a.busy.clear();
-
-    for (vm, hint, want) in [
-      (Vm::Stopped, "space start", Action::StartVm),
-      (Vm::Starting, "space stop", Action::Job(stop)),
-      // the key itself wakes it
-      (Vm::Asleep, "space wake", Action::None),
-    ] {
+    // the VM sleeps by itself and goes with `lodka stop`: no key here stops or starts it
+    for vm in [Vm::Up, Vm::Asleep, Vm::Starting, Vm::Stopped] {
       a.vm = vm;
-      assert!(screen(&mut a, 100)[23].contains(hint), "{hint}");
-      let got = press(&mut a, &[KeyCode::Char(' ')]);
-      let got = if a.window.is_some() { press(&mut a, &[KeyCode::Enter]) } else { got };
-      assert_eq!(got, want, "{vm:?}");
+      assert!(!screen(&mut a, 100)[23].contains("space"), "{vm:?}");
+      assert_eq!(press(&mut a, &[KeyCode::Char(' ')]), Action::None, "{vm:?}");
+      assert!(a.window.is_none());
     }
 
-    assert!(a.link.wanted);
-
     // the keys of the lists do nothing here
-    for key in ['r', 'd', 's', 'i', 'o', 'x', 'c', 'l'] {
+    a.vm = Vm::Up;
+    for key in ['r', 'd', 's', 'i', 'o', 'x', 'c'] {
       assert_eq!(press(&mut a, &[KeyCode::Char(key)]), Action::None, "{key}");
       assert!(a.window.is_none() && a.msg.content.is_empty());
     }
@@ -410,7 +381,7 @@ mod tests {
       assert_eq!(press(&mut a, &[KeyCode::Char('e')]), want, "{label}");
       let why = said(&a);
       assert_eq!(
-        why.starts_with("Cannot show ") && why.ends_with(": It is not there"),
+        why.starts_with("Cannot show ") && why.ends_with(" is not there."),
         ["Disk", "Settings"].contains(label),
         "{label}: {why}"
       );

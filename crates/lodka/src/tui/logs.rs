@@ -1,9 +1,8 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/lodka
 //! A container's logs over the screen: the last lines at once, new ones following while the view
 //! is at the end, older ones read as the view nears the first one it has; the colors a program
-//! wrote are kept in the terminal's own palette. The text starts at the screen's edge, so what
-//! the terminal selects over rows there has no blank before each. The view, its keys and its
-//! wrapping are those of the file viewer of vladkens/dudl (MIT License),
+//! wrote are kept in the terminal's own palette. The view, its keys and its wrapping are those
+//! of the file viewer of vladkens/dudl (MIT License),
 //! https://github.com/vladkens/dudl/blob/main/src/view.rs.
 
 use std::collections::VecDeque;
@@ -23,8 +22,8 @@ use ratatui::text::{Line, Span, StyledGrapheme};
 use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 
 use super::docker::{self, Docker, Entries, Entry, Stamp};
-use super::theme::{BORDER, dim, faint, text, warn};
-use super::widgets::{fit, hints, left, right, rule, shorten_end};
+use super::theme::{BORDER, TEXT, dim, faint, text, warn};
+use super::widgets::{fit, fmt_time, hints, left, right, rule, shorten_end};
 
 /// Lines asked of Docker when the logs open.
 const TAIL: usize = 1000;
@@ -225,6 +224,11 @@ pub struct Logs {
   follow: bool,
   /// `g` was the last move: the view goes on to the first line as the older ones come.
   home: bool,
+  /// A line longer than the screen goes on in the rows under it, else it is cut there.
+  wraps: bool,
+  /// Each line starts with the time Docker took it: a program's own time, if it writes one,
+  /// may be another.
+  times: bool,
 }
 
 /// The last `tail` entries Docker has of the logs of container `id`.
@@ -343,6 +347,8 @@ impl Logs {
       room: 80,
       follow: true,
       home: false,
+      wraps: true,
+      times: false,
     }
   }
 
@@ -460,7 +466,10 @@ impl Logs {
     let page = self.page.max(1) as isize;
     self.moved();
     match code {
-      KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => return true,
+      KeyCode::Esc => return true,
+      // the rows change: the view stays on its line
+      KeyCode::Char('w') => (self.wraps, self.wide, self.sub) = (!self.wraps, usize::MAX, 0),
+      KeyCode::Char('t') => (self.times, self.wide, self.sub) = (!self.times, usize::MAX, 0),
       KeyCode::Up | KeyCode::Char('k') => self.scroll(-1),
       KeyCode::Down | KeyCode::Char('j') => self.scroll(1),
       KeyCode::PageUp => self.scroll(-page),
@@ -514,8 +523,12 @@ impl Logs {
       self.wide = self.room;
     }
 
+    if !self.wraps {
+      return 1;
+    }
+
     if self.text.rows[i].height == 0 {
-      self.text.rows[i].height = wrap(&self.text.rows[i].line, self.room, usize::MAX).len();
+      self.text.rows[i].height = wrap(&self.line(i), self.room, usize::MAX).len();
     }
 
     self.text.rows[i].height
@@ -555,13 +568,34 @@ impl Logs {
     }
   }
 
+  /// Line `i` as it shows: after its time, when the times show.
+  fn line(&self, i: usize) -> Line<'static> {
+    let held = &self.text.rows[i];
+    if !self.times {
+      return held.line.clone();
+    }
+
+    let (at, nanos) = held.at;
+    let mut spans = vec![dim(format!("{}.{:03} ", fmt_time(at, true), nanos / 1_000_000))];
+    spans.extend(held.line.spans.iter().cloned());
+    Line::from(spans)
+  }
+
   /// The rows from row `sub` of line `top` on, a page at most, and the line after the last.
   fn screen(&self) -> (Vec<Line<'static>>, usize) {
     let (mut out, mut i) = (vec![], self.top);
     while out.len() < self.page && i < self.text.rows.len() {
       let skip = if i == self.top { self.sub } else { 0 };
-      let rows = wrap(&self.text.rows[i].line, self.room, skip + self.page - out.len());
-      out.extend(rows.into_iter().skip(skip).map(Line::from));
+      let line = self.line(i);
+      match self.wraps {
+        true => {
+          let rows = wrap(&line, self.room, skip + self.page - out.len());
+          out.extend(rows.into_iter().skip(skip).map(Line::from));
+        }
+        // the screen cuts it
+        false => out.push(line),
+      }
+
       i += 1;
     }
 
@@ -573,8 +607,7 @@ impl Logs {
     let area = f.area();
     let full = usize::from(area.width);
     let block = rule();
-    // the text from the screen's edge, the last column the thumb's
-    let inner = Rect { x: area.x, width: area.width.saturating_sub(1), ..block.inner(area) };
+    let inner = block.inner(area);
     self.page = usize::from(inner.height).max(1);
     self.room = usize::from(inner.width);
     self.settle();
@@ -599,10 +632,9 @@ impl Logs {
     };
 
     // narrow, the keys but the last give way to where the view is, then that to the last key
-    let mut keys = match self.follow {
-      true => vec![("esc", "close")],
-      false => vec![("G", "end"), ("esc", "close")],
-    };
+    let mut keys = vec![("t", "time"), ("w", "wrap")];
+    keys.extend((!self.follow).then_some(("G", "end")));
+    keys.push(("esc", "close"));
 
     let room = |keys: &[(&'static str, &'static str)]| {
       full.saturating_sub(9 + hints(keys).iter().map(Span::width).sum::<usize>())
@@ -635,8 +667,7 @@ impl Logs {
       f.render_widget(Line::from(dim(why)).centered(), mid);
     }
 
-    // the thumb alone, in the lines held: a blank in a color, which adds no character to the
-    // text the terminal selects over it
+    // over the right border: the thumb alone, in the lines held
     let (last, _) = self.last();
     if last > 0 && self.page >= 3 {
       let mut state = ScrollbarState::new(last + 1).position(self.top);
@@ -644,8 +675,9 @@ impl Logs {
         .begin_symbol(None)
         .end_symbol(None)
         .track_symbol(None)
-        .thumb_symbol(" ")
-        .thumb_style(Style::new().bg(BORDER));
+        .thumb_symbol("┃")
+        .style(BORDER)
+        .thumb_style(TEXT);
       let rows = Rect { y: inner.y, height: inner.height, ..area };
       f.render_stateful_widget(bar, rows, &mut state);
     }
@@ -804,7 +836,8 @@ mod tests {
 
   use super::super::docker::tests::{Fake, fake, json, logged, recorded};
   use super::super::tests::{click, color_of, linked, press, screen, settle};
-  use super::super::{Action, App, Msg};
+  use super::super::theme::DIM;
+  use super::super::{Action, App, Msg, Tab};
   use super::*;
 
   /// A view on `rx` with no Docker behind, its last lines read.
@@ -1051,7 +1084,7 @@ mod tests {
     failed(&mut x);
     x.pump();
     assert!(x.failed.is_none() && matches!(x.older, Older::Failed));
-    assert!(shown(&mut x, 40, 7)[6].starts_with("── lines 1–1 of 1+ ──"));
+    assert_eq!(shown(&mut x, 40, 7)[6], "── lines 1–1 of 1+ ─ wrap | esc close ──");
     x.scroll(-1);
     x.pump();
     assert!(matches!(x.older, Older::Asked(_)));
@@ -1069,23 +1102,26 @@ mod tests {
       rows[0].starts_with("── web · ○ exited 3d ──")
         && rows[0].ends_with(&format!("v{} ──", env!("CARGO_PKG_VERSION")))
     );
-    assert!(rows[1].starts_with("line 91 ") && rows[10].starts_with("line 100 "), "{rows:#?}");
+    assert!(rows[1].starts_with(" line 91 ") && rows[10].starts_with(" line 100 "), "{rows:#?}");
     assert!(rows[11].starts_with("── lines 91–100 of 100 ──"), "{}", rows[11]);
-    assert!(rows[11].ends_with("── esc close ──"), "{}", rows[11]);
-    // the thumb in the last column: a color, no character for a selection to take
-    let buf = drawn(&mut x, 60, 12);
-    assert!((1..11).any(|y| buf[(59, y)].bg == BORDER) && buf[(59, 10)].symbol() == " ");
+    assert!(rows[11].ends_with("── time | wrap | esc close ──"), "{}", rows[11]);
+    // the thumb over the right border, at the end
+    let thumb = |x: &mut Logs| {
+      let buf = drawn(x, 60, 12);
+      (1..11).filter(|&y| buf[(59, y)].symbol() == "┃").collect::<Vec<u16>>()
+    };
+    assert_eq!(thumb(&mut x), [10]);
 
     // new lines move the view while it is at the end
     feed(&mut x, b"line 101\n");
-    assert!(shown(&mut x, 60, 12)[10].starts_with("line 101 "));
+    assert!(shown(&mut x, 60, 12)[10].starts_with(" line 101 "));
 
     // a move up stops it; the lines that come wait below, `G` is the way back to them
     assert!(!x.handle_key(KeyCode::Up) && !x.follow);
     feed(&mut x, b"line 102\nline 103\n");
     let rows = shown(&mut x, 60, 12);
-    assert!(rows[1].starts_with("line 91 ") && rows[11].starts_with("── lines 91–100 of 103 ──"));
-    assert!(rows[11].ends_with("── G end | esc close ──"), "{}", rows[11]);
+    assert!(rows[1].starts_with(" line 91 ") && rows[11].starts_with("── lines 91–100 of 103 ──"));
+    assert!(rows[11].ends_with("── time | wrap | G end | esc close ──"), "{}", rows[11]);
     for (key, top) in [
       (KeyCode::Char('k'), 90),
       (KeyCode::PageUp, 80),
@@ -1097,7 +1133,7 @@ mod tests {
     ] {
       assert!(!x.handle_key(key));
       assert!(
-        shown(&mut x, 60, 12)[1].starts_with(&format!("line {top} ")) && !x.follow,
+        shown(&mut x, 60, 12)[1].starts_with(&format!(" line {top} ")) && !x.follow,
         "{key:?}"
       );
     }
@@ -1105,25 +1141,61 @@ mod tests {
     // `G`, or a move down to the end, follows again
     x.handle_key(KeyCode::Char('G'));
     feed(&mut x, b"line 104\n");
-    assert!(shown(&mut x, 60, 12)[10].starts_with("line 104 ") && x.follow);
+    assert!(shown(&mut x, 60, 12)[10].starts_with(" line 104 ") && x.follow);
     x.scroll(-3);
-    assert!(shown(&mut x, 60, 12)[10].starts_with("line 101 ") && !x.follow);
+    assert!(shown(&mut x, 60, 12)[10].starts_with(" line 101 ") && !x.follow);
     x.scroll(3);
     feed(&mut x, b"line 105\n");
-    assert!(shown(&mut x, 60, 12)[10].starts_with("line 105 ") && x.follow);
+    assert!(shown(&mut x, 60, 12)[10].starts_with(" line 105 ") && x.follow);
     x.handle_key(KeyCode::PageDown);
     assert!(x.follow);
 
-    // back to the list
-    for key in [KeyCode::Esc, KeyCode::Left, KeyCode::Char('h')] {
-      assert!(x.handle_key(key), "{key:?}");
-    }
-
-    for key in
-      [KeyCode::Right, KeyCode::Enter, KeyCode::Char('d'), KeyCode::Char(' '), KeyCode::Char('?')]
-    {
+    // back to the list with Esc alone, which `q` is here
+    assert!(x.handle_key(KeyCode::Esc));
+    for key in [
+      KeyCode::Left,
+      KeyCode::Char('h'),
+      KeyCode::Right,
+      KeyCode::Char('l'),
+      KeyCode::Enter,
+      KeyCode::Char('d'),
+      KeyCode::Char(' '),
+      KeyCode::Char('?'),
+    ] {
       assert!(!x.handle_key(key), "{key:?}");
     }
+  }
+
+  #[test]
+  fn shows_times_and_unwraps_on_a_key() {
+    let mut x = view(mpsc::sync_channel(1).1);
+    let (one, two) = (1_797_312_543, 1_797_312_544);
+    x.take(&[(Some((one, 5_000_000)), b"one\n".to_vec()), (Some((two, 0)), b"two\n".to_vec())]);
+    let rows = shown(&mut x, 40, 6);
+    assert_eq!((rows[1].trim_end(), rows[2].trim_end()), (" one", " two"));
+
+    // `t`: the time Docker took each line at, dim, to the millisecond, in the Mac's zone
+    x.handle_key(KeyCode::Char('t'));
+    let rows = shown(&mut x, 40, 6);
+    assert_eq!(rows[1].trim_end(), format!(" {}.005 one", fmt_time(one, true)));
+    assert_eq!(rows[2].trim_end(), format!(" {}.000 two", fmt_time(two, true)));
+    let buf = drawn(&mut x, 40, 6);
+    assert_eq!((buf[(1, 1)].fg, buf[(25, 1)].fg), (DIM, Color::Reset));
+    x.handle_key(KeyCode::Char('t'));
+    assert_eq!(shown(&mut x, 40, 6)[1].trim_end(), " one");
+
+    // `w`: a long line is cut at the edge instead of wrapped, and again
+    let long = "GET /orders/1 200 took a long while to answer";
+    let mut x = logs(format!("short\n{long}\nlast\n").as_bytes());
+    let lines = |x: &mut Logs| -> Vec<String> {
+      let rows = shown(x, 23, 5);
+      rows[1..4].iter().map(|x| x.trim_end_matches([' ', '┃']).to_string()).collect()
+    };
+    assert_eq!(lines(&mut x), [" took a long while to", " answer", " last"]);
+    x.handle_key(KeyCode::Char('w'));
+    assert_eq!(lines(&mut x), [" short", " GET /orders/1 200 too", " last"]);
+    x.handle_key(KeyCode::Char('w'));
+    assert_eq!(lines(&mut x), [" took a long while to", " answer", " last"]);
   }
 
   #[test]
@@ -1131,7 +1203,7 @@ mod tests {
     let mut x =
       logs(b"short\n\x1b[31mGET /orders/1 200 took a long while to answer\x1b[0m\nlast\n");
     let rows = shown(&mut x, 23, 8);
-    let want = ["short", "GET /orders/1 200", "took a long while to", "answer", "last"];
+    let want = [" short", " GET /orders/1 200", " took a long while to", " answer", " last"];
     for (i, line) in want.iter().enumerate() {
       assert_eq!(rows[1 + i].trim_end(), *line);
     }
@@ -1141,20 +1213,22 @@ mod tests {
     let low = shown(&mut x, 34, 8).remove(7);
     assert_eq!(low, "── lines 1–3 of 3 ─── esc close ──");
     let low = shown(&mut x, 48, 8).remove(7);
-    assert!(low.starts_with("── lines 1–3 of 3 ──") && low.ends_with("─ esc close ──"));
+    assert!(
+      low.starts_with("── lines 1–3 of 3 ──") && low.ends_with("── time | wrap | esc close ──")
+    );
     assert_eq!(x.text.rows[1].line.spans[0].style.fg, Some(Color::Red));
 
     // rows scroll one by one into a wrapped line; the end stays at the bottom
     let rows = shown(&mut x, 23, 4);
-    assert!(rows[1].starts_with("answer ") && rows[2].starts_with("last "), "{rows:#?}");
+    assert!(rows[1].starts_with(" answer ") && rows[2].starts_with(" last "), "{rows:#?}");
     x.handle_key(KeyCode::Up);
     let rows = shown(&mut x, 23, 4);
     assert!(
-      rows[1].starts_with("took a long while to") && rows[2].starts_with("answer "),
+      rows[1].starts_with(" took a long while to") && rows[2].starts_with(" answer "),
       "{rows:#?}"
     );
     x.handle_key(KeyCode::Char('g'));
-    assert!(shown(&mut x, 23, 4)[1].starts_with("short "));
+    assert!(shown(&mut x, 23, 4)[1].starts_with(" short "));
 
     // tiny and empty, nothing breaks
     for (w, h) in [(1, 1), (3, 2), (8, 3)] {
@@ -1183,7 +1257,7 @@ mod tests {
     let mut tty = Logs::open(&f.docker, "tty", "notes").unwrap();
     pump(&mut tty, 0);
     let rows = shown(&mut tty, 60, 14);
-    assert_eq!((rows[1].trim_end(), rows[11].trim_end()), ("note 1", "note 11"));
+    assert_eq!((rows[1].trim_end(), rows[11].trim_end()), (" note 1", " note 11"));
     assert!(rows[13].starts_with("── lines 1–11 of 11 ──") && tty.ended);
     assert_eq!(tty.text.rows[0].line.spans[0].style.fg, Some(Color::Green));
     assert_eq!(tty.text.rows[10].at, (1_797_312_543, 111_039_254));
@@ -1241,7 +1315,7 @@ mod tests {
 
     // the last lines at once, the view at their end; Docker may have more
     let rows = shown(&mut x, 60, 12);
-    assert!(rows[1].starts_with("line 2491 ") && rows[10].starts_with("line 2500 "), "{rows:#?}");
+    assert!(rows[1].starts_with(" line 2491 ") && rows[10].starts_with(" line 2500 "), "{rows:#?}");
     assert!(rows[11].starts_with("── lines 991–1000 of 1000+ ──"), "{}", rows[11]);
     x.pump();
     let both = "stdout=1&stderr=1&timestamps=1&tail=1000";
@@ -1250,21 +1324,21 @@ mod tests {
     // near the first line the ones before it are read, as many again as are held; the view
     // stays on its lines
     x.scroll(-985);
-    assert!(shown(&mut x, 60, 12)[1].starts_with("line 1506 "));
+    assert!(shown(&mut x, 60, 12)[1].starts_with(" line 1506 "));
     pump(&mut x, 2000);
     let rows = shown(&mut x, 60, 12);
     assert!(
-      rows[1].starts_with("line 1506 ") && rows[11].starts_with("── lines 1006–1015 of 2000+ ──")
+      rows[1].starts_with(" line 1506 ") && rows[11].starts_with("── lines 1006–1015 of 2000+ ──")
     );
     assert_eq!(asked(&f)[2], "stdout=1&stderr=1&timestamps=1&tail=2000");
     assert!(!x.follow && text(&x)[0] == "line 501" && text(&x)[1999] == "line 2500");
 
     // `g` goes to the first line Docker has, through those that come meanwhile
     x.handle_key(KeyCode::Char('g'));
-    assert!(shown(&mut x, 60, 12)[1].starts_with("line 501 "));
+    assert!(shown(&mut x, 60, 12)[1].starts_with(" line 501 "));
     pump(&mut x, 2500);
     let rows = shown(&mut x, 60, 12);
-    assert!(rows[1].starts_with("line 1 ") && rows[11].starts_with("── lines 1–10 of 2500 ──"));
+    assert!(rows[1].starts_with(" line 1 ") && rows[11].starts_with("── lines 1–10 of 2500 ──"));
     assert_eq!(asked(&f)[3], "stdout=1&stderr=1&timestamps=1&tail=4000");
 
     // Docker has no more: it is not asked again
@@ -1314,27 +1388,23 @@ mod tests {
     let (mut a, f) = linked(recorded(), t);
     f.wait_open(1);
 
-    // `→` on a container: its logs over the screen, on a connection of their own
-    press(&mut a, &[KeyCode::Down, KeyCode::Right]);
+    // Enter on a container: its logs over the screen, on a connection of their own
+    press(&mut a, &[KeyCode::Enter]);
     assert!(a.logs.is_some());
     settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.text.rows.len() >= 10));
     f.wait_open(2);
     let rows = screen(&mut a, 100);
     assert!(rows[0].starts_with("── shop-api-1 · ● up now ──"), "{}", rows[0]);
-    assert!(rows[1].starts_with("GET /orders/"), "{}", rows[1]);
-    assert!(rows[23].ends_with("── esc close ──"), "{}", rows[23]);
+    assert!(rows[1].starts_with(" GET /orders/"), "{}", rows[1]);
+    assert!(rows[23].ends_with("── time | wrap | esc close ──"), "{}", rows[23]);
     assert_eq!(color_of(&mut a, "shop-api-1", "●"), Color::Green);
 
-    // its keys move in it; the tabs' keys wait, `q` quits
-    assert_eq!(
-      press(
-        &mut a,
-        &[KeyCode::Char('2'), KeyCode::Char('d'), KeyCode::Char(' '), KeyCode::Char('?')]
-      ),
-      Action::None
-    );
-    assert!(a.logs.is_some() && a.window.is_none() && !a.help);
-    assert_eq!(press(&mut a, &[KeyCode::Char('q')]), Action::Quit);
+    // its keys move in it; the tabs' keys and the arrows to the sides do nothing
+    let keys = [KeyCode::Char('2'), KeyCode::Char('d'), KeyCode::Char(' '), KeyCode::Char('?')];
+    assert_eq!(press(&mut a, &keys), Action::None);
+    let keys = [KeyCode::Left, KeyCode::Char('h'), KeyCode::Right, KeyCode::Char('l')];
+    assert_eq!(press(&mut a, &keys), Action::None);
+    assert!(a.logs.is_some() && a.window.is_none() && !a.help && a.tab == Tab::Containers);
 
     // the mouse is the terminal's there, which selects text as anywhere: a button that still
     // comes does nothing. A window over the logs takes its clicks
@@ -1346,19 +1416,19 @@ mod tests {
       assert_eq!(click(&mut a, kind, at), Action::None);
     }
 
-    a.refuse("Cannot stop", "shop-web-1", "no".into());
+    a.refuse("Cannot stop", "shop-web-1: no".into());
     assert!(!a.lends());
     screen(&mut a, 100);
     let ok = a.hits.answers[0].as_position();
     assert_eq!(click(&mut a, down, ok), Action::None);
     assert!(a.window.is_none() && a.lends());
 
-    // closed, its connection is: only the events hold Docker
-    for close in [KeyCode::Esc, KeyCode::Left, KeyCode::Char('h'), KeyCode::Char('р')] {
-      press(&mut a, &[close]);
+    // Esc or `q` closes it, and its connection: only the events hold Docker
+    for close in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('й')] {
+      assert_eq!(press(&mut a, &[close]), Action::None);
       assert!(a.logs.is_none() && !a.lends(), "{close:?}");
       f.wait_open(1);
-      press(&mut a, &[KeyCode::Char('l')]);
+      press(&mut a, &[KeyCode::Enter]);
       settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.read));
       f.wait_open(2);
     }
@@ -1369,11 +1439,8 @@ mod tests {
     assert!(screen(&mut a, 100)[0].starts_with("── shop-api-1 · removed ──"));
     press(&mut a, &[KeyCode::Esc]);
 
-    // a project has none, nor the other tabs
-    press(
-      &mut a,
-      &[KeyCode::Char('g'), KeyCode::Right, KeyCode::Enter, KeyCode::Char('2'), KeyCode::Right],
-    );
+    // the other tabs have none, and `→` opens nothing
+    press(&mut a, &[KeyCode::Char('2'), KeyCode::Enter, KeyCode::Char('1'), KeyCode::Right]);
     assert!(a.logs.is_none());
   }
 
@@ -1382,7 +1449,7 @@ mod tests {
     let t = Instant::now();
     let (mut a, f) = linked(recorded(), t);
     f.hold.store(false, Ordering::SeqCst);
-    press(&mut a, &[KeyCode::Down, KeyCode::Right]);
+    press(&mut a, &[KeyCode::Enter]);
     settle(&mut a, t, |a| a.logs.as_ref().is_some_and(|x| x.ended));
     let streams = |f: &Fake| asked(f).iter().filter(|x| x.ends_with("&follow=1")).count();
     assert_eq!((streams(&f), asked(&f).len()), (1, 2));
