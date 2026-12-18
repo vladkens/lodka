@@ -1,3 +1,31 @@
+## v0.5.0 – 2026-12-18
+
+### Features
+
+- Added a terminal UI: `lodka` with no command opens your containers with their logs, environment and processes, compose projects to start, stop or delete whole, images with their layers, volumes, and what fills the VM's disk (#68, #70, #71, #72, #73)
+- Added `host.docker.internal` in containers and builds: it reaches servers on the Mac's localhost, as on Docker Desktop (#51)
+- Added UDP ports: a UDP port a container publishes answers on the Mac's localhost (#52)
+- Added the Mac's SSH agent in containers, where Docker Desktop puts it, so private git clones and devcontainers work without copying keys (#53)
+- Added Swarm services, WireGuard in containers, and NFS and SMB volumes (#66)
+- Added the Mac's system proxy, with its bypass list, for Docker's pulls, pushes and builds (#67)
+
+### Fixes
+
+- Fixed registry mirrors, insecure registries and the Mac's root certificates being lost after a stop or a sleep (#50)
+- Fixed ports on the Mac's own network address, and Docker's socket for non-root users in containers (#56)
+- Fixed pulls failing after moving from Docker Desktop, whose sign-in helper is gone, and compose and buildx from Homebrew not being found (#55)
+- Fixed containers' clocks lagging up to 30 s behind after the Mac wakes, and a VM asleep through `brew upgrade` failing to wake (#58)
+- Fixed `docker exec` making world-writable files and folders since Docker 29.6 (#65)
+
+### Improvements
+
+- Improved writes of many files into the Mac's folders: a big tarball unpacks 12% faster, a big git clone 7% (#63)
+- The VM's disk is kept out of Time Machine, as Docker Desktop's is (#56)
+
+**Full Changelog**: https://github.com/vladkens/lodka/compare/v0.4.0...v0.5.0
+
+---
+
 ## v0.4.0 – 2026-12-12
 
 ### Features

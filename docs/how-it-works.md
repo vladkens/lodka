@@ -6,6 +6,9 @@
 - The Mac's folders: virtio-fs, served from macOS files on the vCPU's own thread. Edits on the Mac
   reach the guest's caches and inotify in containers. A file is found again by its inode, or on a
   volume that can't turn an inode into a path (exFAT, FAT) by the path the guest found it at.
+  A file the guest wrote is closed on a thread of its own, so the guest's `close()` doesn't wait
+  for macOS. A file the guest made itself has no capability to look up, so its first write asks
+  macOS nothing.
 - Memory: guest RAM in 2 MiB pieces, then 64 KiB once given back; the guest reports the memory it
   frees (free page reporting), and the VMM gives whole pieces back to macOS at once. Idle, the
   guest trims its page cache down to 128 MiB. Its kernel reserves little at boot (a 1 MiB bounce
@@ -36,6 +39,15 @@
   containers mount (Testcontainers). As the VM stops, dockerd gets up to 90 s, as systemd gives
   it, to stop the containers within their stop timeouts; a second `lodka stop` waits for the
   first, and only `--force` cuts it short.
+- dockerd starts containerd through a small wrapper that sets umask 0022, as Docker's packages
+  do on Linux. dockerd clears its own umask since Docker 29.6, and `docker exec` processes take
+  containerd's, so the files they make are 644 and their folders 755.
+- The Mac's proxy: dockerd's own traffic (pulls, pushes, a build's image fetches) goes through a
+  small proxy lodka runs on the Mac, set as `proxies` in dockerd's daemon.json. For each request
+  it asks macOS where the URL goes, as Safari would: to the HTTP or HTTPS proxy set in System
+  Settings, or straight for a host on its bypass list. So a proxy turned on or off counts from
+  the next request, with no restart. A proxy in the user's daemon.json wins; a PAC file or a
+  SOCKS proxy is not followed.
 - `lodka-guest` is also dockerd's userland proxy: for each port Docker publishes, TCP or UDP,
   lodka listens on the Mac before the container starts, or `docker run` fails with why, as on
   Docker Desktop. For a TCP port it is the proxy, in place of docker-proxy: idle, one thread and
@@ -46,6 +58,9 @@
   the container the proxy names. An address the Mac hasn't, or a port below 1024 there, which
   only root may take on one address, fails `docker run`.
 - Sleep: once nothing of the person's runs in the guest (a container, `docker exec`, a build, a `lodka ssh` session), no Docker API connection is open and no container would start with dockerd (`--restart always`, even stopped), for the time `sleep` sets, the guest powers off. `lodka _vm` stays, holding the VM's lock, its disk and Docker's socket, whose next connection waits in the socket's queue while the VM boots again in the same process. `lodka ssh` and `lodka start` wake it that way, `lodka status` doesn't. What the guest kept in memory goes, as at a stop. The process runs again by the path `lodka start` was run by, so after `brew upgrade` the VM sleeps and wakes as the new version, which it signs first, as `lodka start` would.
+- The terminal UI talks to dockerd over the same socket as the Docker CLI. With no container
+  running, it closes its connection a minute after the last key, so the VM still sleeps, and the
+  next key opens it again.
 - Time: the guest's clock stands still while the Mac sleeps. lodka sends it the Mac's time every 30 s, and within 2 s of a wake: it looks every 2 s whether the Mac's clock moved on more than its monotonic one, which stops in sleep too. The guest steps its clock when it is off by half a second or more, and slews a smaller gap.
 - Out of memory in the guest, the kernel kills any container's or `lodka ssh` session's process
   before dockerd and what it starts (containerd, the shims, the proxies, a build's RUN steps):
@@ -53,7 +68,8 @@
   -1000; PID 1 it never kills.
 
 Files, by the XDG Base Directory spec: settings in `~/.config/lodka/lodka.conf`, dockerd's in
-`daemon.json` next to it (root CAs and registries' certificates are the Docker CLI's, in
+`daemon.json` next to it, the terminal UI's choices (the logs' wrap and times, each tab's sort)
+in `ui.conf` there too (root CAs and registries' certificates are the Docker CLI's, in
 `~/.docker/certs.d`), the disk and SSH
 key in `~/.local/share/lodka`, logs (`lodka.log`, `console.log`), the Docker socket and the SSH
 agent's path in `~/.local/state/lodka`. lodka.conf holds only what the user chose: lines written by hand, and
