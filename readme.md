@@ -10,7 +10,7 @@
 
 </div>
 
-lodka runs Docker on your Mac in a small Linux VM, as Docker Desktop, OrbStack and Colima do. It's free and open, starts in under a second and reads your folders faster than any of them. When nothing runs, the VM sleeps and gives its memory back to the Mac.
+lodka runs Docker on your Mac in a small Linux VM, as Colima, Docker Desktop and OrbStack do. It's free and open, starts in under a second and reads your folders faster than any of them. When nothing runs, the VM sleeps and gives its memory back to the Mac.
 
 ```sh
 brew install vladkens/tap/lodka docker docker-compose docker-buildx
@@ -20,9 +20,9 @@ docker run --rm hello-world   # then the docker commands you know
 
 ## 🌟 Features
 
-- ⚡ **Up in under a second**; `git status` in your folders 5× faster than in OrbStack
-- 🔁 **Live reload just works**: dev servers in containers see every save on the Mac
-- 💤 **Sleeps when idle**: 2 MB on the Mac, woken by the next `docker` command
+- ⚡ **Up in under a second**; `git status` in your folders 20× faster than in Colima
+- 🔁 **Live reload just works**: dev servers in containers see every save on the Mac; in Colima they don't
+- 💤 **Sleeps when idle**: 2 MB on the Mac against Colima's 1.2 GB, woken by the next `docker` command
 - 📂 Your home in the VM at the same path: `docker run -v "$PWD:/app"` just works
 - 🔒 **No `~/Library` or `~/.ssh` in the VM**: keychains, cookies and keys stay on the Mac
 - 🔌 Containers' ports on `localhost`; `host.docker.internal` is the Mac's `localhost`
@@ -147,24 +147,24 @@ docker run --rm -v /run/host-services/ssh-auth.sock:/run/host-services/ssh-auth.
 
 It's the agent of the shell that ran `lodka start`: 1Password's or Secretive's, if your shell uses it.
 
-## ⚖️ Compared to Docker Desktop, OrbStack, Colima and Kiri
+## ⚖️ Compared to Colima, Docker Desktop, OrbStack and Kiri
 
-Docker Desktop and OrbStack are apps with a window, paid for work in a company (Docker Desktop in bigger ones). Colima is free and open, but slow in your folders, and dev servers in it miss your saves. Kiri is free too, with an engine of its own in place of Docker's.
+Colima is free and open, but slow in your folders, and dev servers in it miss your saves. Docker Desktop and OrbStack are apps with a window, paid for work in a company (Docker Desktop in bigger ones). Kiri is free too, with an engine of its own in place of Docker's.
 
 Each VM with 4 CPUs and 8 GiB, alone on a MacBook Pro M2 with 24 GB, medians of 3 rounds:
 
 | VM | `git status` | `npm ci` | `git clone` | `docker build` | `docker run` | Start | Idle memory |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | **lodka** | **47ms** | 1.34s | 37.3s | **7.2s** | 146ms | 0.7s | **2MB** |
-| [OrbStack](https://orbstack.dev) | 243ms | **1.19s** | **32.9s** | 7.8s | 217ms | 0.8s | 472MB |
 | [Colima](https://github.com/abiosoft/colima) | 1069ms | 2.43s | 82.1s | 7.3s | 138ms | 9.0s | 1182MB |
 | [Docker Desktop](https://www.docker.com/products/docker-desktop/) | 75ms | 1.61s | 39.2s | 7.3s | 130ms | 2.0s | 1177MB |
+| [OrbStack](https://orbstack.dev) | 243ms | **1.19s** | **32.9s** | 7.8s | 217ms | 0.8s | 472MB |
 | [Kiri](https://github.com/libracoder/kiri) | 739ms | 2.64s | 77.9s | 7.3s | **48ms** | **0.7s** | 14MB |
 | lodka against the best other | 1.6× faster | 13% slower | 13% slower | the same | 3.1× slower | the same | 7.0× less |
 
 - The first three run in a Mac folder a container mounts: kubernetes (32 thousand files), 489 npm packages, llvm-project (195 thousand files)
 - Idle memory is after 5 min with no containers, when lodka and Kiri have put the VM to sleep; with one container running, lodka takes 404 MB, Kiri 374 MB
-- Live reload with FastAPI and vite in containers: lodka misses no save and reloads as fast as OrbStack, Docker Desktop and Kiri, about twice as fast as OrbStack after a `git checkout`; Colima misses every save
+- Live reload with FastAPI and vite in containers: Colima misses every save; lodka misses none and reloads as fast as Docker Desktop, OrbStack and Kiri, about twice as fast as OrbStack after a `git checkout`
 
 Versions, the method and more measures: [docs/benchmarks.md](docs/benchmarks.md). How lodka works inside: [docs/how-it-works.md](docs/how-it-works.md).
 
