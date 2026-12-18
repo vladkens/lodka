@@ -10,137 +10,102 @@
 
 </div>
 
-lodka runs Docker on your Apple silicon Mac. Containers need Linux, so every Docker for Mac runs
-a small Linux VM; lodka is a free, open one, up in about a second from the terminal, with fast
-shared folders and light when idle: an alternative to Docker Desktop, OrbStack and Colima.
+lodka runs Docker on your Mac in a small Linux VM, as Docker Desktop, OrbStack and Colima do. It's free and open, starts in under a second and reads your folders faster than any of them. When nothing runs, the VM sleeps and gives its memory back to the Mac.
 
 ```sh
 brew install vladkens/tap/lodka docker docker-compose docker-buildx
-lodka start                   # Docker is up in about a second
+lodka start                   # Docker is up in a second
 docker run --rm hello-world   # then the docker commands you know
 ```
 
 ## 🌟 Features
 
-- ⚡ **Up in about a second**; `git status` in your folders 5× faster than in OrbStack
-- 🔁 **Live reload just works**: dev servers in containers see your saves on the Mac at once
-- 📂 **Your home in the VM** at the same path: `docker run -v "$PWD:/app"` just works
-- 🔒 **No `~/Library` or `~/.*` in the VM**; read-only folders even its root can't change
-- 🧠 **Light when idle**: about 1% of one core and 0.4 GB; freed memory goes back to the Mac
-- 🔌 Containers' ports on `localhost`; the VM's own address (new each start) reachable too
-- 🏠 `host.docker.internal` in containers and builds is the Mac's `localhost`, every port
-- 🌐 Pulls and pushes through the Mac's proxy and its bypass list, with no hand edits
-- 🧬 x86-64 images (`--platform linux/amd64`) run through the Mac's own Rosetta
-- 🧩 Swarm services on published ports, WireGuard in containers, NFS and SMB volumes
-- 💾 Docker's data on a sparse disk that gives freed space back to the Mac
-- 🪶 A small guest: a kernel with only what Docker needs and a read-only erofs root
-- 🦀 One Rust binary with its own VMM on Hypervisor.framework, no QEMU
-- 🔑 `lodka ssh` into the VM as root, with a key lodka makes
+- ⚡ **Up in under a second**; `git status` in your folders 5× faster than in OrbStack
+- 🔁 **Live reload just works**: dev servers in containers see every save on the Mac
+- 💤 **Sleeps when idle**: 2 MB on the Mac, woken by the next `docker` command
+- 📂 Your home in the VM at the same path: `docker run -v "$PWD:/app"` just works
+- 🔒 **No `~/Library` or `~/.ssh` in the VM**: keychains, cookies and keys stay on the Mac
+- 🔌 Containers' ports on `localhost`; `host.docker.internal` is the Mac's `localhost`
+- 🔑 The Mac's SSH agent in containers, for private git clones without copying keys
+- 🧬 x86-64 images (`--platform linux/amd64`) through the Mac's own Rosetta
+- 🌐 Pulls and pushes through the Mac's proxy, with no hand edits
+- 🧩 Swarm, WireGuard in containers, NFS and SMB volumes
 - 🖥️ A terminal UI on `lodka` alone: compose projects, logs, image layers, the disk
+- 🦀 One Rust binary with its own VMM on Hypervisor.framework, no QEMU
 
 Requires a Mac with Apple silicon on macOS 26 or later.
 
 ## 📥 Installation
 
+Install with [Homebrew](https://brew.sh/), with the Docker CLI if you have none yet:
+
 ```sh
 brew install vladkens/tap/lodka
-# the Docker CLI, if you have none yet, with compose and buildx
 brew install docker docker-compose docker-buildx
 ```
 
-Or from the sources:
+<details>
+<summary>Build from the sources</summary>
+
+The guest is built in a container, so OrbStack or Colima must be running:
 
 ```sh
 git clone https://github.com/vladkens/lodka && cd lodka
-make build images    # the guest is built in a container: OrbStack or Colima running
+make build images
 cp target/release/lodka /usr/local/bin/ && mkdir -p /usr/local/share/lodka
 cp guest/out/Image guest/out/rootfs.img /usr/local/share/lodka/
 ```
 
-lodka signs itself ad hoc with the hypervisor and virtualization entitlements the first time it
-starts the VM.
+</details>
 
 ## 🚀 Usage
 
 ```sh
 lodka start                        # 2 CPUs, 4 GiB memory, 64 GiB disk
-lodka start --cpus 6 --memory 8    # more for big builds; sizes are kept for the next start
+lodka start --cpus 6 --memory 8    # more for big builds, kept for the next start
 docker run --rm -p 8080:80 nginx   # http://localhost:8080
 lodka ssh                          # a root shell in the VM, in this folder if it's shared
-lodka ssh -- uname -a              # a command there
-lodka status
+lodka status                       # the VM, its folders and Docker's socket
 lodka stop
-lodka delete                       # the disk with all images, containers and volumes; sizes too
 lodka                              # the terminal UI
 ```
 
-`lodka help` lists the commands. `lodka start` makes `lodka` Docker's current context, so
-`docker` in every shell talks to the VM.
+`lodka start` makes `lodka` Docker's current context, so `docker` in every shell talks to the VM. `lodka help` lists the commands.
 
-`lodka start` also fixes what Docker Desktop or a Homebrew install leaves in `~/.docker/config.json`, and says what it changed: Docker Desktop's credentials helper, gone with it, becomes the Keychain's (`osxkeychain`, from `docker-credential-helper`), where Docker Desktop kept your logins, and Homebrew's `docker compose` and `docker buildx` get their folder in `cliPluginsExtraDirs`. What it can't fix, it names with the `brew install` that does.
+### Terminal UI
 
-A tool that reads no Docker context and looks for `/var/run/docker.sock` (an IDE, dive, AWS SAM) finds lodka by `export DOCKER_HOST=unix://$HOME/.local/state/lodka/docker.sock` in the shell's profile, or by that path in its own Docker settings; `lodka status` shows it as `socket`.
+`lodka` alone opens your containers in the terminal, with no app to keep open. Start, stop or delete a compose project as one thing, follow and copy logs, see what each Dockerfile step adds to an image and what fills the disk. Left open, it doesn't keep the VM awake. Press `?` on any screen to see its keys.
 
-After a minute with nothing running (no container, `docker` command or `lodka ssh` session), the VM sleeps: a few MB on the Mac until the next `docker` command or `lodka ssh` wakes it, in about a second. `sleep = 5m` or `sleep = off` in `~/.config/lodka/lodka.conf` changes that, from the next `lodka start`.
+## ⚙️ Settings
 
-The VM's disk, `~/.local/share/lodka/data.img`, stays out of Time Machine, as Docker Desktop's does: `tmutil removeexclusion ~/.local/share/lodka/data.img` takes it into backups for good.
+lodka reads its settings from `~/.config/lodka/lodka.conf`, a `key = value` per line. `lodka start --cpus`, `--memory` and `--disk` save the sizes there too. Restart the VM with `lodka stop && lodka start` to apply a change; `lodka status` shows what it runs with.
 
-## 🖥️ The terminal UI
+| Setting | Default | What it does |
+|---|---|---|
+| `cpus` | `2` | the VM's CPUs |
+| `memory` | `4` | its memory, GiB |
+| `disk` | `64` | the most its disk grows to, GiB |
+| `share` | `~`, `/tmp`, `$TMPDIR` | a Mac folder in the VM at the same path, a line each; `PATH:ro` for read-only, `none` for none |
+| `sleep` | `1m` | how long the VM idles before it sleeps: `30s`, `5m`, `1h` or `off` |
+| `rosetta` | `true` | x86-64 images through the Mac's Rosetta |
+| `proxy` | `true` | Docker's pulls and pushes through the Mac's proxy |
 
-`lodka` with no command opens your containers in the terminal you already work in: what the
-windows of Docker Desktop and OrbStack do, with no app to keep open.
-
-- **A compose project as one thing**: start, stop or delete it whole, in the order compose would
-- Deleting a project or a container can take its volumes too, and says how much that frees
-- Logs you can work with: follow them live, scroll back, select lines with the mouse, copy
-- **Images step by step**: each Dockerfile step as it was written, with what it adds to the size
-- **What fills the disk**: old containers, unused images, the build cache, and what a clean frees
-- Any container, image or volume found as you type, with the CPU and memory each one takes
-- A shell in a container or a volume, its port in the browser, its folder in Finder
-- **Left open, it doesn't keep the VM awake**: with nothing running, the VM still sleeps
-
-Press `?` on any screen to see its keys.
-
-## 🔑 The SSH agent in containers
-
-Containers get the Mac's SSH agent as on Docker Desktop, by mounting it, for any user in the container:
-
-```sh
-docker run --rm -v /run/host-services/ssh-auth.sock:/run/host-services/ssh-auth.sock \
-  -e SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock alpine sh -c 'apk add -q openssh && ssh-add -l'
-```
-
-It is the agent of the shell that ran `lodka start`, its `SSH_AUTH_SOCK`: 1Password's or Secretive's if your shell sets it so. `lodka start` again, while the VM runs, gives the VM this shell's; `lodka status` shows which.
-
-## 📂 Folders
-
-The VM has your home at the same path, read-write, but not `~/Library` (keychains, browsers'
-cookies, mail) or the dot names in `~` (`~/.ssh`, `~/.aws`, `~/.zshrc`), and the Mac's `/tmp`
-and your `$TMPDIR`, as Docker Desktop does. A path outside them fails in `docker run -v`, rather
-than mounting an empty folder, but in `/tmp`, which is the VM's own when the Mac's isn't shared.
-`share` lines in `~/.config/lodka/lodka.conf` share exactly what they list instead, from the next
-`lodka start`:
+`share` lines list exactly what the VM sees, so keep the default ones when you add your own:
 
 ```conf
-# the default
 share = ~
 share = /tmp
 share = $TMPDIR
+share = /Volumes/Data
 # read-only, though under a hidden name
 share = ~/.config/gh:ro
-# only folders under /Users, /Volumes, /tmp and /var/folders
-share = /Volumes/Data
-# or nothing: share = none
 ```
 
-A folder inside another one shared is a rule of it: seen even where it would be hidden, with its
-own mode, and the folders on the way to it list only it and are read-only. lodka's file server
-holds to this, not the guest: root in the VM sees nothing hidden and changes nothing read-only.
-`lodka status` lists what is shared.
+Only folders under `/Users`, `/Volumes`, `/tmp` and `/var/folders` can be shared. `~` comes without `~/Library` (keychains, cookies, mail) and the dot names (`~/.ssh`, `~/.aws`), unless a line names one. The Mac holds to this, not the VM: even root in the VM can't see a hidden folder or change a read-only one.
 
-## ⚙️ Docker's settings and certificates
+### Docker's settings and certificates
 
-dockerd's settings go in `~/.config/lodka/daemon.json`, in the format of Linux's `/etc/docker/daemon.json`: Docker Desktop's Docker Engine settings, Colima's `docker:` key and OrbStack's `docker.json` work as they are. Root CAs, such as a corporate proxy's, are PEM `.crt` files in `~/.docker/certs.d`, and a registry's own certificates a folder of its name there, as Docker Desktop and Colima read them. Both reach the VM at each `lodka start`:
+dockerd's settings go in `~/.config/lodka/daemon.json`, as in `/etc/docker/daemon.json` on Linux. Docker Desktop's Docker Engine settings, Colima's `docker:` key and OrbStack's `docker.json` work as they are. Root CAs, such as a corporate proxy's, go in `~/.docker/certs.d` as `.crt` files, as for Docker Desktop and Colima:
 
 ```sh
 mkdir -p ~/.config/lodka ~/.docker/certs.d
@@ -149,42 +114,44 @@ echo '{"registry-mirrors": ["https://mirror.gcr.io"], "insecure-registries": ["m
 # a root CA from the Mac's keychain
 security find-certificate -c "Zscaler Root CA" -p /Library/Keychains/System.keychain \
   > ~/.docker/certs.d/zscaler.crt
-# a registry's own CA; client.cert and client.key for its client certificate
-mkdir -p ~/.docker/certs.d/myreg.local:5000 && cp ca.crt ~/.docker/certs.d/myreg.local:5000/
 lodka stop && lodka start
 ```
 
-The VM trusts the root CAs: dockerd's pulls and pushes, `docker build`'s `FROM` and `ADD`, `lodka ssh`. A container trusts its image's own, as on Linux, unless given the VM's: `docker run -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro`. A daemon.json that isn't JSON fails `lodka start` with its line; one dockerd refuses (a value of the wrong type, `hosts`, which is lodka's) or can't start with (a storage driver the VM lacks) leaves Docker running with lodka's defaults, and `lodka start` and `lodka status` say why.
+The VM trusts these CAs for pulls, pushes and builds. A container trusts its image's own, as on Linux, unless you give it the VM's: `-v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro`.
 
-## 🌐 The Mac's proxy
+Docker's pulls and pushes use the proxy set in the Mac's System Settings, with its bypass list, unless daemon.json has `proxies`. A PAC file, a SOCKS proxy or one with a password isn't followed.
 
-dockerd's pulls, pushes and builds' image fetches go through the Mac's web proxy, the HTTP and HTTPS ones in System Settings › Network › Proxies, with no hand edits; hosts its bypass list names, the LAN and `.local` names go straight. A proxy turned on or off there counts from the next pull. `proxies` in `~/.config/lodka/daemon.json` takes its place, and `proxy = false` in `~/.config/lodka/lodka.conf` turns it off, from the next `lodka start`; `lodka status` shows which. A PAC file, a SOCKS proxy or one that asks for a password isn't followed.
+## 🚚 Moving from Docker Desktop
 
-Containers' own traffic doesn't go through it: the Docker CLI gives them a proxy from `proxies` in `~/.docker/config.json`, as on Linux:
+What you had on Docker Desktop works the same:
 
-```json
-{ "proxies": { "default": { "httpProxy": "http://host.docker.internal:3128", "httpsProxy": "http://host.docker.internal:3128" } } }
-```
+- `host.docker.internal` reaches servers on the Mac's `localhost`
+- the Mac's SSH agent at `/run/host-services/ssh-auth.sock`
+- root CAs in `~/.docker/certs.d`, the Docker Engine settings as `daemon.json`
+- the VM's disk is kept out of Time Machine
 
-## 🗄️ NFS and SMB volumes
+`lodka start` fixes what Docker Desktop leaves in `~/.docker/config.json` and says what it changed, so your logins and Homebrew's `docker compose` keep working.
 
-Docker's `local` driver mounts NFS and SMB shares as volumes, as on Linux. dockerd mounts them itself, with no `mount.nfs`, so the server goes in `addr` and the NFS version in `nfsvers`: none means 3, `4` means 4.0, and `4.1` or `4.2` ask for those.
+A tool that looks for `/var/run/docker.sock`, such as an IDE, dive or AWS SAM, finds lodka with this line in your shell's profile:
 
 ```sh
-docker volume create --driver local --opt type=nfs --opt device=:/export \
-  --opt o=addr=192.168.1.10,rw,nfsvers=4.1 nfs-data
-docker volume create --driver local --opt type=cifs --opt device=//192.168.1.10/share \
-  --opt o=username=me,password=secret smb-data
-docker run --rm -v nfs-data:/data alpine ls /data
+export DOCKER_HOST=unix://$HOME/.local/state/lodka/docker.sock
 ```
 
-NFS 3 needs `nolock` among the options: the VM runs no rpcbind, which NFS 3's locks need, so its locks stay in the VM. The server sees the VM's connections come from ports above 1023, as the Mac's NAT gives them: a Linux export needs `insecure`, the Mac's own NFS server `nfs.server.mount.require_resv_port = 0` in `/etc/nfs.conf`.
+Containers get the Mac's SSH agent by mounting it:
+
+```sh
+docker run --rm -v /run/host-services/ssh-auth.sock:/run/host-services/ssh-auth.sock \
+  -e SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock alpine sh -c 'apk add -q openssh && ssh-add -l'
+```
+
+It's the agent of the shell that ran `lodka start`: 1Password's or Secretive's, if your shell uses it.
 
 ## ⚖️ Compared to Docker Desktop, OrbStack, Colima and Kiri
 
-[Docker Desktop](https://www.docker.com/products/docker-desktop/) and [OrbStack](https://orbstack.dev) are apps with a window, paid for work in a company (Docker Desktop in bigger ones); [Colima](https://github.com/abiosoft/colima) is free and open, run from the terminal, on Lima's VMs; [Kiri](https://github.com/libracoder/kiri) is free and open too, with an engine of its own in place of Docker's. lodka is free and open as Colima and Kiri are; it reads your folders faster than any of the four, and writes into them within 15% of the fastest.
+Docker Desktop and OrbStack are apps with a window, paid for work in a company (Docker Desktop in bigger ones). Colima is free and open, but slow in your folders, and dev servers in it miss your saves. Kiri is free too, with an engine of its own in place of Docker's.
 
-How fast each VM does a developer's daily work, and what it costs idle. Every VM gets 4 CPUs and 8 GiB, no containers of its own, and runs alone on the Mac, with the same images.
+Each VM with 4 CPUs and 8 GiB, alone on a MacBook Pro M2 with 24 GB, medians of 3 rounds:
 
 | VM | `git status` | `npm ci` | `git clone` | `docker build` | `docker run` | Start | Idle memory |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -195,11 +162,11 @@ How fast each VM does a developer's daily work, and what it costs idle. Every VM
 | [Kiri](https://github.com/libracoder/kiri) | 739ms | 2.64s | 77.9s | 7.3s | **48ms** | **0.7s** | 14MB |
 | lodka against the best other | 1.6× faster | 13% slower | 13% slower | the same | 3.1× slower | the same | 7.0× less |
 
-*`git status`* runs in kubernetes (32 thousand files) in a folder of the Mac that a container mounts; *`npm ci`* installs 489 packages from a local cache into such a folder, and *`git clone`* writes llvm-project's 195 thousand files into one. *`docker build`* builds a small TypeScript app with no cache. *`docker run`* is a warm `docker run --rm`. *Start* is the time until Docker answers. *Idle memory* is what the VM's processes take on the Mac after 5 min with no containers, when lodka and Kiri have put their VM to sleep; with one container running lodka takes 404 MB and Kiri 374 MB. The numbers are medians of 3 rounds, on a MacBook Pro with an Apple M2 and 24 GB, macOS 27.
+- The first three run in a Mac folder a container mounts: kubernetes (32 thousand files), 489 npm packages, llvm-project (195 thousand files)
+- Idle memory is after 5 min with no containers, when lodka and Kiri have put the VM to sleep; with one container running, lodka takes 404 MB, Kiri 374 MB
+- Live reload with FastAPI and vite in containers: lodka misses no save and reloads as fast as OrbStack, Docker Desktop and Kiri, about twice as fast as OrbStack after a `git checkout`; Colima misses every save
 
-Live reload was measured too: dev servers in containers (FastAPI under uvicorn, vite), their code edited on the Mac. In lodka they missed no save and reloaded as fast as in OrbStack, Docker Desktop and [Kiri](https://github.com/libracoder/kiri), and after a `git checkout` about twice as fast as in OrbStack. In Colima they reloaded on no save.
-
-The first `git status` after a start, `find`, Mac edits seen through inotify, a tarball unpacked and `npm ci` of 90 thousand files in a Mac folder, every kind of save under live reload, `npm ci` and 1 GiB written inside a container, the stop, idle CPU, idle with a container running, the spread between rounds, the versions and the method are in [docs/benchmarks.md](docs/benchmarks.md); how lodka works inside, in [docs/how-it-works.md](docs/how-it-works.md).
+Versions, the method and more measures: [docs/benchmarks.md](docs/benchmarks.md). How lodka works inside: [docs/how-it-works.md](docs/how-it-works.md).
 
 ## 🤝 Contributing
 
