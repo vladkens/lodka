@@ -12,11 +12,9 @@
 
 lodka runs Docker on your Mac in a small Linux VM, as Colima, Docker Desktop and OrbStack do. It's free and open, starts in under a second and reads your folders faster than any of them. When nothing runs, the VM sleeps and gives its memory back to the Mac.
 
-```sh
-brew install vladkens/tap/lodka docker docker-compose docker-buildx
-lodka start                   # Docker is up in a second
-docker run --rm hello-world   # then the docker commands you know
-```
+<div align="center">
+  <img src="https://github.com/vladkens/lodka/blob/assets/lodka-v0.5.webp?raw=true" alt="lodka in a terminal: lodka start, then the terminal UI with containers, a compose project, live logs, an image's layers and the VM's disk" />
+</div>
 
 ## 🌟 Features
 
